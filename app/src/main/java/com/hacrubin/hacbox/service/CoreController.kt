@@ -635,8 +635,8 @@ class CoreController(
                 scope.launch(networkEventDispatcher) { block() }
             },
             probeKernelDefaultLocalAddr = { PhysicalNetworkMonitor.probeDefaultPhysicalLocalAddress() },
-            onBestNetworkChanged = { network, knownLp, source ->
-                val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+            onBestNetworkChanged = { network, knownLp, knownCaps, source ->
+                val caps = knownCaps ?: runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
                 if (!PhysicalNetworkMonitor.isPhysicalInternetCapabilities(caps)) return@PhysicalNetworkMonitor
                 val lp = knownLp ?: runCatching { cm.getLinkProperties(network) }.getOrNull()
                 val sig = buildNetworkSignature(network, caps, lp)
@@ -1036,7 +1036,7 @@ class CoreController(
             if (live.overrideJson != next.overrideJson || overrideWarnings != null) {
                 repository.validateCandidateConfig(
                     context, next.copy(policyGroupsEnabled = true, outboundMode = OutboundMode.RULE),
-                    verifyPolicy = true, overrideWarnings = overrideWarnings,
+                    verifyPolicy = true, overrideWarnings = overrideWarnings, allowMissingOverrideNodes = false,
                 ).checkedAgentConfig()
             }
             repository.validateCandidateConfig(
@@ -1949,7 +1949,9 @@ class CoreController(
             tailscale = cur.tailscale.copy(authKey = ""),
         )
         return withContext(Dispatchers.IO) {
-            repository.validateCandidateConfig(context, candidate, requireNodeForPreview = true, verifyPolicy = true)
+            repository.validateCandidateConfig(
+                context, candidate, requireNodeForPreview = true, verifyPolicy = true, allowMissingOverrideNodes = false,
+            )
         }
     }
 
@@ -1972,7 +1974,9 @@ class CoreController(
                     startEpoch = _activeControllerStatus.value.runEpoch
                     wasRunning = _coreState.value == CoreState.RUNNING || _coreState.value == CoreState.STARTING
                     val candidate = current.copy(overrideJson = overrideJson)
-                    repository.validateCandidateConfig(appCtx, candidate, verifyPolicy = true).mapCatching {
+                    repository.validateCandidateConfig(
+                        appCtx, candidate, verifyPolicy = true, allowMissingOverrideNodes = false,
+                    ).mapCatching {
                         publish(candidate)
                         settingsCommitSeq.incrementAndGet()
                     }

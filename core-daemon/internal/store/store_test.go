@@ -335,14 +335,24 @@ func TestR5StoreRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 1. SavePolicyGroup rejects Go-RE2-invalid lookahead regexes even when core is stopped.
+	// 1. SavePolicyGroup accepts Clash lookahead filters and still rejects unsupported/malformed regexes when core is stopped.
 	if _, err := s.SavePolicyGroup(model.PolicyGroup{
-		Tag:             "Main",
+		Tag:             "MainLookahead",
 		Type:            "selector",
 		IncludeAllNodes: true,
 		IncludeRegex:    "^(?!trial)",
-	}); err == nil {
-		t.Fatal("expected invalid include regex to be rejected by SavePolicyGroup")
+	}); err != nil {
+		t.Fatalf("expected Clash lookahead include regex to be accepted by SavePolicyGroup, got: %v", err)
+	}
+	for _, bad := range []string{"(?<=trial)", "[unclosed"} {
+		if _, err := s.SavePolicyGroup(model.PolicyGroup{
+			Tag:             "Main",
+			Type:            "selector",
+			IncludeAllNodes: true,
+			IncludeRegex:    bad,
+		}); err == nil {
+			t.Fatalf("expected invalid include regex %q to be rejected by SavePolicyGroup", bad)
+		}
 	}
 
 	// 2. Duplicate rule IDs imported via sync are deduplicated so DeleteRule removes only one rule.

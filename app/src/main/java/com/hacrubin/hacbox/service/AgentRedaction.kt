@@ -10,9 +10,10 @@ import java.net.URI
 
 private const val REDACTED = "[redacted]"
 private val unsafe = Regex(
-    """(?i)://|[\\?=\x00-\x1f\x7f]|-----begin |bearer\s+|tskey-|hb_mcp_|(?:authorization|token|password|authkey|psk|uuid|secret)\s*:|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}""",
+    """(?i)://|[\\?\x00-\x1f\x7f]|-----begin |bearer\s+|tskey-|hb_mcp_|(?:authorization|token|password|passwd|private[-_ ]?key|authkey|auth|psk|uuid|secret|apikey|api_key|pass|pwd|cookie|session|sig|signature|key)\s*[:=]|&[a-z0-9_.-]+=|[a-z0-9_+/=-]{16,}=|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}""",
 )
-private val bandwidthLabel = Regex("""(?i)^[^@:/]+@[0-9]+(?:\.[0-9]+)?[kmgt]?bps$""")
+private val emailOrUserInfo = Regex("""(?i)[^\s@:/]+@[^\s@:/]+\.[a-z]{2,}|[^\s@:/]+:[^\s@:/]+@[^\s@:/]+""")
+private val dohPath = Regex("""^/[a-zA-Z0-9._/-]*$""")
 private val longToken = Regex("""[a-zA-Z0-9_+/-]{32,}""")
 private val namePart = Regex("""(?:[A-Z]?[a-z]+(?:[A-Z][a-z]+)*|[A-Z]{1,12}|[0-9]{1,4}[A-Za-z]{0,6})[0-9]{0,4}""")
 private val domainPart = Regex("""[\p{L}\p{N}_](?:[\p{L}\p{N}_-]{0,61}[\p{L}\p{N}_])?""")
@@ -20,7 +21,7 @@ private val domainPart = Regex("""[\p{L}\p{N}_](?:[\p{L}\p{N}_-]{0,61}[\p{L}\p{N
 // Keep the same distinction as agentmcp between structured words and opaque tokens.
 private fun safeLabel(text: String, rule: Boolean): String {
     if (text.length > 512 || text.encodeToByteArray().size > 512 || text.startsWith('/') ||
-        unsafe.containsMatchIn(text) || ('@' in text && !bandwidthLabel.matches(text))
+        unsafe.containsMatchIn(text) || emailOrUserInfo.containsMatchIn(text)
     ) return REDACTED
     for (match in longToken.findAll(text)) {
         val parts = match.value.split('-', '_')
@@ -68,6 +69,35 @@ internal fun agentCidrList(raw: String): String {
 }
 
 private val dnsSchemes = setOf("https", "h3", "tls", "tcp", "quic", "udp")
+
+// Validates user-supplied DNS resolvers written via MCP. Unlike agentDns (which redacts custom DoH
+// paths on read), writes accept clean custom-path HTTPS/H3 DoH URLs (NextDNS, Control D, AliDNS).
+internal fun isValidAgentDnsAddress(raw: String): Boolean {
+    val value = raw.trim()
+    if (value.isEmpty() || value.length > 300) return false
+    if (value == "local") return true
+    if (value.any { it in "?#%\r\n\t " }) return false
+    if (':' in value && value.all { it in "0123456789abcdefABCDEF:." }) {
+        return runCatching { URI("tcp://[$value]").host }.getOrNull() != null
+    }
+    if (value.count { it == '.' } == 3 && value.split('.').all {
+            it.length in 1..3 && (it.length == 1 || it.first() != '0') &&
+                it.all { c -> c in '0'..'9' } && it.toIntOrNull() in 0..255
+        }
+    ) return true
+    val uri = runCatching { URI(value) }.getOrNull() ?: return false
+    val host = uri.host ?: return false
+    val scheme = uri.scheme?.lowercase()
+    if (scheme !in dnsSchemes || uri.rawUserInfo != null || uri.rawAuthority.endsWith(':') ||
+        (uri.port != -1 && uri.port !in 1..65535)
+    ) return false
+    if (uri.rawPath != "" && uri.rawPath != "/") {
+        if (scheme != "https" && scheme != "h3") return false
+        if (".." in uri.rawPath || !dohPath.matches(uri.rawPath)) return false
+    }
+    if (!host.startsWith('[') && domainLabel(host) != host) return false
+    return true
+}
 
 // DNS URLs are allowed only in the two DNS fields. Never resolve a host during projection.
 internal fun agentDns(raw: String): String {

@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -24,8 +25,11 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -565,7 +569,7 @@ object RuleSetManager {
     )
 
     private const val MAX_RULE_SET_BYTES = 32 * 1024 * 1024
-    private val VALID_TAG_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9._!-]{0,63}$")
+    private val VALID_TAG_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9._@!-]{0,63}$")
     private val jsonParser = Json { ignoreUnknownKeys = true }
 
     fun isBundledTag(tag: String): Boolean = tag.trim().lowercase() in ALL_BUNDLED_TAGS
@@ -722,6 +726,7 @@ object RuleSetManager {
         context: Context,
         entry: CustomRuleSetEntity,
         source: RuleSetSource = RuleSetSource.JSDELIVR_FIRST,
+        proxyPort: Int = 0,
     ): Result<StagedRuleSet> = withContext(Dispatchers.IO) {
         runCatching {
             val tag = validateTag(entry.tag) ?: error("Invalid rule-set tag")
@@ -744,7 +749,7 @@ object RuleSetManager {
                 }
                 listOf(rawUrl)
             }
-            val bytes = downloadFirstValid(urls, format)
+            val bytes = downloadFirstValid(urls, format, proxyPort)
                 ?: error(
                     if (format == "source") "Failed to download valid JSON rule-set"
                     else "Failed to download valid binary (.srs) rule-set",
@@ -829,26 +834,46 @@ object RuleSetManager {
         }
     }
 
-    private fun downloadFirstValid(urls: List<String>, format: String): ByteArray? {
+    private suspend fun downloadFirstValid(urls: List<String>, format: String, proxyPort: Int): ByteArray? {
+        // A bootstrap request must not retry directly if the temporary proxy fails.
+        val client = if (proxyPort == 0) httpClient else httpClient.newBuilder()
+            .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", proxyPort)))
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build()
         for (url in urls) {
-            val bytes = runCatching {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "HacBox/${BuildConfig.VERSION_NAME} sing-box/1.14")
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    val body = resp.body ?: return@use null
-                    val contentLength = body.contentLength()
-                    if (contentLength > MAX_RULE_SET_BYTES) return@use null
-                    val data = readBoundedBytes(body.byteStream(), MAX_RULE_SET_BYTES) ?: return@use null
-                    val valid = if (format == "source") isValidJsonRuleSetBytes(data) else isValidSrsBytes(data)
-                    if (valid) data else null
-                }
-            }.getOrNull()
-            if (bytes != null) return bytes
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "HacBox/${BuildConfig.VERSION_NAME} sing-box/1.14")
+                .build()
+            val data = try {
+                downloadRuleSet(client.newCall(request))
+            } catch (_: java.io.IOException) {
+                null
+            } ?: continue
+            val valid = if (format == "source") isValidJsonRuleSetBytes(data) else isValidSrsBytes(data)
+            if (valid) return data
         }
         return null
+    }
+
+    private suspend fun downloadRuleSet(call: Call): ByteArray? = suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: java.io.IOException) {
+                continuation.resumeWith(Result.failure(e))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                continuation.resumeWith(runCatching {
+                    response.use {
+                        if (!it.isSuccessful) return@use null
+                        val body = it.body ?: return@use null
+                        if (body.contentLength() > MAX_RULE_SET_BYTES) return@use null
+                        readBoundedBytes(body.byteStream(), MAX_RULE_SET_BYTES)
+                    }
+                })
+            }
+        })
     }
 
     private fun readBoundedBytes(stream: java.io.InputStream, limit: Int): ByteArray? {
@@ -941,13 +966,11 @@ object RuleSetManager {
         val elem = runCatching { jsonParser.parseToJsonElement(bytes.decodeToString()) }.getOrNull()
             ?: return false
         val obj = elem as? JsonObject ?: return false
-        val versionElem = obj["version"]
-        if (versionElem != null) {
-            val v = (versionElem as? JsonPrimitive)?.intOrNull ?: return false
-            if (v !in 1..MAX_RULE_SET_VERSION) return false
-        }
+        val versionElem = obj["version"] ?: return false
+        val v = (versionElem as? JsonPrimitive)?.intOrNull ?: return false
+        if (v !in 1..MAX_RULE_SET_VERSION) return false
         val rules = obj["rules"] as? JsonArray ?: return false
-        return rules.isNotEmpty() && rules.all { it is JsonObject }
+        return rules.all { it is JsonObject }
     }
 
     /**

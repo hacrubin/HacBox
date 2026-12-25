@@ -12,9 +12,11 @@ import (
 	"net/url"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hacrubin/hacbox/core-shared/topology"
@@ -26,8 +28,10 @@ type ParsedProxy struct {
 	Name             string               `json:"name"`
 	Config           topology.ProxyConfig `json:"config"`
 	DialerProxyName  string               `json:"dialerProxyName,omitempty"`
-	DialerProxyIndex *int                 `json:"dialerProxyIndex,omitempty"`
-	ProviderName     string               `json:"providerName,omitempty"`
+	cachedTarget     string
+	unresolved       bool
+	DialerProxyIndex *int   `json:"dialerProxyIndex,omitempty"`
+	ProviderName     string `json:"providerName,omitempty"`
 }
 
 // ProxyProviderSpec represents a Clash/Mihomo `proxy-providers` entry.
@@ -167,6 +171,10 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 	if bundle == nil || len(bundle.ProxyProviders) == 0 {
 		return
 	}
+	// Mobile callers have no outer RPC deadline. Share one bounded window
+	// across batches so later providers still get an attempt.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	tr := &http.Transport{}
 	if proxyPort > 0 {
 		if pu, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort)); err == nil {
@@ -175,6 +183,8 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 	}
 	client := &http.Client{Transport: tr, Timeout: 12 * time.Second}
 	directClient := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 12 * time.Second}
+	defer client.CloseIdleConnections()
+	defer directClient.CloseIdleConnections()
 	if strings.TrimSpace(userAgent) == "" {
 		userAgent = "HacBox/0.2.5 (Prefer ClashMeta Format; clash-verge; mihomo)"
 	}
@@ -182,8 +192,17 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 	// Keep request execution, full body reading, body close, and per-attempt context cancel
 	// in a single scope so chunked/slow responses after flushed headers are never canceled prematurely.
 	const maxProviderBodyBytes = 8 * 1024 * 1024
+	batches := (len(bundle.ProxyProviders) + 3) / 4
 	fetchBody := func(c *http.Client, spec ProxyProviderSpec) (body []byte, statusCode int, isReadErr bool, retryable bool, err error) {
-		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		budget := 10 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			tries := 1
+			if proxyPort > 0 && c == client {
+				tries = 2
+			}
+			budget = min(budget, time.Until(deadline)/time.Duration(max(1, batches*tries)))
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, spec.URL, nil)
 		if err != nil {
@@ -199,7 +218,10 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 		}
 		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, resp.StatusCode, false, false, nil
+			retry := resp.StatusCode == http.StatusForbidden ||
+				resp.StatusCode == http.StatusTooManyRequests ||
+				resp.StatusCode >= 500
+			return nil, resp.StatusCode, false, retry, nil
 		}
 		if resp.ContentLength > maxProviderBodyBytes {
 			return nil, resp.StatusCode, false, false, fmt.Errorf("response exceeds %d-byte safety limit", maxProviderBodyBytes)
@@ -214,43 +236,64 @@ func FetchAndMergeProxyProviders(ctx context.Context, bundle *ParsedBundle, prox
 		return b, resp.StatusCode, false, false, nil
 	}
 
-	for _, spec := range bundle.ProxyProviders {
-		if !strings.EqualFold(spec.Type, "http") || spec.URL == "" {
-			continue
-		}
+	// Limit buffered provider bodies and merge in declaration order, even when
+	// a slow provider takes its full timeout or needs a second transport.
+	type result struct {
+		body    []byte
+		status  int
+		readErr bool
+		err     error
+	}
+	fetch := func(spec ProxyProviderSpec) result {
 		if _, err := url.ParseRequestURI(spec.URL); err != nil {
-			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q invalid URL: %v", spec.Name, err))
-			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
-			continue
+			return result{err: errors.New("invalid provider URL")}
 		}
-		body, statusCode, isReadErr, retryable, err := fetchBody(client, spec)
-		if err != nil && retryable && proxyPort > 0 && ctx.Err() == nil {
-			// Fallback to direct once if the running local proxy cannot reach or stream the provider host.
-			body, statusCode, isReadErr, _, err = fetchBody(directClient, spec)
+		body, status, readErr, retry, err := fetchBody(client, spec)
+		if retry && proxyPort > 0 && ctx.Err() == nil {
+			body, status, readErr, _, err = fetchBody(directClient, spec)
 		}
-		if err != nil {
-			if isReadErr {
-				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q read error: %v", spec.Name, err))
-			} else {
-				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q fetch failed: %v", spec.Name, err))
+		return result{body, status, readErr, err}
+	}
+	for batch := range slices.Chunk(bundle.ProxyProviders, 4) {
+		results := make([]result, len(batch))
+		var wg sync.WaitGroup
+		for i, spec := range batch {
+			if strings.EqualFold(spec.Type, "http") && spec.URL != "" {
+				wg.Go(func() { results[i] = fetch(spec) })
 			}
-			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
-			continue
 		}
-		if statusCode < 200 || statusCode >= 300 {
-			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q HTTP %d", spec.Name, statusCode))
-			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
-			continue
-		}
-		added, validBeforeFilter, parseErr := mergeProviderProxiesDetailed(bundle, spec, string(body))
-		if parseErr != nil {
-			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q parse failed: %v", spec.Name, parseErr))
-			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
-		} else if validBeforeFilter == 0 {
-			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q returned no valid proxy nodes", spec.Name))
-			bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
-		} else if added == 0 {
-			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q had no nodes matching filters", spec.Name))
+		wg.Wait()
+		batches--
+		for i, spec := range batch {
+			if !strings.EqualFold(spec.Type, "http") || spec.URL == "" {
+				continue
+			}
+			r := results[i]
+			body, statusCode, isReadErr, err := r.body, r.status, r.readErr, r.err
+			if err != nil {
+				if isReadErr {
+					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q read error: %v", spec.Name, err))
+				} else {
+					bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q fetch failed: %v", spec.Name, err))
+				}
+				bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
+				continue
+			}
+			if statusCode < 200 || statusCode >= 300 {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q HTTP %d", spec.Name, statusCode))
+				bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
+				continue
+			}
+			added, validBeforeFilter, parseErr := mergeProviderProxiesDetailed(bundle, spec, string(body))
+			if parseErr != nil {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q parse failed: %v", spec.Name, parseErr))
+				bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
+			} else if validBeforeFilter == 0 {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q returned no valid proxy nodes", spec.Name))
+				bundle.ProviderFetchFailures = append(bundle.ProviderFetchFailures, spec.Name)
+			} else if added == 0 {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("proxy-provider %q had no nodes matching filters", spec.Name))
+			}
 		}
 	}
 	ExpandProviderGroups(bundle)
@@ -294,17 +337,17 @@ func mergeProviderProxiesDetailed(bundle *ParsedBundle, spec ProxyProviderSpec, 
 	if bundle == nil {
 		return 0, 0, nil
 	}
-	var incRe, excRe *regexp.Regexp
+	var incRe, excRe *topology.FilterRegex
 	if rawInc := strings.TrimSpace(spec.Filter); rawInc != "" {
 		var err error
-		incRe, err = regexp.Compile(rawInc)
+		incRe, err = topology.CompileFilterRegex(rawInc)
 		if err != nil {
 			return 0, 0, fmt.Errorf("invalid filter regex in proxy-provider %q: %w", spec.Name, err)
 		}
 	}
 	if rawExc := strings.TrimSpace(spec.ExcludeFilter); rawExc != "" {
 		var err error
-		excRe, err = regexp.Compile(rawExc)
+		excRe, err = topology.CompileFilterRegex(rawExc)
 		if err != nil {
 			return 0, 0, fmt.Errorf("invalid exclude-filter regex in proxy-provider %q: %w", spec.Name, err)
 		}
@@ -428,6 +471,11 @@ func ResolveNodeDetours(bundle *ParsedBundle) error {
 // bundle.Proxies indices when referencing a node, preferring a unique match within the proxy's
 // own source (same provider or inline) so name collisions from unrelated sources never hijack chains.
 func ResolveBundleDetours(bundle *ParsedBundle) error {
+	return resolveBundleDetours(bundle, nil)
+}
+
+// A full import can quarantine ambiguous nodes. Explicit file edits remain strict.
+func resolveBundleDetours(bundle *ParsedBundle, invalid map[int]bool) error {
 	if bundle == nil || len(bundle.Proxies) == 0 {
 		return nil
 	}
@@ -456,6 +504,24 @@ func ResolveBundleDetours(bundle *ParsedBundle) error {
 	for i := range bundle.Proxies {
 		p := &bundle.Proxies[i]
 		p.DialerProxyIndex = nil
+		if p.unresolved {
+			if invalid == nil {
+				return fmt.Errorf("unresolved cached detour for %q", p.Name)
+			}
+			invalid[i] = true
+			continue
+		}
+		if p.cachedTarget != "" {
+			if idx, ok := byDisplayName[p.cachedTarget]; ok {
+				p.DialerProxyIndex = &idx
+				continue
+			}
+			if invalid == nil {
+				return fmt.Errorf("unresolved cached detour for %q", p.Name)
+			}
+			invalid[i] = true
+			continue
+		}
 		target := strings.TrimSpace(p.DialerProxyName)
 		if target == "" || isBuiltinDetourTarget(target) ||
 			strings.EqualFold(target, "REJECT") || strings.EqualFold(target, "REJECT-DROP") || strings.EqualFold(target, "BLOCK") {
@@ -487,7 +553,11 @@ func ResolveBundleDetours(bundle *ParsedBundle) error {
 				continue
 			}
 			if len(same) > 1 {
-				return fmt.Errorf("ambiguous detour dependency: proxy %q in provider %q matches multiple nodes named %q", p.Name, prov, target)
+				if invalid == nil {
+					return fmt.Errorf("ambiguous detour dependency: proxy %q in provider %q matches multiple nodes named %q", p.Name, prov, target)
+				}
+				invalid[i] = true
+				continue
 			}
 			if hasSelfSame {
 				idx := i
@@ -507,7 +577,11 @@ func ResolveBundleDetours(bundle *ParsedBundle) error {
 				continue
 			}
 			if len(inlineHits) > 1 {
-				return fmt.Errorf("ambiguous detour dependency: proxy %q in provider %q matches multiple inline nodes named %q", p.Name, prov, target)
+				if invalid == nil {
+					return fmt.Errorf("ambiguous detour dependency: proxy %q in provider %q matches multiple inline nodes named %q", p.Name, prov, target)
+				}
+				invalid[i] = true
+				continue
 			}
 			var crossRaw []int
 			for _, idx := range allByRaw[target] {
@@ -521,7 +595,11 @@ func ResolveBundleDetours(bundle *ParsedBundle) error {
 				continue
 			}
 			if len(crossRaw) > 1 {
-				return fmt.Errorf("ambiguous detour dependency: proxy %q in provider %q matches multiple nodes named %q", p.Name, prov, target)
+				if invalid == nil {
+					return fmt.Errorf("ambiguous detour dependency: proxy %q in provider %q matches multiple nodes named %q", p.Name, prov, target)
+				}
+				invalid[i] = true
+				continue
 			}
 			if len(allByRaw[target]) == 0 {
 				if idx, ok := byDisplayName[target]; ok && idx != i {
@@ -546,7 +624,11 @@ func ResolveBundleDetours(bundle *ParsedBundle) error {
 			continue
 		}
 		if len(sameInline) > 1 {
-			return fmt.Errorf("ambiguous detour dependency: inline proxy %q matches multiple inline nodes named %q", p.Name, target)
+			if invalid == nil {
+				return fmt.Errorf("ambiguous detour dependency: inline proxy %q matches multiple inline nodes named %q", p.Name, target)
+			}
+			invalid[i] = true
+			continue
 		}
 		if hasSelfInline {
 			idx := i
@@ -565,7 +647,11 @@ func ResolveBundleDetours(bundle *ParsedBundle) error {
 			continue
 		}
 		if len(crossRaw) > 1 {
-			return fmt.Errorf("ambiguous detour dependency: inline proxy %q matches multiple provider nodes named %q", p.Name, target)
+			if invalid == nil {
+				return fmt.Errorf("ambiguous detour dependency: inline proxy %q matches multiple provider nodes named %q", p.Name, target)
+			}
+			invalid[i] = true
+			continue
 		}
 		if len(allByRaw[target]) == 0 {
 			if idx, ok := byDisplayName[target]; ok && idx != i {
@@ -595,10 +681,10 @@ func ExpandProviderGroups(bundle *ParsedBundle) {
 		if len(pg.UseProviders) == 0 {
 			continue
 		}
-		var incRe, excRe *regexp.Regexp
+		var incRe, excRe *topology.FilterRegex
 		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
 			var err error
-			incRe, err = regexp.Compile(rawInc)
+			incRe, err = topology.CompileFilterRegex(rawInc)
 			if err != nil {
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("policy group %q has invalid include regex: %v", pg.Tag, err))
 				continue
@@ -606,7 +692,7 @@ func ExpandProviderGroups(bundle *ParsedBundle) {
 		}
 		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
 			var err error
-			excRe, err = regexp.Compile(rawExc)
+			excRe, err = topology.CompileFilterRegex(rawExc)
 			if err != nil {
 				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("policy group %q has invalid exclude regex: %v", pg.Tag, err))
 				continue
@@ -666,24 +752,24 @@ func ValidateBundleFilters(bundle *ParsedBundle) error {
 	}
 	for _, prov := range bundle.ProxyProviders {
 		if rawInc := strings.TrimSpace(prov.Filter); rawInc != "" {
-			if _, err := regexp.Compile(rawInc); err != nil {
+			if _, err := topology.CompileFilterRegex(rawInc); err != nil {
 				return fmt.Errorf("invalid filter regex in proxy-provider %q: %w", prov.Name, err)
 			}
 		}
 		if rawExc := strings.TrimSpace(prov.ExcludeFilter); rawExc != "" {
-			if _, err := regexp.Compile(rawExc); err != nil {
+			if _, err := topology.CompileFilterRegex(rawExc); err != nil {
 				return fmt.Errorf("invalid exclude-filter regex in proxy-provider %q: %w", prov.Name, err)
 			}
 		}
 	}
 	for _, pg := range bundle.PolicyGroups {
 		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
-			if _, err := regexp.Compile(rawInc); err != nil {
+			if _, err := topology.CompileFilterRegex(rawInc); err != nil {
 				return fmt.Errorf("invalid include regex in policy group %q: %w", pg.Tag, err)
 			}
 		}
 		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
-			if _, err := regexp.Compile(rawExc); err != nil {
+			if _, err := topology.CompileFilterRegex(rawExc); err != nil {
 				return fmt.Errorf("invalid exclude regex in policy group %q: %w", pg.Tag, err)
 			}
 		}
@@ -703,10 +789,10 @@ func PopulateDynamicGroupMatches(bundle *ParsedBundle) {
 			pg.MatchedDynamicNodes = nil
 			continue
 		}
-		var incRe, excRe *regexp.Regexp
+		var incRe, excRe *topology.FilterRegex
 		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
 			var err error
-			incRe, err = regexp.Compile(rawInc)
+			incRe, err = topology.CompileFilterRegex(rawInc)
 			if err != nil {
 				pg.MatchedDynamicNodes = nil
 				continue
@@ -714,7 +800,7 @@ func PopulateDynamicGroupMatches(bundle *ParsedBundle) {
 		}
 		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
 			var err error
-			excRe, err = regexp.Compile(rawExc)
+			excRe, err = topology.CompileFilterRegex(rawExc)
 			if err != nil {
 				pg.MatchedDynamicNodes = nil
 				continue
@@ -746,6 +832,289 @@ func isBuiltinDetourTarget(raw string) bool {
 	}
 }
 
+// PruneBrokenDetourNodes isolates and removes individual proxies whose dialer-proxy / detour
+// target is missing, cyclic, or depends transitively on another broken proxy — WITHOUT ever
+// stripping dialer-proxy from a node (so relay requirements are never silently bypassed).
+// When pruning would leave zero surviving proxies, the bundle is left untouched so downstream
+// dependency validation returns the exact descriptive error.
+func PruneBrokenDetourNodes(bundle *ParsedBundle) []string {
+	if bundle == nil || len(bundle.Proxies) == 0 {
+		return nil
+	}
+	invalid := make(map[int]bool)
+	_ = resolveBundleDetours(bundle, invalid)
+	cyclic, groups := explicitCycles(bundle)
+	for i := range cyclic {
+		invalid[i] = true
+	}
+	for i := range bundle.PolicyGroups {
+		tags := groups[i]
+		if len(tags) == 0 {
+			continue
+		}
+		pg := &bundle.PolicyGroups[i]
+		// Remove only edges inside the cycle. Independent explicit members
+		// and expanded provider members remain selectable.
+		explicit := max(0, len(pg.Members)-len(pg.ProviderMemberIndices))
+		kept := make([]string, 0, len(pg.Members))
+		for _, member := range pg.Members[:explicit] {
+			name := strings.TrimSpace(member)
+			if tags[name] || tags[strings.TrimPrefix(name, "pg:")] {
+				bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped circular member %q in group %q", member, pg.Tag))
+				continue
+			}
+			kept = append(kept, member)
+		}
+		if len(kept) != explicit {
+			pg.retainMembers(append(kept, pg.Members[explicit:]...))
+		}
+	}
+	hasAnyDetour := len(invalid) > 0
+	for _, p := range bundle.Proxies {
+		if target := strings.TrimSpace(p.DialerProxyName); target != "" && !isBuiltinDetourTarget(target) {
+			hasAnyDetour = true
+			break
+		}
+	}
+	if !hasAnyDetour {
+		return nil
+	}
+
+	groupByTag := make(map[string]ParsedPolicyGroup, len(bundle.PolicyGroups))
+	compiledInclude := make(map[string]*topology.FilterRegex, len(bundle.PolicyGroups))
+	compiledExclude := make(map[string]*topology.FilterRegex, len(bundle.PolicyGroups))
+	for _, pg := range bundle.PolicyGroups {
+		if _, exists := groupByTag[pg.Tag]; !exists {
+			groupByTag[pg.Tag] = pg
+		}
+		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
+			if re, err := topology.CompileFilterRegex(rawInc); err == nil {
+				compiledInclude[pg.Tag] = re
+			}
+		}
+		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
+			if re, err := topology.CompileFilterRegex(rawExc); err == nil {
+				compiledExclude[pg.Tag] = re
+			}
+		}
+	}
+
+	alive := make([]bool, len(bundle.Proxies))
+	for i := range alive {
+		alive[i] = !invalid[i]
+	}
+
+	for {
+		aliveByName := make(map[string]int, len(bundle.Proxies))
+		for i, p := range bundle.Proxies {
+			if alive[i] {
+				if _, exists := aliveByName[p.Name]; !exists {
+					aliveByName[p.Name] = i
+				}
+			}
+		}
+		localTarget := func(raw string) string {
+			name := strings.TrimSpace(raw)
+			if tag, prefixed := strings.CutPrefix(name, "pg:"); prefixed {
+				_, literalNode := aliveByName[name]
+				_, literalGroup := groupByTag[name]
+				if _, ok := groupByTag[tag]; ok && !literalNode && !literalGroup {
+					return tag
+				}
+			}
+			return name
+		}
+
+		var proxyValid func(idx int, ancestors map[int]bool, blockedGroups map[string]bool) bool
+		var groupValid func(tag string, ancestors map[int]bool, blockedGroups map[string]bool) bool
+
+		groupValid = func(tag string, ancestors map[int]bool, blockedGroups map[string]bool) bool {
+			if blockedGroups[tag] {
+				return false
+			}
+			pg, ok := groupByTag[tag]
+			if !ok {
+				return false
+			}
+			blockedGroups[tag] = true
+			defer delete(blockedGroups, tag)
+
+			explicitCount := len(pg.Members) - len(pg.ProviderMemberIndices)
+			if explicitCount < 0 {
+				explicitCount = 0
+			}
+			for _, rawMember := range pg.Members[:explicitCount] {
+				m := localTarget(rawMember)
+				if m == "" {
+					continue
+				}
+				if isBuiltinDetourTarget(m) {
+					return true
+				}
+				if _, isGroup := groupByTag[m]; isGroup {
+					if groupValid(m, ancestors, blockedGroups) {
+						return true
+					}
+					continue
+				}
+				if memberIdx, isNode := aliveByName[m]; isNode && !ancestors[memberIdx] {
+					if proxyValid(memberIdx, ancestors, blockedGroups) {
+						return true
+					}
+				}
+			}
+			for _, proxyIdx := range pg.ProviderMemberIndices {
+				if proxyIdx < 0 || proxyIdx >= len(bundle.Proxies) || !alive[proxyIdx] || ancestors[proxyIdx] {
+					continue
+				}
+				if proxyValid(proxyIdx, ancestors, blockedGroups) {
+					return true
+				}
+			}
+			if pg.IncludeAllNodes {
+				incRe := compiledInclude[pg.Tag]
+				excRe := compiledExclude[pg.Tag]
+				for idx, p := range bundle.Proxies {
+					if !alive[idx] || ancestors[idx] {
+						continue
+					}
+					matchName := filterMatchName(p)
+					if incRe != nil && !incRe.MatchString(matchName) {
+						continue
+					}
+					if excRe != nil && excRe.MatchString(matchName) {
+						continue
+					}
+					if proxyValid(idx, ancestors, blockedGroups) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+
+		proxyValid = func(idx int, ancestors map[int]bool, blockedGroups map[string]bool) bool {
+			if idx < 0 || idx >= len(bundle.Proxies) || !alive[idx] {
+				return false
+			}
+			p := bundle.Proxies[idx]
+			target := localTarget(p.DialerProxyName)
+			if target == "" || isBuiltinDetourTarget(target) {
+				return true
+			}
+			if ancestors[idx] {
+				return false
+			}
+			ancestors[idx] = true
+			defer delete(ancestors, idx)
+
+			if p.DialerProxyIndex != nil && *p.DialerProxyIndex >= 0 && *p.DialerProxyIndex < len(bundle.Proxies) {
+				nextIdx := *p.DialerProxyIndex
+				if !alive[nextIdx] || ancestors[nextIdx] {
+					return false
+				}
+				return proxyValid(nextIdx, ancestors, blockedGroups)
+			}
+			if _, isGroup := groupByTag[target]; isGroup {
+				return groupValid(target, ancestors, blockedGroups)
+			}
+			if nextIdx, isNode := aliveByName[target]; isNode && !ancestors[nextIdx] {
+				return proxyValid(nextIdx, ancestors, blockedGroups)
+			}
+			return false
+		}
+
+		changed := false
+		nextAlive := make([]bool, len(alive))
+		for i := range bundle.Proxies {
+			if !alive[i] {
+				continue
+			}
+			ok := proxyValid(i, make(map[int]bool), make(map[string]bool))
+			nextAlive[i] = ok
+			if !ok {
+				changed = true
+			}
+		}
+		alive = nextAlive
+		if !changed {
+			break
+		}
+	}
+
+	surviving := 0
+	for _, ok := range alive {
+		if ok {
+			surviving++
+		}
+	}
+	if surviving == 0 || surviving == len(bundle.Proxies) {
+		return nil
+	}
+
+	survivingNames := make(map[string]bool, surviving)
+	oldToNew := make(map[int]int, surviving)
+	newProxies := make([]ParsedProxy, 0, surviving)
+	var removed []string
+	removedNames := make(map[string]bool)
+	for i, p := range bundle.Proxies {
+		if alive[i] {
+			oldToNew[i] = len(newProxies)
+			p.DialerProxyIndex = nil
+			newProxies = append(newProxies, p)
+			survivingNames[p.Name] = true
+		} else {
+			removed = append(removed, p.Name)
+			removedNames[p.Name] = true
+			bundle.Warnings = append(bundle.Warnings, fmt.Sprintf("skipped proxy %q: unresolved or cyclic dialer-proxy %q", p.Name, p.DialerProxyName))
+		}
+	}
+	for name := range survivingNames {
+		delete(removedNames, name)
+	}
+	// Group and built-in names take precedence over identically named nodes.
+	for name := range removedNames {
+		if _, group := groupByTag[name]; group || isBuiltinDetourTarget(name) {
+			delete(removedNames, name)
+		}
+	}
+	for i := range bundle.Rules {
+		if removedNames[strings.TrimSpace(bundle.Rules[i].Outbound)] {
+			bundle.Rules[i].Outbound = "REJECT"
+		}
+	}
+	if removedNames[strings.TrimSpace(bundle.FinalOutbound)] {
+		bundle.FinalOutbound = "REJECT"
+	}
+	bundle.Proxies = newProxies
+
+	for i := range bundle.PolicyGroups {
+		pg := &bundle.PolicyGroups[i]
+		explicitCount := len(pg.Members) - len(pg.ProviderMemberIndices)
+		if explicitCount < 0 {
+			explicitCount = 0
+		}
+		keptMembers := make([]string, 0, len(pg.Members))
+		for _, m := range pg.Members[:explicitCount] {
+			if removedNames[strings.TrimSpace(m)] {
+				continue
+			}
+			keptMembers = append(keptMembers, m)
+		}
+		var keptProvIdx []int
+		for _, oldIdx := range pg.ProviderMemberIndices {
+			if newIdx, ok := oldToNew[oldIdx]; ok {
+				keptProvIdx = append(keptProvIdx, newIdx)
+				keptMembers = append(keptMembers, bundle.Proxies[newIdx].Name)
+			}
+		}
+		pg.retainMembers(keptMembers)
+		pg.ProviderMemberIndices = keptProvIdx
+	}
+	_ = ResolveBundleDetours(bundle)
+	return removed
+}
+
 // ValidateBundleDependencies verifies three invariants before persisting a FULL_CONFIG bundle:
 //  1. Every non-empty policy-group IncludeRegex / ExcludeRegex compiles cleanly with RE2.
 //  2. The entire explicit proxy-detour and policy-group dependency graph is acyclic (no sibling
@@ -774,21 +1143,21 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 		}
 	}
 	groupByTag := make(map[string]ParsedPolicyGroup, len(bundle.PolicyGroups))
-	compiledInclude := make(map[string]*regexp.Regexp, len(bundle.PolicyGroups))
-	compiledExclude := make(map[string]*regexp.Regexp, len(bundle.PolicyGroups))
+	compiledInclude := make(map[string]*topology.FilterRegex, len(bundle.PolicyGroups))
+	compiledExclude := make(map[string]*topology.FilterRegex, len(bundle.PolicyGroups))
 	for _, pg := range bundle.PolicyGroups {
 		if _, exists := groupByTag[pg.Tag]; !exists {
 			groupByTag[pg.Tag] = pg
 		}
 		if rawInc := strings.TrimSpace(pg.IncludeRegex); rawInc != "" {
-			re, err := regexp.Compile(rawInc)
+			re, err := topology.CompileFilterRegex(rawInc)
 			if err != nil {
 				return fmt.Errorf("invalid include regex in policy group %q: %w", pg.Tag, err)
 			}
 			compiledInclude[pg.Tag] = re
 		}
 		if rawExc := strings.TrimSpace(pg.ExcludeRegex); rawExc != "" {
-			re, err := regexp.Compile(rawExc)
+			re, err := topology.CompileFilterRegex(rawExc)
 			if err != nil {
 				return fmt.Errorf("invalid exclude regex in policy group %q: %w", pg.Tag, err)
 			}
@@ -810,108 +1179,9 @@ func ValidateBundleDependencies(bundle *ParsedBundle) error {
 		return name
 	}
 
-	// Phase 1: Full 3-color DFS across ALL explicit edges (proxy -> detour, group -> explicit member).
-	// Never short-circuit on a valid sibling: sing-box compiles every explicit edge.
-	const (
-		unvisited = 0
-		visiting  = 1
-		visited   = 2
-	)
-	color := make(map[string]int, len(nodeByName)+len(groupByTag))
-	var dfsCycle func(vertex string) error
-	dfsCycle = func(vertex string) error {
-		color[vertex] = visiting
-		if strings.HasPrefix(vertex, "P:") {
-			pName := strings.TrimPrefix(vertex, "P:")
-			if bp, ok := nodeByName[pName]; ok {
-				target := localTarget(bp.DialerProxyName)
-				if target != "" && !isBuiltinDetourTarget(target) {
-					next := ""
-					if bp.DialerProxyIndex != nil && *bp.DialerProxyIndex >= 0 && *bp.DialerProxyIndex < len(bundle.Proxies) {
-						next = "P:" + bundle.Proxies[*bp.DialerProxyIndex].Name
-					} else if _, exists := groupByTag[target]; exists {
-						next = "G:" + target
-					} else if _, exists := nodeByName[target]; exists {
-						next = "P:" + target
-					}
-					if next != "" {
-						if color[next] == visiting {
-							return fmt.Errorf("circular outbound dependency detected: %s -> %s", vertex, next)
-						}
-						if color[next] == unvisited {
-							if err := dfsCycle(next); err != nil {
-								return err
-							}
-						}
-					}
-				}
-			}
-		} else if strings.HasPrefix(vertex, "G:") {
-			tag := strings.TrimPrefix(vertex, "G:")
-			if pg, ok := groupByTag[tag]; ok {
-				explicitCount := len(pg.Members) - len(pg.ProviderMemberIndices)
-				if explicitCount < 0 {
-					explicitCount = 0
-				}
-				for _, rawMember := range pg.Members[:explicitCount] {
-					m := localTarget(rawMember)
-					if m == "" || isBuiltinDetourTarget(m) ||
-						strings.EqualFold(m, "REJECT") || strings.EqualFold(m, "REJECT-DROP") || strings.EqualFold(m, "BLOCK") {
-						continue
-					}
-					next := ""
-					if _, exists := groupByTag[m]; exists {
-						next = "G:" + m
-					} else if _, exists := nodeByName[m]; exists {
-						next = "P:" + m
-					}
-					if next != "" {
-						if color[next] == visiting {
-							return fmt.Errorf("circular outbound dependency detected: %s -> %s", vertex, next)
-						}
-						if color[next] == unvisited {
-							if err := dfsCycle(next); err != nil {
-								return err
-							}
-						}
-					}
-				}
-				for _, proxyIdx := range pg.ProviderMemberIndices {
-					if proxyIdx < 0 || proxyIdx >= len(bundle.Proxies) {
-						continue
-					}
-					next := "P:" + bundle.Proxies[proxyIdx].Name
-					if color[next] == visiting {
-						return fmt.Errorf("circular outbound dependency detected: %s -> %s", vertex, next)
-					}
-					if color[next] == unvisited {
-						if err := dfsCycle(next); err != nil {
-							return err
-						}
-					}
-				}
-			}
-		}
-		color[vertex] = visited
-		return nil
+	if nodes, groups := explicitCycles(bundle); len(nodes)+len(groups) > 0 {
+		return fmt.Errorf("circular outbound dependency detected")
 	}
-	for _, pg := range bundle.PolicyGroups {
-		v := "G:" + pg.Tag
-		if color[v] == unvisited {
-			if err := dfsCycle(v); err != nil {
-				return err
-			}
-		}
-	}
-	for _, p := range bundle.Proxies {
-		v := "P:" + p.Name
-		if color[v] == unvisited {
-			if err := dfsCycle(v); err != nil {
-				return err
-			}
-		}
-	}
-
 	// Phase 2: Verify every explicit detour target exists and can reach at least one concrete
 	// non-cyclic target (dynamic include-all skips nodes whose detour chain loops back).
 	var proxyResolvesCleanly func(bp ParsedProxy, ancestors map[string]bool, blockedGroups map[string]bool) bool
@@ -1842,7 +2112,7 @@ func ParseClashProxy(m map[string]any, dnsCfg ClashDNSConfig) (ParsedProxy, bool
 		cfg.Password = strVal(m["password"])
 		cfg.TlsEnabled = true
 		cfg.Sni = firstNonEmpty(strVal(m["sni"]), strVal(m["servername"]))
-		cfg.ObfsType = strVal(m["obfs"])
+		cfg.ObfsType = topology.NormalizeHysteria2Obfs(strVal(m["obfs"]))
 		cfg.ObfsPassword = strVal(m["obfs-password"])
 		cfg.UpMbps = parseMbps(strVal(m["up"]))
 		cfg.DownMbps = parseMbps(strVal(m["down"]))

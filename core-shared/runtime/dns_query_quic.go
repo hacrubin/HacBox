@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 
 	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/quic-go"
@@ -42,6 +43,7 @@ type queryAwareHTTP3Transport struct {
 	headers         http.Header
 	serverAddr      M.Socksaddr
 	tlsConfig       tls.Config
+	keepIdle        atomic.Bool
 	transportAccess sync.Mutex
 	transport       *http3.Transport
 }
@@ -103,6 +105,7 @@ func newQueryAwareHTTP3(
 		tlsConfig:        tlsConfig,
 	}
 	t.transport = t.newTransport()
+	t.keepIdle.Store(true)
 	return t, nil
 }
 
@@ -149,6 +152,19 @@ func (t *queryAwareHTTP3Transport) Reset() {
 	t.transport = t.newTransport()
 }
 
+func (t *queryAwareHTTP3Transport) SetKeepIdleConnections(keep bool) {
+	t.keepIdle.Store(keep)
+	if !keep {
+		t.CloseIdleConnections()
+	}
+}
+
+func (t *queryAwareHTTP3Transport) CloseIdleConnections() {
+	t.transportAccess.Lock()
+	defer t.transportAccess.Unlock()
+	t.transport.CloseIdleConnections()
+}
+
 func (t *queryAwareHTTP3Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	exMessage := message.Copy()
 	exMessage.Id = 0
@@ -170,6 +186,12 @@ func (t *queryAwareHTTP3Transport) Exchange(ctx context.Context, message *mDNS.M
 	t.transportAccess.Lock()
 	currentTransport := t.transport
 	t.transportAccess.Unlock()
+	// Release only unused sessions once the response body has been closed.
+	defer func() {
+		if !t.keepIdle.Load() {
+			currentTransport.CloseIdleConnections()
+		}
+	}()
 	response, err := currentTransport.RoundTrip(request)
 	requestBuffer.Release()
 	if err != nil {

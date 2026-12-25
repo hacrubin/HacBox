@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,6 +38,7 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
 	"github.com/hacrubin/hacbox/core-shared/controller"
+	"github.com/hacrubin/hacbox/core-shared/override"
 	"github.com/hacrubin/hacbox/core-shared/topology"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -310,6 +312,7 @@ type Server struct {
 	rulesMu                  sync.Mutex
 	settingsMu               sync.Mutex
 	opMu                     sync.Mutex
+	pendingStart             *coreStartRequest
 	state                    model.CoreState
 	statusRev                uint64
 	activeProfileID          int64
@@ -2007,10 +2010,227 @@ func (s *Server) effectiveSysProxyBypassDomains(settings model.AppSettings) []st
 	return s.effectiveSysProxyBypassDomainsFromStore(s.store, settings)
 }
 
-func (s *Server) startCore() error {
+type coreStartRequest struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	err    error
+}
+
+func (s *Server) startCore() error { return s.startCoreChecked(nil) }
+
+// Coalesce concurrent starts. Stop can cancel the download without waiting for
+// network I/O under opMu. Authorization is checked again before publication.
+func (s *Server) startCoreChecked(check func() error) (err error) {
+	s.opMu.Lock()
+	if check != nil {
+		if err = check(); err != nil {
+			s.opMu.Unlock()
+			return err
+		}
+	}
+	if current := s.pendingStart; current != nil {
+		s.opMu.Unlock()
+		<-current.done
+		return current.err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req := &coreStartRequest{done: make(chan struct{}), cancel: cancel}
+	s.pendingStart = req
+	gen := s.stopGen
+	running := s.state == model.StateRunning
+	s.opMu.Unlock()
+	defer func() {
+		cancel()
+		s.opMu.Lock()
+		if s.pendingStart == req {
+			s.pendingStart = nil
+		}
+		req.err = err
+		close(req.done)
+		s.opMu.Unlock()
+	}()
+	if !running {
+		s.bootstrapPendingCustomRuleSetsBeforeStart(ctx)
+	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	if ctx.Err() != nil || gen != s.stopGen {
+		return context.Canceled
+	}
+	if check != nil {
+		if err = check(); err != nil {
+			return err
+		}
+		if s.state == model.StateRunning {
+			return nil
+		}
+		if err = s.agentCheck(s.store, false); err != nil {
+			return err
+		}
+	}
 	return s.startRequestedCoreLocked()
+}
+
+// No host integration or user-supplied listeners run during bootstrap.
+func (s *Server) bootstrapPendingCustomRuleSetsBeforeStart(ctx context.Context) {
+	if s.rules == nil {
+		return
+	}
+	settings := s.store.Settings()
+	if !strings.EqualFold(settings.OutboundMode, "RULE") {
+		return
+	}
+	custom := s.store.CustomRuleSets()
+	var missing []model.RuleSetEntry
+	for _, rs := range custom {
+		if engine.IsBundledRuleSetTag(rs.Tag) || rs.LastUpdatedMs > 0 {
+			continue
+		}
+		if _, ready := s.rules.LocalFileInfo(rs.Tag, rs.Format); !ready {
+			missing = append(missing, rs)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+
+	active, ok := s.store.GetProfile(settings.SelectedProfileId)
+	if !ok {
+		all := s.store.Profiles()
+		if len(all) == 0 {
+			return
+		}
+		active = all[0]
+	}
+	// Raw custom configurations own their listeners and cannot be repurposed
+	// as a loopback-only bootstrap proxy.
+	if active.Config.Protocol == model.ProtocolCustom {
+		return
+	}
+	activeID := active.ID
+	var missingErr *config.MissingRuleSetsError
+	if _, err := s.buildRuntimeFromStore(s.store, activeID, settings, settings.OverrideJson); !errors.As(err, &missingErr) {
+		return
+	}
+	groupID := s.activeRoutingGroupIDFromStore(s.store, settings)
+	rules, _ := s.store.EffectiveRoutingForGroup(groupID, settings.PolicyGroupsEnabled, settings.ActiveRoutingProfileID)
+	requested := make(map[string]bool)
+	for _, r := range rules {
+		if r.Enabled {
+			for _, tag := range config.SplitTokens(r.RuleSets) {
+				requested[strings.ToLower(tag)] = true
+			}
+		}
+	}
+	if settings.PolicyGroupsEnabled {
+		for _, tag := range override.ExtractReferencedRuleSetTags(settings.OverrideJson) {
+			requested[tag] = true
+		}
+	}
+	missing = slices.DeleteFunc(missing, func(rs model.RuleSetEntry) bool { return !requested[strings.ToLower(rs.Tag)] })
+	if len(missing) == 0 || ctx.Err() != nil {
+		return
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return
+	}
+	ephemeralPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	tempSettings := settings
+	tempSettings.OutboundMode = "GLOBAL"
+	tempSettings.MixedPort = ephemeralPort
+	tempSettings.AllowLan = false
+	tempSettings.TunEnabled = false
+	tempSettings.WinBridgeEnabled = false
+	tempSettings.SystemProxyEnabled = false
+	tempSettings.ExternalController = controller.Settings{}
+	// Pin the active node. A policy group's GLOBAL default may be DIRECT.
+	tempSettings.PolicyGroupsEnabled = false
+	tempSettings.Tailscale.Enabled = false
+	tempSettings.OverrideJson = ""
+	tempSettings.PerAppEnabled = false
+	tempBuilt, err := s.buildRuntimeFromStore(s.store, activeID, tempSettings, "")
+	if err != nil {
+		return
+	}
+	tempDir, err := os.MkdirTemp("", "hacbox-rs-bootstrap-*")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(tempDir)
+
+	tempEng := engine.New(tempDir, filepath.Join(tempDir, "tmp"))
+	if err := tempEng.Start(tempBuilt.ConfigJSON); err != nil {
+		return
+	}
+
+	s.engine.LogHub().AppendSystem(2, fmt.Sprintf("bootstrapping %d pending custom rule-set(s) through temporary GLOBAL proxy", len(missing)))
+	fetchCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	type fetchedItem struct {
+		entry model.RuleSetEntry
+		file  engine.RuleSetFileBackup
+	}
+	var fetched []fetchedItem
+	for _, entry := range missing {
+		if fetchCtx.Err() != nil {
+			break
+		}
+		entryCtx, entryCancel := context.WithTimeout(fetchCtx, 20*time.Second)
+		updated, file, dlErr := s.rules.FetchViaProxy(entryCtx, entry, settings.RuleSetSource, ephemeralPort)
+		entryCancel()
+		if dlErr == nil {
+			fetched = append(fetched, fetchedItem{entry: updated, file: file})
+		}
+	}
+	if err := tempEng.Stop(); err != nil {
+		s.engine.LogHub().AppendSystem(3, "failed to stop temporary rule-set proxy")
+		return
+	}
+	if len(fetched) == 0 || ctx.Err() != nil {
+		return
+	}
+
+	release, err := s.lockRuleSetWriter()
+	if err != nil {
+		return
+	}
+	defer release()
+	curByTag := make(map[string]model.RuleSetEntry, len(s.store.CustomRuleSets()))
+	for _, rs := range s.store.CustomRuleSets() {
+		curByTag[strings.ToLower(strings.TrimSpace(rs.Tag))] = rs
+	}
+	for _, item := range fetched {
+		if ctx.Err() != nil {
+			return
+		}
+		key := strings.ToLower(strings.TrimSpace(item.entry.Tag))
+		cur, exists := curByTag[key]
+		if !exists || cur.LastUpdatedMs > 0 {
+			continue
+		}
+		if cur.URL != item.entry.URL || !strings.EqualFold(cur.Format, item.entry.Format) {
+			continue
+		}
+		backup := s.rules.BackupLocalFiles(cur.Tag)
+		if backup.Err() != nil {
+			continue
+		}
+		err := s.rules.RestoreLocalFiles(item.file)
+		if err == nil {
+			_, err = s.store.SaveCustomRuleSet(item.entry)
+		}
+		if err != nil {
+			if rb := s.rules.RestoreLocalFiles(backup); rb != nil {
+				err = errors.Join(err, rb)
+			}
+			s.engine.LogHub().AppendSystem(3, fmt.Sprintf("bootstrap publish %q: %v", cur.Tag, err))
+		}
+	}
 }
 
 func (s *Server) startRequestedCoreLocked() error {
@@ -2427,6 +2647,10 @@ func (s *Server) stopCore() error {
 }
 
 func (s *Server) stopCoreLocked() error {
+	if s.pendingStart != nil {
+		s.pendingStart.cancel()
+		s.pendingStart = nil
+	}
 	if s.bootstrap.Load() == bootstrapExpired {
 		return nil
 	}
@@ -2923,6 +3147,9 @@ func (s *Server) findRulesReferencingRuleSet(tag string) []string {
 	}
 	var names []string
 	for _, r := range s.store.Rules() {
+		if !r.Enabled {
+			continue
+		}
 		for _, tok := range config.SplitTokens(r.RuleSets) {
 			if strings.EqualFold(strings.TrimSpace(tok), target) {
 				label := strings.TrimSpace(r.Name)
@@ -2933,6 +3160,10 @@ func (s *Server) findRulesReferencingRuleSet(tag string) []string {
 				break
 			}
 		}
+	}
+	settings := s.store.Settings()
+	if settings.PolicyGroupsEnabled && slices.Contains(override.ExtractReferencedRuleSetTags(settings.OverrideJson), target) {
+		names = append(names, "configuration override")
 	}
 	return names
 }
@@ -3545,6 +3776,32 @@ func (s *Server) lockRuleSetWriter() (func(), error) {
 	return release, nil
 }
 
+func (s *Server) lockFetchedRuleSetTag(ctx context.Context, tag string, before []model.RuleSetEntry) (func(), error) {
+	release, err := s.lockRuleSetWriter()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	findTag := func(entries []model.RuleSetEntry) (model.RuleSetEntry, bool) {
+		for _, e := range entries {
+			if strings.EqualFold(e.Tag, tag) {
+				return e, true
+			}
+		}
+		return model.RuleSetEntry{}, false
+	}
+	prevEntry, hadPrev := findTag(before)
+	curEntry, hasCur := findTag(s.store.CustomRuleSets())
+	if hadPrev != hasCur || (hadPrev && !reflect.DeepEqual(prevEntry, curEntry)) {
+		release()
+		return nil, fmt.Errorf("rule-set %q changed during download; please retry", tag)
+	}
+	return release, nil
+}
+
 // Downloads must not hold the cross-process publication lock. Recheck
 // the metadata snapshot after acquiring it, before backing up or publishing.
 func (s *Server) lockFetchedRuleSets(ctx context.Context, before []model.RuleSetEntry) (func(), error) {
@@ -3867,7 +4124,8 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		s.opMu.Unlock()
 
 		if runtimeRelevantChange {
-			built, hasNodeOrDirect, buildErr := s.buildCandidateRuntimeConfig(candidate, candidate.OverrideJson)
+			builder := runtimeBuilder{Server: s, allowMissingOverrideNodes: candidate.OverrideJson == prev.OverrideJson}
+			built, hasNodeOrDirect, buildErr := builder.buildCandidate(s.store, candidate, candidate.OverrideJson)
 			if buildErr != nil {
 				if hasNodeOrDirect {
 					return nil, buildErr
@@ -3884,7 +4142,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				(strings.EqualFold(candidate.OutboundMode, "GLOBAL") || strings.EqualFold(candidate.OutboundMode, "DIRECT")) {
 				ruleCandidate := candidate
 				ruleCandidate.OutboundMode = "RULE"
-				ruleBuilt, ruleHasNode, ruleErr := s.buildCandidateRuntimeConfig(ruleCandidate, ruleCandidate.OverrideJson)
+				ruleBuilt, ruleHasNode, ruleErr := builder.buildCandidate(s.store, ruleCandidate, ruleCandidate.OverrideJson)
 				if ruleErr != nil {
 					if ruleHasNode {
 						return nil, ruleErr
@@ -4490,10 +4748,14 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 
 	case "subscription/refreshAll":
 		groups := s.store.Groups()
+		totalGroups := 0
 		updatedGroups := 0
+		failedGroups := 0
 		totalNodes := 0
+		var firstErr string
 		for _, g := range groups {
 			if g.Type == model.GroupSubscription && strings.TrimSpace(g.SubscriptionUrl) != "" {
+				totalGroups++
 				if res, err := s.refreshSubscriptionGroup(g); err == nil {
 					updatedGroups++
 					if m, ok := res.(map[string]any); ok {
@@ -4501,10 +4763,24 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 							totalNodes += c
 						}
 					}
+				} else {
+					failedGroups++
+					if firstErr == "" {
+						firstErr = fmt.Sprintf("%s: %v", g.Name, err)
+					}
 				}
 			}
 		}
-		return map[string]any{"updatedGroups": updatedGroups, "totalNodes": totalNodes, "state": s.stateSnapshot()}, nil
+		if totalGroups > 0 && updatedGroups == 0 {
+			return nil, fmt.Errorf("all %d subscription(s) failed to refresh (%s)", failedGroups, firstErr)
+		}
+		return map[string]any{
+			"totalGroups":   totalGroups,
+			"updatedGroups": updatedGroups,
+			"failedGroups":  failedGroups,
+			"totalNodes":    totalNodes,
+			"state":         s.stateSnapshot(),
+		}, nil
 
 	case "profile/exportLink":
 		var p struct {
@@ -4846,7 +5122,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		if err != nil {
 			return nil, err
 		}
-		release, err := s.lockFetchedRuleSets(ctx, before)
+		release, err := s.lockFetchedRuleSetTag(ctx, tag, before)
 		if err != nil {
 			return nil, err
 		}
@@ -4936,7 +5212,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		if err != nil {
 			return nil, err
 		}
-		release, err := s.lockFetchedRuleSets(ctx, before)
+		release, err := s.lockFetchedRuleSetTag(ctx, tag, before)
 		if err != nil {
 			return nil, err
 		}
@@ -5043,13 +5319,24 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		if s.engine.IsRunning() && !strings.EqualFold(settings.OutboundMode, "DIRECT") {
 			proxyPort = settings.MixedPort
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		// Leave time for backup, validation and reload within the 90s RPC.
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 		defer cancel()
 		prevCustom := s.store.CustomRuleSets()
 		var pending []engine.RuleSetFileBackup
 		var updatedCustom []model.RuleSetEntry
 		for _, entry := range s.rules.PreviewEntries(prevCustom) {
-			updated, file, fetchErr := s.rules.FetchEntry(ctx, entry, settings.RuleSetSource, proxyPort)
+			if fetchCtx.Err() != nil {
+				if !engine.IsBundledRuleSetTag(entry.Tag) {
+					failed := entry
+					failed.LastError = fetchCtx.Err().Error()
+					updatedCustom = append(updatedCustom, failed)
+				}
+				continue
+			}
+			entryCtx, entryCancel := context.WithTimeout(fetchCtx, 25*time.Second)
+			updated, file, fetchErr := s.rules.FetchEntry(entryCtx, entry, settings.RuleSetSource, proxyPort)
+			entryCancel()
 			if fetchErr == nil {
 				pending = append(pending, file)
 			} else {
@@ -5059,15 +5346,12 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			if !engine.IsBundledRuleSetTag(entry.Tag) {
 				updatedCustom = append(updatedCustom, updated)
 			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
 		}
 		count := len(pending)
 		if count == 0 {
 			return nil, errors.New("failed to download any rule-set")
 		}
-		release, err := s.lockFetchedRuleSets(ctx, prevCustom)
+		release, err := s.lockFetchedRuleSets(context.Background(), prevCustom)
 		if err != nil {
 			return nil, err
 		}
@@ -5695,9 +5979,7 @@ func (s *Server) handleSyncPush(requestedModules []string) (any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	// P1-12 (T29): Optimistic concurrency control with ETag If-Match / If-None-Match: *
-	// and up to 3 automatic re-download + merge retries so simultaneous cross-device pushes
-	// never silently clobber each other's updates.
+	// The transport rechecks weak validators before each PUT.
 	for attempt := 1; attempt <= 3; attempt++ {
 		local := s.currentSyncStateFromStore(s.store)
 		st := local.Settings
@@ -5708,6 +5990,7 @@ func (s *Server) handleSyncPush(requestedModules []string) (any, error) {
 
 		var prevPayload *cloudsync.SyncPayload
 		var remoteETag string
+		var baseDigest *[32]byte
 		remoteExisted := false
 		prevRaw, etag, dlErr := cloudsync.DownloadRawWithMeta(ctx, &st, s.activeProxyDialer())
 		if dlErr != nil {
@@ -5723,10 +6006,12 @@ func (s *Server) handleSyncPush(requestedModules []string) (any, error) {
 				return nil, fmt.Errorf("decode existing remote snapshot before push: %w", decErr)
 			}
 			prevPayload = dec
-			if !cloudsync.StrongETag(etag) {
-				return nil, errors.New("WebDAV requires a strong ETag to safely replace this backup")
+			if cloudsync.StrongETag(etag) {
+				remoteETag = etag
+			} else {
+				digest := sha256.Sum256(prevRaw)
+				baseDigest = &digest
 			}
-			remoteETag = etag
 			remoteExisted = true
 		}
 
@@ -5741,7 +6026,7 @@ func (s *Server) handleSyncPush(requestedModules []string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := cloudsync.UploadRawConditional(ctx, &st, s.activeProxyDialer(), encoded, remoteETag, !remoteExisted); err != nil {
+		if err := cloudsync.UploadRawMerged(ctx, &st, s.activeProxyDialer(), encoded, remoteETag, !remoteExisted, baseDigest); err != nil {
 			if errors.Is(err, cloudsync.ErrRemoteConflict) && attempt < 3 {
 				continue
 			}
@@ -5850,6 +6135,11 @@ func (s *Server) handleSyncPull(requestedModules []string) (any, error) {
 			}
 			_, ready := s.rules.LocalFileInfo(entry.Tag, entry.Format)
 			if !ready || newOrChanged {
+				if totalCtx.Err() != nil {
+					fetchErrors[tagKey] = totalCtx.Err().Error()
+					failedRuleSets = append(failedRuleSets, entry.Tag)
+					continue
+				}
 				entryCtx, entryCancel := context.WithTimeout(totalCtx, 25*time.Second)
 				downloaded, file, dlErr := s.rules.FetchEntry(entryCtx, entry, ruleSetSource, proxyPort)
 				entryCancel()
@@ -5877,9 +6167,6 @@ func (s *Server) handleSyncPull(requestedModules []string) (any, error) {
 		defer release()
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
-		if err := totalCtx.Err(); err != nil {
-			return fmt.Errorf("cloud sync pull timed out before commit: %w", err)
-		}
 
 		txBytes := make([]byte, 16)
 		_, _ = rand.Read(txBytes)
@@ -6026,7 +6313,11 @@ func (s *Server) handleSyncPull(requestedModules []string) (any, error) {
 				if !hasStartableNode {
 					stagedSettings.OutboundMode = "DIRECT"
 				}
-				built, err := s.buildRuntimeFromStore(staged, activeID, stagedSettings, stagedSettings.OverrideJson)
+				builder := runtimeBuilder{Server: s, preview: true, allowMissingOverrideNodes: true}
+				if len(localStaged.Profiles) == 0 && len(localStaged.CustomRuleSets) == 0 {
+					builder.deferredRuleSets = failedRuleSets
+				}
+				built, err := builder.build(staged, activeID, stagedSettings, stagedSettings.OverrideJson)
 				if err != nil {
 					return false, err
 				}
@@ -6756,6 +7047,47 @@ func (s *Server) repairDanglingSelectorsForGroup(
 	groupTypes := snap.GroupTypes
 	groupMembers := snap.GroupMembers
 
+	// Recursively verify a candidate sub-group actually resolves to a proxy node (never direct/block).
+	var groupResolvesToProxy func(tag string, visiting map[string]bool) bool
+	groupResolvesToProxy = func(tag string, visiting map[string]bool) bool {
+		if visiting[tag] {
+			return false
+		}
+		visiting[tag] = true
+		defer delete(visiting, tag)
+
+		gType := strings.ToLower(strings.TrimSpace(groupTypes[tag]))
+		members := groupMembers[tag]
+		if len(members) == 0 {
+			return false
+		}
+		resolves := func(member string) bool {
+			if pid, ok := topology.ParseProfileIDFromTag(member); ok {
+				_, exists := staged.GetProfile(pid)
+				return exists
+			}
+			return groupTypes[member] != "" && groupResolvesToProxy(member, visiting)
+		}
+		switch gType {
+		case "urltest", "fallback":
+			// Automatic groups can switch to any member, including DIRECT.
+			for _, member := range members {
+				if !resolves(member) {
+					return false
+				}
+			}
+			return true
+		case "selector":
+			selected := snap.Selections[tag]
+			if selected == "" {
+				selected = members[0]
+			}
+			return resolves(selected)
+		default:
+			return false
+		}
+	}
+
 	activeGroupID := s.activeRoutingGroupIDFromStore(staged, st)
 	syncGlobalSelection := targetGroupID == activeGroupID
 	rules, defaultFinal := staged.EffectiveRoutingForGroup(targetGroupID, true, st.ActiveRoutingProfileID)
@@ -6830,12 +7162,31 @@ func (s *Server) repairDanglingSelectorsForGroup(
 				}
 			}
 		}
-		if replacementID <= 0 {
-			if strict && protected[pg.Tag] {
+		var replacementRef string
+		if replacementID > 0 {
+			replacementRef = fmt.Sprintf("node:%d", replacementID)
+		} else {
+			for _, m := range members {
+				if m == "direct" || m == "block" {
+					continue
+				}
+				if groupTypes[m] != "" && groupResolvesToProxy(m, make(map[string]bool)) {
+					replacementRef = "pg:" + m
+					break
+				}
+			}
+		}
+		if replacementRef == "" {
+			// A non-primary empty scoped group already compiles fail-closed to ["block"] without
+			// widening direct traffic; only fail hard if the primary group has no proxy or if
+			// an active protected group would fall back to direct instead of block.
+			nonPrimaryFailClosed := pg.Tag != primaryTag &&
+				len(members) == 1 && members[0] == "block"
+			if strict && protected[pg.Tag] && !nonPrimaryFailClosed {
 				return fmt.Errorf("no selectable proxy node remains in policy group %q", pg.Tag)
 			}
-			// Keep the original node intent on idle groups. Clearing it would
-			// make a later activation indistinguishable from a first import.
+			// Keep the original node intent on idle or fail-closed groups. Clearing it would
+			// make a later activation/refresh indistinguishable from a first import.
 			if isLost {
 				if err := staged.UpdatePolicyGroupSelectionForOrigin(pg.Tag, previous, pg.OriginGroupId); err != nil {
 					return err
@@ -6843,8 +7194,14 @@ func (s *Server) repairDanglingSelectorsForGroup(
 			}
 			continue
 		}
-		if err := staged.UpdatePolicyGroupSelectionForOrigin(pg.Tag, fmt.Sprintf("node:%d", replacementID), pg.OriginGroupId); err != nil {
+		if err := staged.UpdatePolicyGroupSelectionForOrigin(pg.Tag, replacementRef, pg.OriginGroupId); err != nil {
 			return err
+		}
+		pg.Selected = replacementRef
+		if replacementID > 0 {
+			snap.Selections[pg.Tag] = topology.NodeTag(replacementID)
+		} else {
+			snap.Selections[pg.Tag] = strings.TrimPrefix(replacementRef, "pg:")
 		}
 	}
 	return nil

@@ -332,7 +332,10 @@ func TestGlobalModeValidatesOverrideSaveAndSubscriptionRefresh(t *testing.T) {
 		t.Fatalf("expected valid override to save in GLOBAL mode, got %v", err)
 	}
 
-	// Refreshing subscription in GLOBAL mode that drops the override-pinned node must fail and preserve existing nodes.
+	// Refreshing subscription when the airport drops the override-pinned node must succeed
+	// (never permanently bricking future refreshes), while runtime RULE compilation degrades
+	// the orphaned MATCH,node:<id> rule fail-closed to "block" with a warning and preserves
+	// the original override text for user inspection/recovery.
 	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "proxies:\n  - {name: US-1, type: socks5, server: 127.0.0.1, port: 1080}\n")
 	}))
@@ -349,11 +352,33 @@ func TestGlobalModeValidatesOverrideSaveAndSubscriptionRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.refreshSubscriptionGroup(grp); err == nil {
-		t.Fatal("expected subscription refresh in GLOBAL mode to reject dropping override-pinned node")
+	if _, err := s.refreshSubscriptionGroup(grp); err != nil {
+		t.Fatalf("subscription refresh must survive airport deleting an override-pinned node: %v", err)
 	}
-	if _, ok := s.store.GetProfile(second.ID); !ok {
-		t.Fatal("rejected refresh in GLOBAL mode dropped pinned profile")
+	if s.store.Settings().OverrideJson != validOv {
+		t.Fatalf("expected original overrideJson preserved for recovery, got %q", s.store.Settings().OverrideJson)
+	}
+	ruleSt := s.store.Settings()
+	ruleSt.OutboundMode = "RULE"
+	built, err := s.buildRuntimeFromStore(s.store, s.store.Profiles()[0].ID, ruleSt, ruleSt.OverrideJson)
+	if err != nil {
+		t.Fatalf("runtime build with orphaned override node must fail-closed to block, got err: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(built.ConfigJSON), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	routeObj, _ := parsed["route"].(map[string]any)
+	rulesList, _ := routeObj["rules"].([]any)
+	var lastRule map[string]any
+	if len(rulesList) > 0 {
+		lastRule, _ = rulesList[len(rulesList)-1].(map[string]any)
+	}
+	if lastRule == nil || lastRule["action"] != "reject" {
+		t.Fatalf("expected orphaned override MATCH node to degrade fail-closed to reject catch-all rule, got lastRule=%+v final=%v", lastRule, routeObj["final"])
+	}
+	if !strings.Contains(strings.Join(built.Warnings, "\n"), "blocked until updated") {
+		t.Fatalf("expected clear warning about blocked override node, got %v", built.Warnings)
 	}
 }
 

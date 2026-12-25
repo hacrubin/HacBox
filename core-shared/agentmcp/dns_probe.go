@@ -71,10 +71,27 @@ func observedTransport(t adapter.DNSTransport) adapter.DNSTransport {
 	switch t.(type) {
 	case adapter.FakeIPTransport, adapter.DNSTransportWithEnvironment:
 		return t
-	case adapter.DNSTransportWithPreferredDomain:
-		return &preferredDNS{&observedDNS{t}}
 	}
-	return &observedDNS{t}
+	observed := &observedDNS{t}
+	keeper, idle := t.(adapter.IdleConnectionKeeper)
+	if _, preferred := t.(adapter.DNSTransportWithPreferredDomain); preferred {
+		p := &preferredDNS{observed}
+		if idle {
+			return &struct {
+				*preferredDNS
+				adapter.IdleConnectionKeeper
+			}{p, keeper}
+		}
+		return p
+	}
+	// A transport without an idle pool must retain the router's Reset fallback.
+	if idle {
+		return &struct {
+			*observedDNS
+			adapter.IdleConnectionKeeper
+		}{observed, keeper}
+	}
+	return observed
 }
 
 type observedDNS struct{ adapter.DNSTransport }

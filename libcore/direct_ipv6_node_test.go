@@ -368,7 +368,9 @@ func TestParseFullSubscriptionJsonRejectsUnsupportedGoRe2Filter(t *testing.T) {
 		{"named_capture", "^(?<region>TW)[0-9]+$", true},
 		{"posix_digit", "^TW[[:digit:]]+$", true},
 		{"octal_escape", `^\124W01$`, true},
-		{"lookahead", "^(?!office).*", false},
+		{"lookahead", "^(?!office).*", true},
+		{"lookbehind", "(?<=TW)01", false},
+		{"unclosed", "[unclosed", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := fmt.Sprintf(`proxies:

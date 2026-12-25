@@ -944,6 +944,90 @@ impl UiStrings {
         }
     }
 
+    pub fn data_dir_error(&self, err: &hacbox_platform::PlatformError) -> String {
+        use hacbox_platform::{DataDirError, PlatformError};
+        let msg = match err {
+            PlatformError::DataDir(DataDirError::Empty) => match self.locale {
+                ResolvedLocale::ZhCn => "数据目录路径不能为空",
+                ResolvedLocale::ZhTw => "資料目錄路徑不能為空",
+                ResolvedLocale::En => "Data directory path cannot be empty.",
+            },
+            PlatformError::DataDir(DataDirError::ControlChars) => match self.locale {
+                ResolvedLocale::ZhCn => "数据目录路径包含非法控制字符",
+                ResolvedLocale::ZhTw => "資料目錄路徑包含無效的控制字元",
+                ResolvedLocale::En => "Data directory path contains invalid control characters.",
+            },
+            PlatformError::DataDir(DataDirError::NotAbsolute) => match self.locale {
+                ResolvedLocale::ZhCn => "数据目录必须填写完整绝对路径",
+                ResolvedLocale::ZhTw => "資料目錄必須填寫完整的絕對路徑",
+                ResolvedLocale::En => "Data directory must be an absolute path.",
+            },
+            PlatformError::DataDir(DataDirError::FilesystemRoot) => match self.locale {
+                ResolvedLocale::ZhCn => "不能直接选择磁盘根目录作为数据目录",
+                ResolvedLocale::ZhTw => "不能直接選擇磁碟根目錄作為資料目錄",
+                ResolvedLocale::En => "Data directory cannot be a filesystem root.",
+            },
+            PlatformError::DataDir(DataDirError::SameOrContainsInstallDir) => match self.locale {
+                ResolvedLocale::ZhCn => {
+                    "不能直接选择程序安装目录或其上级目录；如需放在安装目录内，请指定独立子文件夹（例如 profile 或 data）"
+                }
+                ResolvedLocale::ZhTw => {
+                    "不能直接選擇程式安裝目錄或其上層目錄；如需放在安裝目錄內，請指定獨立子資料夾（例如 profile 或 data）"
+                }
+                ResolvedLocale::En => {
+                    "Cannot use the application installation folder or a parent containing it. To keep data portable inside the install folder, use a dedicated subfolder (e.g. profile or data)."
+                }
+            },
+            PlatformError::DataDir(DataDirError::ReservedInstallSubdir) => match self.locale {
+                ResolvedLocale::ZhCn => {
+                    "不能使用安装目录下的程序内置文件夹（如 resources），请改用独立子文件夹（例如 profile 或 data）"
+                }
+                ResolvedLocale::ZhTw => {
+                    "不能使用安裝目錄下的程式內建資料夾（如 resources），請改用獨立子資料夾（例如 profile 或 data）"
+                }
+                ResolvedLocale::En => {
+                    "Cannot use a reserved application subfolder (such as resources). Please choose a dedicated subfolder such as profile or data."
+                }
+            },
+            PlatformError::DataDir(DataDirError::TargetIsFile) => match self.locale {
+                ResolvedLocale::ZhCn => "目标路径已存在同名文件，请选择文件夹路径",
+                ResolvedLocale::ZhTw => "目標路徑已存在同名檔案，請選擇資料夾路徑",
+                ResolvedLocale::En => {
+                    "Target path is an existing file. Please choose a folder path."
+                }
+            },
+            PlatformError::DataDir(DataDirError::OverlapsCurrentDir) => match self.locale {
+                ResolvedLocale::ZhCn => "开启数据迁移时，目标目录不能与当前数据目录互相包含",
+                ResolvedLocale::ZhTw => "開啟資料遷移時，目標目錄不能與目前資料目錄互相包含",
+                ResolvedLocale::En => {
+                    "When migrating data, the target folder cannot be inside or contain the current data directory."
+                }
+            },
+            PlatformError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {
+                match self.locale {
+                    ResolvedLocale::ZhCn => {
+                        "目标目录没有写入权限（如位于 Program Files 下），请换到其他可写目录"
+                    }
+                    ResolvedLocale::ZhTw => {
+                        "目標目錄沒有寫入權限（如位於 Program Files 下），請改選其他可寫目錄"
+                    }
+                    ResolvedLocale::En => {
+                        "No write permission for the target directory (e.g. under Program Files). Please choose a writable folder."
+                    }
+                }
+            }
+            PlatformError::Io(io_err) => {
+                return match self.locale {
+                    ResolvedLocale::ZhCn => format!("无法访问或写入目标目录：{io_err}"),
+                    ResolvedLocale::ZhTw => format!("無法存取或寫入目標目錄：{io_err}"),
+                    ResolvedLocale::En => format!("Failed to access or write target directory: {io_err}"),
+                };
+            }
+            other => return other.to_string(),
+        };
+        msg.to_string()
+    }
+
     pub fn agent_action(&self, method: &str) -> &'static str {
         let (cn, tw, en) = match method {
             "agent/core/start" => ("启动内核", "啟動核心", "Started the core"),

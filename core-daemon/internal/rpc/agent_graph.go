@@ -308,7 +308,7 @@ func (s *Server) checkOverride(view *store.Store, warnings *[]string) error {
 func newRemoteEntry(p agentParams) (model.RuleSetEntry, error) {
 	u, e := url.Parse(p.URL)
 	tag, err := engine.ValidateRuleSetTag(p.Tag)
-	if err != nil || tag != p.Tag || engine.IsBundledRuleSetTag(tag) || strings.TrimSpace(p.Name) == "" || p.Format != "binary" && p.Format != "source" || e != nil || u.Hostname() == "" || u.Scheme != "https" && u.Scheme != "http" {
+	if err != nil || engine.IsBundledRuleSetTag(tag) || strings.TrimSpace(p.Name) == "" || p.Format != "binary" && p.Format != "source" || e != nil || u.Hostname() == "" || u.Scheme != "https" && u.Scheme != "http" {
 		return model.RuleSetEntry{}, agent.ErrInvalid
 	}
 	return model.RuleSetEntry{Tag: tag, Name: p.Name, URL: p.URL, Format: p.Format, SourceType: "REMOTE_URL"}, nil
@@ -316,6 +316,9 @@ func newRemoteEntry(p agentParams) (model.RuleSetEntry, error) {
 
 func removeAgentEntry(view *store.Store, tag string) error {
 	for _, r := range view.Rules() {
+		if !r.Enabled {
+			continue
+		}
 		if slices.ContainsFunc(config.SplitTokens(r.RuleSets), func(t string) bool { return strings.EqualFold(t, tag) }) {
 			return agent.ErrConfig
 		}

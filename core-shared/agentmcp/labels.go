@@ -12,12 +12,15 @@ import (
 // Labels can contain connection links, credentials or provider metadata.
 // Keep unstructured tokens masked even when embedded in an otherwise safe name.
 var (
-	ruleTag     = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._!-]{0,63}$`) })
+	ruleTag     = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._@!-]{0,63}$`) })
 	unsafeLabel = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(?i)://|[\\?=\x00-\x1f\x7f]|-----begin |bearer\s+|tskey-|hb_mcp_|(?:authorization|authkey|password|psk|uuid|secret|token)\s*:|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}`)
+		return regexp.MustCompile(`(?i)://|[\\?\x00-\x1f\x7f]|-----begin |bearer\s+|tskey-|hb_mcp_|(?:authorization|authkey|auth|password|passwd|private[-_ ]?key|psk|uuid|secret|token|apikey|api_key|pass|pwd|cookie|session|sig|signature|key)\s*[:=]|&[a-z0-9_.-]+=|[a-z0-9_+/=-]{16,}=|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{32,}`)
 	})
-	bandwidthLabel = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?i)^[^@:/]+@[0-9]+(?:\.[0-9]+)?[kmgt]?bps$`) })
-	longToken      = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`[a-zA-Z0-9_+/-]{32,}`) })
+	emailOrUserInfo = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)[^\s@:/]+@[^\s@:/]+\.[a-z]{2,}|[^\s@:/]+:[^\s@:/]+@[^\s@:/]+`)
+	})
+	dohPath   = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^/[a-zA-Z0-9._/-]*$`) })
+	longToken = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`[a-zA-Z0-9_+/-]{32,}`) })
 	namePart       = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`^(?:[A-Z]?[a-z]+(?:[A-Z][a-z]+)*|[A-Z]{1,12}|[0-9]{1,4}[A-Za-z]{0,6})[0-9]{0,4}$`)
 	})
@@ -40,7 +43,7 @@ func opaqueToken(token string, rule bool) bool {
 }
 
 func safeLabel(s string, rule bool) string {
-	if len(s) > 512 || unsafeLabel().MatchString(s) || strings.HasPrefix(s, "/") || (strings.Contains(s, "@") && !bandwidthLabel().MatchString(s)) {
+	if len(s) > 512 || unsafeLabel().MatchString(s) || strings.HasPrefix(s, "/") || emailOrUserInfo().MatchString(s) {
 		return "[redacted]"
 	}
 	for _, token := range longToken().FindAllString(s, -1) {
@@ -124,6 +127,52 @@ func CIDRListLabel(raw string) string {
 		out = append(out, token)
 	}
 	return strings.Join(out, ", ")
+}
+
+// ValidDNSAddress validates a user-supplied DNS resolver written via CLI/MCP.
+// Unlike RedactDNS (which masks custom DoH paths on read so secret profile paths are never leaked),
+// writes permit clean custom-path HTTPS/H3 DoH URLs (e.g. NextDNS, Control D, AliDNS /resolve).
+func ValidDNSAddress(raw string) bool {
+	value := strings.TrimSpace(raw)
+	if value == "" || len(value) > 300 {
+		return false
+	}
+	if value == "local" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(value); err == nil && addr.Zone() == "" {
+		return true
+	}
+	if strings.ContainsAny(value, "?#%\r\n\t ") {
+		return false
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.User != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	switch u.Scheme {
+	case "https", "h3", "tls", "tcp", "quic", "udp", "dhcp":
+	default:
+		return false
+	}
+	host := u.Hostname()
+	if _, err := netip.ParseAddr(host); err != nil && (DomainLabel(host) != host || strings.HasPrefix(host, ".") || strings.ContainsAny(host, "*+") || strings.Contains(u.Host, "[")) {
+		return false
+	}
+	if p := u.Port(); p != "" {
+		if n, e := strconv.ParseUint(p, 10, 16); e != nil || n == 0 {
+			return false
+		}
+	}
+	if u.Path != "" && u.Path != "/" {
+		if u.Scheme != "https" && u.Scheme != "h3" {
+			return false
+		}
+		if strings.Contains(u.Path, "..") || !dohPath().MatchString(u.Path) {
+			return false
+		}
+	}
+	return true
 }
 
 // RedactDNS is only for the two resolver settings. Never extend the URL

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -207,7 +208,9 @@ func loadOwnershipRecordRegistry() (*OwnershipRecord, error) {
 	}
 	var rec OwnershipRecord
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
-		return nil, err
+		// Self-heal corrupted registry records instead of permanently blocking Enable().
+		_ = deleteOwnershipRecordRegistry()
+		return nil, nil
 	}
 	return &rec, nil
 }
@@ -363,24 +366,17 @@ func prepareOwnershipWriteAheadLocked(
 		activeOwnDriver.nowUnixMs(),
 		allowInheritWhenDisabled,
 	)
-	exe, err := activeOwnDriver.executablePath()
-	if err != nil {
-		return nil, nil, fmt.Errorf("resolve core executable for logon recovery: %w", err)
-	}
-	cmd := buildRunOnceCommand(exe, rec.DataDir)
-	if cmd == "" {
-		return nil, nil, errors.New("build RunOnce recovery command failed (empty or exceeds Windows UTF-16 limit)")
-	}
 	if err := activeOwnDriver.saveRecord(rec); err != nil {
 		return nil, nil, fmt.Errorf("persist proxy ownership record: %w", err)
 	}
-	if err := activeOwnDriver.setRunOnce(cmd); err != nil {
-		if existing != nil {
-			_ = activeOwnDriver.saveRecord(existing)
-		} else {
-			_ = activeOwnDriver.deleteRecord()
-		}
-		return nil, nil, fmt.Errorf("register RunOnce proxy recovery: %w", err)
+	// RunOnce is a best-effort crash recovery supplement (capped at 259 UTF-16 chars and
+	// potentially locked by enterprise GPO). OwnershipRecord is already persisted above.
+	if exe, exeErr := activeOwnDriver.executablePath(); exeErr != nil {
+		log.Printf("sysproxy: RunOnce recovery skipped (resolve executable failed): %v", exeErr)
+	} else if cmd := buildRunOnceCommand(exe, rec.DataDir); cmd == "" {
+		log.Printf("sysproxy: RunOnce recovery skipped (command exceeds Windows 259 UTF-16 limit)")
+	} else if err := activeOwnDriver.setRunOnce(cmd); err != nil {
+		log.Printf("sysproxy: RunOnce recovery registration failed (continuing with ownership record): %v", err)
 	}
 	commit = func() {
 		if rec.PendingTarget == "" {

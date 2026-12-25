@@ -238,7 +238,8 @@ pub fn is_reserved_desktop_method(method: &str) -> bool {
 /// Default timeout per RPC method (fixing `ruleset/updateAll` vs legacy `rules/updateRuleSets`).
 pub fn default_timeout_ms(method: &str) -> u64 {
     match method {
-        rpc_method::POLICY_TEST_GROUP
+        rpc_method::CORE_START
+        | rpc_method::POLICY_TEST_GROUP
         | rpc_method::URLTEST_BATCH
         | rpc_method::GROUP_IMPORT_FILE
         | rpc_method::GROUP_EXPORT_FILE
@@ -471,6 +472,10 @@ mod tests {
         assert!(uniq.contains("agent/rollback/apply"));
         assert!(uniq.contains("ruleset/updateAll"));
         assert!(!uniq.contains("rules/updateRuleSets"));
+        assert_eq!(
+            default_timeout_ms(rpc_method::CORE_START),
+            LONG_RUNNING_RPC_TIMEOUT_MS
+        );
         assert_eq!(
             default_timeout_ms(rpc_method::RULESET_UPDATE_ALL),
             LONG_RUNNING_RPC_TIMEOUT_MS

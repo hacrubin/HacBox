@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"io/fs"
 	"os"
@@ -238,7 +239,7 @@ func writeApplyResult(plan *WindowsUpdatePlan, ok bool, applyErr error) {
 //   - Transactional mirror: replaced files are backed up before mutation and rolled back
 //     completely if any copy error or service restart failure occurs.
 //   - Non-elevated relaunch: the normal-privilege parent relaunches HacBox.exe --show detached.
-func ApplyWindowsUpdate(planPath string, privilegedOnly bool) error {
+func ApplyWindowsUpdate(planPath string, privilegedOnly bool) (result error) {
 	raw, err := os.ReadFile(planPath)
 	if err != nil {
 		return fmt.Errorf("read update plan: %w", err)
@@ -252,11 +253,33 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) error {
 	}
 
 	logger := &updateLogger{path: plan.LogPath}
-
+	// Keep a handle in both processes so the install remains exclusive even
+	// if the GUI exits or the parent times out while waiting for elevation.
+	lease, err := acquireUpdateLease(plan.InstallDir, privilegedOnly)
+	if err != nil {
+		logger.logf("ERROR: acquire update lease (privileged=%v): %v", privilegedOnly, err)
+		return err
+	}
+	defer windows.CloseHandle(lease)
 	if privilegedOnly {
 		return runPrivilegedUpdateStep(&plan, logger)
 	}
-
+	defer func() {
+		if errors.Is(result, errElevatedTimeout) {
+			return
+		}
+		// Windows holds the executable open until exit. The next preparation
+		// may reclaim this task only after the helper reports completion.
+		if exe, err := os.Executable(); err == nil {
+			dir := filepath.Dir(exe)
+			if strings.HasPrefix(filepath.Base(dir), "task-") && strings.HasPrefix(filepath.Base(exe), "hacbox-updater-") {
+				marker, err := os.OpenFile(filepath.Join(dir, ".hacbox-finished"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+				if err == nil {
+					_ = marker.Close()
+				}
+			}
+		}
+	}()
 	logger.logf("=== Native HacBox update start pid=%d installDir=%s ===", plan.PidToWait, plan.InstallDir)
 
 	if plan.PidToWait > 0 {
@@ -350,6 +373,39 @@ func ApplyWindowsUpdate(planPath string, privilegedOnly bool) error {
 	relaunchHacBox(&plan, logger)
 	logger.logf("=== Native HacBox update complete ===")
 	return nil
+}
+
+// A named kernel object is released automatically if the updater exits.
+func acquireUpdateLease(installDir string, child bool) (windows.Handle, error) {
+	h := fnv.New64a()
+	_, _ = io.WriteString(h, strings.ToLower(filepath.Clean(installDir)))
+	name, err := windows.UTF16PtrFromString(fmt.Sprintf("Local\\HacBox.Update.%016x", h.Sum64()))
+	if err != nil {
+		return 0, err
+	}
+	if child {
+		return windows.OpenMutex(windows.SYNCHRONIZE, false, name)
+	}
+	var sa *windows.SecurityAttributes
+	// Allow a separate Administrator account (over-the-shoulder UAC from a
+	// standard user session) to open the session-local lease with SYNCHRONIZE.
+	if tu, tuErr := windows.GetCurrentProcessToken().GetTokenUser(); tuErr == nil && tu != nil && tu.User.Sid != nil {
+		if sid := tu.User.Sid.String(); sid != "" {
+			sddl := fmt.Sprintf("D:(A;;GA;;;SY)(A;;GA;;;%s)(A;;0x00100000;;;BA)", sid)
+			if sd, sdErr := windows.SecurityDescriptorFromString(sddl); sdErr == nil {
+				sa = &windows.SecurityAttributes{
+					Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+					SecurityDescriptor: sd,
+				}
+			}
+		}
+	}
+	handle, err := windows.CreateMutex(sa, false, name)
+	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		_ = windows.CloseHandle(handle)
+		return 0, fmt.Errorf("an update for this installation is already running")
+	}
+	return handle, err
 }
 
 func runPrivilegedUpdateStep(plan *WindowsUpdatePlan, logger *updateLogger) error {

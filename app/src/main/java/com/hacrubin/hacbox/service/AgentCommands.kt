@@ -175,7 +175,7 @@ internal fun AppSettings.patchAgentSettings(patch: JsonObject): AppSettings {
         patch[key]?.let { Json.decodeFromJsonElement<DomainStrategyOption>(it) } ?: current
     fun dns(key: String, current: String): String = text(key)?.let { raw ->
         val trimmed = raw.trim()
-        require(trimmed.isNotEmpty() && agentDns(trimmed) == trimmed)
+        require(trimmed.isNotEmpty() && isValidAgentDnsAddress(trimmed))
         trimmed
     } ?: current
     fun localSuffixes(current: String): String = text("localDnsDomainSuffixes")?.let { raw ->

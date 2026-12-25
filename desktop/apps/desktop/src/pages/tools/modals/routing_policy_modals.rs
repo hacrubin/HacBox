@@ -31,17 +31,18 @@ use crate::commands::AppCommand;
 const INFO_NODE_FILTER_REGEX: &str = "剩余流量|套餐到期|过期|官网|流量重置";
 
 fn is_valid_ruleset_tag(tag: &str) -> bool {
-    let bytes = tag.as_bytes();
-    if bytes.len() < 2 || bytes.len() > 48 {
+    let trimmed = tag.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || trimmed.contains("..") {
         return false;
     }
     let first = bytes[0];
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+    if !first.is_ascii_alphanumeric() {
         return false;
     }
-    bytes
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    bytes.iter().all(|&b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'!' | b'@')
+    })
 }
 
 fn split_non_empty_lines(raw: &str) -> Vec<String> {

@@ -344,7 +344,7 @@ type AgentOverrideCandidate struct {
 
 func AgentApplyOverride(config, raw, hosts, primary, mode string) (*AgentOverrideCandidate, error) {
 	var notes []string
-	out, err := applyConfigOverrideMode(config, raw, hosts, primary, mode, &notes)
+	out, err := applyConfigOverrideMode(config, raw, hosts, primary, mode, false, &notes)
 	if err != nil {
 		return nil, err
 	}

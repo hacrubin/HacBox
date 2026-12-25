@@ -17,6 +17,11 @@ internal object SubscriptionCompat {
     private val realityKey = Regex("[A-Za-z0-9_-]{43}")
     private val realityShortId = Regex("(?:[0-9a-fA-F]{2}){0,8}")
 
+    fun hysteria2Obfs(value: String): String = when (val name = value.trim().lowercase()) {
+        "", "none" -> ""
+        else -> name
+    }
+
     fun transport(value: String): String = when (val name = value.trim().lowercase()) {
         "", "none", "raw" -> "tcp"
         "websocket" -> "ws"
@@ -37,8 +42,10 @@ internal object SubscriptionCompat {
 
     private fun canSelectWithoutCore(config: ProxyConfig): Boolean = when (config.protocol) {
         ProxyProtocol.SHADOWSOCKS -> validPlugin(config) && config.ssUotVersion in 0..2 && validShadowsocksKey(config)
-        ProxyProtocol.HYSTERIA2 -> config.obfsType.isBlank() ||
-            (config.obfsType in setOf("salamander", "gecko") && config.obfsPassword.isNotEmpty())
+        ProxyProtocol.HYSTERIA2 -> {
+            val obfs = hysteria2Obfs(config.obfsType)
+            obfs.isEmpty() || (obfs in setOf("salamander", "gecko") && config.obfsPassword.isNotEmpty())
+        }
         ProxyProtocol.TUIC -> runCatching { java.util.UUID.fromString(config.uuid) }.isSuccess
         ProxyProtocol.VLESS, ProxyProtocol.VMESS, ProxyProtocol.TROJAN ->
             transport(config.transport) in supportedTransports && (!config.realityEnabled ||

@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use data_dir::{
-    DATA_DIR_POINTER_FILE, default_os_data_dir, migrate_data_dir_contents, path_is_within,
-    paths_equal, read_custom_data_dir, validate_custom_data_dir, write_custom_data_dir,
+    DATA_DIR_POINTER_FILE, DataDirError, default_os_data_dir, migrate_data_dir_contents,
+    path_is_within, paths_equal, read_custom_data_dir, validate_custom_data_dir,
+    write_custom_data_dir,
 };
 pub use local_time::os_local_calendar_from_unix_secs;
 pub use target::{CpuArch, DesktopTarget, PlatformKind, classify_desktop_asset_key};

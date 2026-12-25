@@ -447,11 +447,19 @@ class HacBoxRepository(
                         allowedGroups.add(gid)
                     }
                 }
+                val includeRe = entity.includeRegex.trim().takeIf { it.isNotEmpty() }
+                    ?.let { runCatching { Regex(it) }.getOrNull() }
                 val excludeRe = entity.excludeRegex.trim().takeIf { it.isNotEmpty() }
                     ?.let { runCatching { Regex(it) }.getOrNull() }
                 for (p in allProfiles) {
                     if (allowedGroups.isNotEmpty() && p.groupId !in allowedGroups) continue
-                    if (excludeRe != null && excludeRe.containsMatchIn(p.name)) continue
+                    val matchName = if (entity.originGroupId > 0L) {
+                        decodeConfig(p).sourceName.ifBlank { p.name }
+                    } else {
+                        p.name
+                    }
+                    if (includeRe != null && !includeRe.containsMatchIn(matchName)) continue
+                    if (excludeRe != null && excludeRe.containsMatchIn(matchName)) continue
                     eligibleIds.add(p.id)
                 }
             }
@@ -596,7 +604,13 @@ class HacBoxRepository(
         }
         val incoming = pickDefaultProfile(profiles, remap[current.selectedProfileId])
         for (candidate in subscriptionCandidates(current, groupId, incoming, active, checkDependencies, remap)) {
-            validateCandidateConfig(appContext, candidate, requireNodeForPreview = true, verifyPolicy = true).getOrElse { err ->
+            validateCandidateConfig(
+                appContext,
+                candidate,
+                requireNodeForPreview = true,
+                verifyPolicy = true,
+                allowMissingOverrideNodes = true,
+            ).getOrElse { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
                 val reason = CoreBridge.subscriptionValidationReason(err)
                 error("Invalid subscription configuration ($reason). Existing profiles preserved.")
@@ -631,7 +645,7 @@ class HacBoxRepository(
             check(!hasSubscriptionPolicies(groupId)) { "Subscription returned nodes without policies. Existing configuration preserved." }
         }
 
-        val bundle = (prepared ?: CoreBridge.parseFullSubscription(rawBody, proxyPort, userAgent)).getOrElse { err ->
+        val rawBundle = (prepared ?: CoreBridge.parseFullSubscription(rawBody, proxyPort, userAgent)).getOrElse { err ->
             if (isNonFullConfigFormatError(err)) {
                 checkPolicyFallback()
                 return null
@@ -639,33 +653,11 @@ class HacBoxRepository(
             throw IllegalStateException(err.message ?: "Full subscription validation failed", err)
         }
         if (isRefresh) verifyBeforeWrite?.invoke(groupId, 0)
-        if (!bundle.hasFullConfig) checkPolicyFallback()
+        if (!rawBundle.hasFullConfig) checkPolicyFallback()
         val existingProfiles = if (isRefresh) db.profileDao().getByGroup(groupId) else emptyList()
-        if (bundle.providerFetchFailures.isNotEmpty()) {
-            if (bundle.proxies.isEmpty() || (isRefresh && existingProfiles.isNotEmpty())) {
-                throw IllegalStateException(
-                    "Proxy provider fetch failed (${bundle.providerFetchFailures.joinToString(", ")}); existing nodes preserved",
-                )
-            }
-        }
+        val bundle = rawBundle
         if (isRefresh && existingProfiles.isNotEmpty() && bundle.proxies.isEmpty()) {
             throw IllegalStateException("Subscription refresh yielded no valid proxy nodes; existing nodes preserved")
-        }
-        if (isRefresh && existingProfiles.isNotEmpty()) {
-            val emptyScoped = bundle.policyGroups
-                .filter { it.useProviders.isNotEmpty() && !it.includeAllNodes && it.members.isEmpty() }
-                .map { it.tag }
-            if (emptyScoped.isNotEmpty()) {
-                val prevHadMembers = db.policyGroupDao().getByOriginGroup(groupId)
-                    .filter { decodePolicyGroup(it).memberRefs.isNotEmpty() }
-                    .mapTo(HashSet()) { it.tag }
-                val lost = emptyScoped.filter { it in prevHadMembers }
-                if (lost.isNotEmpty()) {
-                    throw IllegalStateException(
-                        "Policy group(s) ${lost.joinToString(", ")} matched no nodes from declared proxy-provider(s); existing configuration preserved",
-                    )
-                }
-            }
         }
         if (bundle.proxies.isEmpty() && bundle.policyGroups.isEmpty()) return null
         if (bundle.dependencyError.isNotBlank()) {
@@ -762,9 +754,6 @@ class HacBoxRepository(
 
             val curOverrideSettings = settings.current()
             val stagedOverride = remapOverrideJson(curOverrideSettings.overrideJson, profileIdMap)
-            if (isRefresh && curOverrideSettings.policyGroupsEnabled) {
-                checkOverrideNodeRemoval(stagedOverride, oldGroupIdSet - profileIdMap.keys)
-            }
             val liveIds = db.profileDao().getAll().mapTo(HashSet()) { it.id }
             fun remapPrevSelected(raw: String): String {
                 val t = raw.trim()
@@ -1004,7 +993,7 @@ class HacBoxRepository(
             val parsedHttpUrl = url.toHttpUrlOrNull()
             val hasBasicAuth = parsedHttpUrl != null &&
                 (parsedHttpUrl.username.isNotEmpty() || parsedHttpUrl.password.isNotEmpty())
-            val effectiveClient = if (hasBasicAuth && parsedHttpUrl != null) {
+            val effectiveClient = if (hasBasicAuth) {
                 val origScheme = parsedHttpUrl.scheme
                 val origHost = parsedHttpUrl.host
                 val origPort = parsedHttpUrl.port
@@ -1025,7 +1014,7 @@ class HacBoxRepository(
             } else {
                 client
             }
-            val cleanWireUrl = if (hasBasicAuth && parsedHttpUrl != null) {
+            val cleanWireUrl = if (hasBasicAuth) {
                 parsedHttpUrl.newBuilder().username("").password("").build().toString()
             } else {
                 url
@@ -1236,9 +1225,13 @@ class HacBoxRepository(
                         requirePolicies = isFullMode && hasSubscriptionPolicies(currentGroup.id),
                     )
                     // Remote providers may perform further network requests. Resolve them before taking configurationMutex.
+                    val previous = if (isFullMode) db.profileDao().getByGroup(currentGroup.id) else emptyList()
                     val prepared = if (isFullMode) CoreBridge.parseFullSubscription(
                         fetched.body, if (CoreBridge.isRunning()) settings.current().mixedPort else 0,
                         reqUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
+                        previous.map { p ->
+                            TopologyProfileInputDto(p.id, p.groupId, p.name, p.protocol, decodeConfig(p), p.orderIndex)
+                        },
                     ) else null
                     suspend fun assertGroupUnchanged(): ProxyGroupEntity {
                         val latest = db.groupDao().getById(currentGroup.id)
@@ -1253,6 +1246,14 @@ class HacBoxRepository(
                     }
                     configurationMutex.withLock {
                         val verifiedGroup = assertGroupUnchanged()
+                        if (prepared?.getOrNull()?.providerFetchFailures?.isNotEmpty() == true) {
+                            val live = db.profileDao().getByGroup(currentGroup.id)
+                            check(live.size == previous.size && live.indices.all { i ->
+                                val p = live[i]
+                                val old = previous[i]
+                                p.id == old.id && p.name == old.name && p.configJson == old.configJson
+                            }) { "Subscription nodes changed during provider refresh" }
+                        }
                         val userInfo = SubscriptionParser.parseUserInfoHeader(fetched.userInfoHeader)
 
                         val curSettings = settings.current()
@@ -1319,9 +1320,6 @@ class HacBoxRepository(
                                 updatedProfiles = db.profileDao().getByGroup(currentGroup.id)
                                 val profileIdMap = buildProfileIdRemap(oldGroupProfiles, updatedProfiles)
                                 profileIdRemap = profileIdMap
-                                if (curSettings.policyGroupsEnabled) {
-                                    checkOverrideNodeRemoval(curSettings.overrideJson, oldGroupIdSet - profileIdMap.keys)
-                                }
                                 if (profileIdMap.isNotEmpty()) {
                                     remapNodeReferencesLocked(profileIdMap)
                                 }
@@ -2615,6 +2613,7 @@ class HacBoxRepository(
         val outcome: com.hacrubin.hacbox.data.sync.SelectivePullOutcome,
         val customRuleSets: List<com.hacrubin.hacbox.data.db.CustomRuleSetEntity>? = null,
         val candidateAvailableRuleSets: Set<String>? = null,
+        val deferredMissingRuleSets: Set<String> = emptySet(),
         val liveSettingsBeforeCommit: AppSettings,
         val finalSettingsBuilder: (
             insertedGroupIds: List<Long>,
@@ -2969,10 +2968,15 @@ class HacBoxRepository(
             // P1-01 & P1-04 (T20/T21): Validate required rule-sets using the EXACT final settings
             // that will be written to DataStore (never a stale pre-download snapshot!).
             val availableTags = plan.candidateAvailableRuleSets
-            if (availableTags != null && finalSettings.policyGroupsEnabled) {
+            val effectiveAvailableTags = if (availableTags != null) {
+                availableTags + plan.deferredMissingRuleSets
+            } else {
+                null
+            }
+            if (effectiveAvailableTags != null && finalSettings.policyGroupsEnabled) {
                 try {
                     checkOverrideRuleSets(
-                        CoreBridge.overrideRuleSetsIgnoringMode(finalSettings.overrideJson), availableTags,
+                        CoreBridge.overrideRuleSetsIgnoringMode(finalSettings.overrideJson), effectiveAvailableTags,
                     )
                 } catch (e: IllegalStateException) {
                     throw com.hacrubin.hacbox.data.sync.CloudSyncException(
@@ -2981,7 +2985,7 @@ class HacBoxRepository(
                     )
                 }
             }
-            if (availableTags != null && finalSettings.outboundMode == OutboundMode.RULE) {
+            if (effectiveAvailableTags != null && finalSettings.outboundMode == OutboundMode.RULE) {
                 val activeProfile = postSnap.profiles.firstOrNull { it.id == finalSettings.selectedProfileId }
                     ?: postSnap.profiles.firstOrNull()
                 val activeGroupId = activeProfile?.groupId?.takeIf { it > 0L }
@@ -2999,7 +3003,7 @@ class HacBoxRepository(
                 try {
                     com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.validateRuleSetDependencies(
                         enabledRules = enabledRules,
-                        availableRuleSets = availableTags,
+                        availableRuleSets = effectiveAvailableTags,
                         finalOutbound = finalOutbound,
                     )
                 } catch (e: IllegalStateException) {
@@ -3028,7 +3032,13 @@ class HacBoxRepository(
             beforeSqlCommit(result, postSnap)
             // Validate the real topology and file paths while SQLite and the file journal can roll back.
             if (availableTags != null || com.hacrubin.hacbox.data.sync.SyncModuleIds.PER_APP in outcome.appliedModules) {
-                validateCandidateConfig(appContext, finalSettings, verifyPolicy = true).getOrThrow()
+                validateCandidateConfig(
+                    appContext,
+                    finalSettings,
+                    verifyPolicy = true,
+                    allowMissingOverrideNodes = true,
+                    deferredRuleSets = plan.deferredMissingRuleSets,
+                ).getOrThrow()
             }
             result
         }

@@ -417,4 +417,65 @@ class UnderlyingNetworkRecoveryTest {
         assertNull(tracker.activeNetwork)
         assertTrue(tracker.snapshot().isEmpty())
     }
+
+    @Test
+    fun dualStackRenumberingIgnoresPrivacyRotationButDetectsPrefixLoss() {
+        val sm = UnderlyingNetworkStateMachine()
+        val dual = UnderlyingNetworkSnapshot(
+            handle = 10L,
+            interfaceName = "cell0",
+            hasLinkProperties = true,
+            ipv4Addresses = listOf("192.0.2.10"),
+            globalIpv6Addresses = listOf("2001:db8:1:1::1"),
+        )
+        sm.seedInitial(dual)
+        fun change(vararg addresses: String) =
+            sm.onPhysicalNetworkUpdate(dual.copy(globalIpv6Addresses = addresses.toList()), "test")
+
+        val rotation = change("2001:db8:1:1::2")
+        assertFalse(rotation.shouldResetCore)
+        assertTrue(rotation.syncInterfaceAndDns)
+        assertFalse(change("2001:db8:1:1::2", "2001:db8:1:2::3").shouldResetCore)
+        assertFalse(change("2001:db8:1:1::2").shouldResetCore)
+        assertFalse(change("2001:db8:1:1::2", "2001:db8:1:2::3").shouldResetCore)
+        assertTrue(change("2001:db8:1:2::3").shouldResetCore)
+        assertFalse(change("2001:db8:1:2::3").shouldResetCore)
+        assertTrue(change("2001:db8:1:3::1").shouldResetCore)
+        val partial = dual.copy(hasLinkProperties = false, globalIpv6Addresses = emptyList())
+        assertFalse(sm.onPhysicalNetworkUpdate(partial, "capabilities").shouldResetCore)
+        assertTrue(change().shouldResetCore)
+        assertFalse(change().shouldResetCore)
+        assertFalse(change("2001:db8:1:4::1").shouldResetCore)
+    }
+
+    @Test
+    fun sameHandleCellularResumeOnlyReleasesIdleSocketsOnce() {
+        val sm = UnderlyingNetworkStateMachine()
+        val cell = UnderlyingNetworkSnapshot(
+            handle = 11L,
+            interfaceName = "cell0",
+            hasLinkProperties = true,
+            ipv4Addresses = listOf("192.0.2.11"),
+            cellularSuspended = false,
+        )
+        sm.seedInitial(cell)
+        fun event(snapshot: UnderlyingNetworkSnapshot) = sm.onPhysicalNetworkUpdate(snapshot, "capabilities")
+        assertFalse(event(cell).closeIdleConnections)
+        assertFalse(event(cell.copy(cellularSuspended = true)).shouldResetCore)
+        assertFalse(event(cell.copy(cellularSuspended = null)).closeIdleConnections)
+        val resumed = event(cell)
+        assertTrue(resumed.closeIdleConnections)
+        assertFalse(resumed.shouldResetCore)
+        assertFalse(resumed.adoptNetwork)
+        assertFalse(event(cell).closeIdleConnections)
+
+        event(cell.copy(cellularSuspended = true))
+        val changed = event(cell.copy(ipv4Addresses = listOf("192.0.2.12")))
+        assertTrue(changed.shouldResetCore)
+        assertFalse(changed.closeIdleConnections)
+        event(cell.copy(cellularSuspended = true))
+        val replacement = event(cell.copy(handle = 12L))
+        assertTrue(replacement.shouldResetCore)
+        assertFalse(replacement.closeIdleConnections)
+    }
 }

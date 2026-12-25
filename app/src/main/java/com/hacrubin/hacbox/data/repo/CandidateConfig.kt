@@ -11,6 +11,8 @@ import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.TopologyCompileRequestDto
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
+import com.hacrubin.hacbox.data.parser.addRuleSetDefinition
+import com.hacrubin.hacbox.data.parser.ruleSetPathsForValidation
 import com.hacrubin.hacbox.service.CoreBridge
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -34,6 +36,8 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
     overridePolicyGroup: PolicyGroupDto? = null,
     verifyPolicy: Boolean = false,
     overrideWarnings: MutableList<String>? = null,
+    allowMissingOverrideNodes: Boolean = true,
+    deferredRuleSets: Set<String> = emptySet(),
 ): Result<String> = runCatching {
     val effective = settings.effectiveOverrideCandidate()
     ExternalControllerSettings.validateOverrideStructure(effective.overrideJson)
@@ -70,7 +74,8 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
         } else {
             emptyMap()
         }
-        baseJson = buildZeroNodeCandidateBaseJson(listenAddr, settings.mixedPort, overrideRuleSets, ruleSetPaths)
+        checkOverrideRuleSets(overrideRuleSets, ruleSetPaths.keys + deferredRuleSets)
+        baseJson = buildZeroNodeCandidateBaseJson(listenAddr, settings.mixedPort, overrideRuleSets, ruleSetPaths, deferredRuleSets)
         primaryTag = "direct"
         subHostsJson = ""
     } else {
@@ -88,6 +93,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
         val overrideRuleSets = CoreBridge.overrideRuleSets(settings)
         val requestedTags = rules.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) } + overrideRuleSets
         val ruleSetPaths = RuleSetManager.resolveRuleSetPathsReadOnly(context, requestedTags, getAllCustomRuleSets())
+        checkOverrideRuleSets(overrideRuleSets, ruleSetPaths.keys + deferredRuleSets)
         val config = if (isDirectMode) ProxyConfig() else decodeConfig(profile!!)
         fun applyCandidatePolicyEdits(groups: List<PolicyGroupDto>, scopeOriginId: Long?): List<PolicyGroupDto> {
             var next = groups
@@ -175,6 +181,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
                 ruleSetPaths,
                 defaultFinalOutbound = defaultFinalOutbound,
                 overrideRuleSets = overrideRuleSets,
+                deferredRuleSets = deferredRuleSets,
             )
         } else {
             SingBoxConfigBuilder.buildRuntimeConfig(
@@ -184,6 +191,7 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
                 ruleSetPaths,
                 defaultFinalOutbound = defaultFinalOutbound,
                 overrideRuleSets = overrideRuleSets,
+                deferredRuleSets = deferredRuleSets,
             )
         }
         primaryTag = resolvedPrimaryTag
@@ -197,7 +205,8 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
 
     val finalJson = if (policyMode) {
         CoreBridge.applyConfigOverride(
-            baseJson, settings.overrideJson, subHostsJson, primaryTag, settings.outboundMode.name, overrideWarnings,
+            baseJson, settings.overrideJson, subHostsJson, primaryTag, settings.outboundMode.name,
+            overrideWarnings, allowMissingNodeTargets = allowMissingOverrideNodes,
         ).getOrThrow()
     } else {
         baseJson
@@ -205,12 +214,17 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
     CoreBridge.checkConfig(finalJson).getOrThrow()
     ExternalControllerSettings.validateCandidateConfig(effective, finalJson)
         ?.let { conflictMsg -> error(conflictMsg) }
-    if (verifyPolicy) checkRuleCandidate(settings, finalJson, CoreBridge::checkGroupInjections) { ruleSettings ->
+    // Only explicit override edits require all injected node IDs to exist.
+    if (verifyPolicy) checkRuleCandidate(settings, finalJson, { json, patch ->
+        if (!allowMissingOverrideNodes) CoreBridge.checkGroupInjections(json, patch)
+    }) { ruleSettings ->
         // Build against the same staged Room rows, template and file journal.
         validateCandidateConfig(
             context, ruleSettings, requireNodeForPreview = requireNodeForPreview,
             template = template, overrideRouting = overrideRouting,
             overridePolicySelection = overridePolicySelection, overridePolicyGroup = overridePolicyGroup,
+            allowMissingOverrideNodes = allowMissingOverrideNodes,
+            deferredRuleSets = deferredRuleSets,
         ).getOrThrow()
     }
     finalJson
@@ -235,8 +249,9 @@ internal fun buildZeroNodeCandidateBaseJson(
     mixedPort: Int,
     overrideRuleSets: List<String>,
     ruleSetPaths: Map<String, String>,
+    deferredRuleSets: Set<String> = emptySet(),
 ): String {
-    val normalizedPaths = ruleSetPaths.entries.associate { (k, v) -> k.trim().lowercase() to v }
+    val normalizedPaths = ruleSetPathsForValidation(ruleSetPaths, deferredRuleSets)
     val activeTags = linkedSetOf<String>()
     overrideRuleSets.forEach { raw ->
         val key = raw.trim().lowercase()
@@ -261,14 +276,7 @@ internal fun buildZeroNodeCandidateBaseJson(
             putJsonObject("route") {
                 putJsonArray("rule_set") {
                     activeTags.forEach { tag ->
-                        val path = normalizedPaths[tag] ?: return@forEach
-                        val format = if (path.endsWith(".json", ignoreCase = true)) "source" else "binary"
-                        addJsonObject {
-                            put("type", "local")
-                            put("tag", tag)
-                            put("format", format)
-                            put("path", path)
-                        }
+                        addRuleSetDefinition(tag, normalizedPaths.getValue(tag))
                     }
                 }
             }

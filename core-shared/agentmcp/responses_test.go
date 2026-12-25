@@ -91,6 +91,65 @@ func TestScrubResolverAndRuleFields(t *testing.T) {
 	}
 }
 
+func TestAirportLabelsCustomDoHAndCredentialDomainRules(t *testing.T) {
+	// 1. Airport node tags with @ / short = and @-suffixed SagerNet rule-set tags must survive.
+	for _, safe := range []string{"香港 01 @IPLC", "日本 @1.5x", "美国 @Netflix", "HK@1Gbps", "香港 倍率=2x", "geosite-apple@cn"} {
+		if got := Label(safe); got != safe {
+			t.Errorf("Label(%q) = %q, want preserved", safe, got)
+		}
+	}
+	if got := RuleSetLabel("geosite-apple@cn"); got != "geosite-apple@cn" {
+		t.Fatalf("RuleSetLabel(geosite-apple@cn) = %q", got)
+	}
+	for _, secret := range []string{"user@private.example.test", "user:pass@proxy.local", "token=supersecret", "auth=shortdemo", "passwd=sample", "a=1&b=2", "SGVsbG8gd29ybGQgMTIzNA=="} {
+		if got := Label(secret); got != "[redacted]" {
+			t.Errorf("Label(%q) = %q, want [redacted]", secret, got)
+		}
+	}
+
+	// 2. ValidDNSAddress allows custom-path DoH on write while RedactDNS still redacts on read.
+	for _, customDoH := range []string{"https://dns.nextdns.io/a1b2c3", "https://freedns.controld.com/p2", "https://dns.alidns.com/resolve", "h3://d.adguard-dns.com/dns-query/abcd1234"} {
+		if !ValidDNSAddress(customDoH) {
+			t.Errorf("ValidDNSAddress(%q) = false, want true", customDoH)
+		}
+		if RedactDNS(customDoH) != "[redacted]" {
+			t.Errorf("RedactDNS(%q) must still redact custom path on read", customDoH)
+		}
+	}
+	for _, badDoH := range []string{"", "https://user:pw@dns.example.test/p", "https://dns.example.test/dns-query?k=v", "https://dns.example.test/../etc", "http://1.1.1.1", "tcp://1.1.1.1/resolve"} {
+		if ValidDNSAddress(badDoH) {
+			t.Errorf("ValidDNSAddress(%q) = true, want false", badDoH)
+		}
+	}
+
+	// 3. Legitimate domains containing password/token/secret survive override rules and hosts map.
+	raw := `{"enabled":true,"prependRules":["DOMAIN-SUFFIX,1password.com,PROXY","DOMAIN-SUFFIX,token.im,PROXY","DOMAIN,secret.example.org,DIRECT","DOMAIN-REGEX,^token=abc$,DIRECT"],"hosts":{"1password.com":["192.0.2.1"],"token.im":["192.0.2.2"]}}`
+	view, err := OverrideView(raw)
+	if err != nil {
+		t.Fatalf("OverrideView failed: %v", err)
+	}
+	data, _ := json.Marshal(view)
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	scrub(fields, Secrets{})
+	rules := fields["prependRules"].([]any)
+	if rules[0] != "DOMAIN-SUFFIX,1password.com,PROXY" || rules[1] != "DOMAIN-SUFFIX,token.im,PROXY" || rules[2] != "DOMAIN,secret.example.org,DIRECT" {
+		t.Fatalf("legitimate domain rules redacted: %v", rules)
+	}
+	if rules[3] != "[redacted]" {
+		t.Fatalf("credential regex rule must stay redacted: %v", rules[3])
+	}
+	hosts := fields["hosts"].(map[string]any)
+	if _, ok := hosts["1password.com"]; !ok {
+		t.Fatalf("1password.com host entry was scrubbed: %v", hosts)
+	}
+	if _, ok := hosts["token.im"]; !ok {
+		t.Fatalf("token.im host entry was scrubbed: %v", hosts)
+	}
+}
+
 func TestHTTPToolFailureCodes(t *testing.T) {
 	var cause error
 	post := responseFixture(t, func(*Call) (any, error) { return nil, cause })

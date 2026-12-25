@@ -76,6 +76,7 @@ type PolicyGroupTopologySnapshot struct {
 	FinalOutbound string
 	GroupTypes    map[string]string
 	GroupMembers  map[string][]string
+	Selections    map[string]string
 }
 
 // CompilePolicyGroupTopology compiles the active policy topology with the shared compiler
@@ -140,6 +141,7 @@ func CompilePolicyGroupTopology(
 		FinalOutbound: compiled.FinalOutbound,
 		GroupTypes:    groupTypes,
 		GroupMembers:  groupMembers,
+		Selections:    compiled.DesiredSelections,
 	}, nil
 }
 
@@ -230,6 +232,9 @@ func BuildRuntimeConfigWithTopology(
 		selfExecPath,
 	)
 }
+
+// DeferredRuleSetPath is used only in a validation candidate, never persisted.
+const DeferredRuleSetPath = "\x00deferred"
 
 // BuildRuntimeConfigWithScopedTopology builds a runtime config where activePolicyGroups drives
 // the active subscription's policy selectors (when PolicyGroupsEnabled is true) while allPolicyGroups
@@ -352,6 +357,9 @@ func BuildRuntimeConfigWithScopedTopology(
 	if strings.EqualFold(settings.OutboundMode, "RULE") && settings.PolicyGroupsEnabled && strings.TrimSpace(settings.OverrideJson) != "" {
 		for _, rawTag := range override.ExtractReferencedRuleSetTags(settings.OverrideJson) {
 			addRuleSetTag(rawTag)
+			if !activeRuleSetTags[rawTag] {
+				return nil, &MissingRuleSetsError{Tags: []string{rawTag}, Rule: "override"}
+			}
 		}
 	}
 
@@ -679,6 +687,11 @@ func BuildRuntimeConfigWithScopedTopology(
 		rsArr := make([]any, 0, len(activeRuleSetOrder))
 		for _, tag := range activeRuleSetOrder {
 			rsPath := normalizedPaths[tag]
+			// Only a disposable sync preview can supply a deferred path.
+			if rsPath == DeferredRuleSetPath {
+				rsArr = append(rsArr, map[string]any{"type": "inline", "tag": tag, "rules": []any{map[string]any{"domain": []string{"preview.invalid"}}}})
+				continue
+			}
 			rsFormat := "binary"
 			if strings.HasSuffix(strings.ToLower(rsPath), ".json") {
 				rsFormat = "source"
@@ -710,8 +723,14 @@ func BuildRuntimeConfigWithScopedTopology(
 }
 
 // ApplyOverridesToRuntimeBuild layers subscription static hosts and user OverrideJson (prepend/append
-// rules, hosts, DNS overrides, and RFC 7396 JSON Merge Patch) onto built.ConfigJSON.
+// rules, hosts, DNS overrides, and RFC 7396 JSON Merge Patch) onto built.ConfigJSON with strict node checks.
 func ApplyOverridesToRuntimeBuild(built *RuntimeBuildOutput, overrideJson string, subHostsJson string) error {
+	return ApplyOverridesToRuntimeBuildWithOptions(built, overrideJson, subHostsJson, false)
+}
+
+// ApplyOverridesToRuntimeBuildWithOptions applies overrides and optionally degrades rules/MATCH
+// targeting externally deleted node:<id> profiles to fail-closed reject/block with warnings.
+func ApplyOverridesToRuntimeBuildWithOptions(built *RuntimeBuildOutput, overrideJson string, subHostsJson string, allowMissingNodes bool) error {
 	if built == nil {
 		return nil
 	}
@@ -725,7 +744,14 @@ func ApplyOverridesToRuntimeBuild(built *RuntimeBuildOutput, overrideJson string
 	if strings.TrimSpace(subHostsJson) != "" {
 		_ = json.Unmarshal([]byte(subHostsJson), &subHosts)
 	}
-	patched, warns, err := override.ApplyForMode(built.ConfigJSON, cfg, subHosts, built.PrimaryTag, built.OutboundMode)
+	patched, warns, err := override.ApplyForModeWithOptions(
+		built.ConfigJSON,
+		cfg,
+		subHosts,
+		built.PrimaryTag,
+		built.OutboundMode,
+		override.ApplyOptions{AllowMissingNodeTargets: allowMissingNodes},
+	)
 	if err != nil {
 		return err
 	}

@@ -1879,7 +1879,8 @@ func normalizeConfigForRoundTrip(c model.ProxyConfig) model.ProxyConfig {
 				}
 			}
 		}
-		if strings.TrimSpace(out.ObfsType) == "" {
+		out.ObfsType = topology.NormalizeHysteria2Obfs(out.ObfsType)
+		if out.ObfsType == "" {
 			out.ObfsPassword = ""
 		}
 	}

@@ -3,7 +3,9 @@ package cloudsync
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -139,16 +141,31 @@ func ensureWebDAVDir(ctx context.Context, client *http.Client, cfg WebDAVConfig,
 	return ensureWebDAVDirDepth(ctx, client, cfg, baseURL, 0)
 }
 
+func mkcolDirReady(ctx context.Context, client *http.Client, cfg WebDAVConfig, dirURL string, code int) bool {
+	if (code >= 200 && code < 300) || code == http.StatusMethodNotAllowed || code == http.StatusMovedPermanently || code == http.StatusFound {
+		return true
+	}
+	if code == http.StatusForbidden || code == http.StatusNotImplemented {
+		// Some WebDAV servers (e.g. Alist/OpenList, Caddy, reverse-proxied DAV mounts)
+		// return 403 or 501 for MKCOL on an already-existing directory. Probe PROPFIND
+		// before failing so existing folders proceed directly to PUT.
+		if pfCode, pfErr := doPROPFIND(ctx, client, cfg, dirURL, true); pfErr == nil && ((pfCode >= 200 && pfCode < 300) || pfCode == 207) {
+			return true
+		}
+	}
+	return false
+}
+
 func ensureWebDAVDirDepth(ctx context.Context, client *http.Client, cfg WebDAVConfig, dirURL string, depth int) error {
 	const maxAncestorDepth = 8
 	code, err := doMKCOL(ctx, client, cfg, dirURL)
 	if err != nil {
 		return err
 	}
-	switch {
-	case code >= 200 && code < 300, code == http.StatusMethodNotAllowed, code == http.StatusMovedPermanently, code == http.StatusFound:
-		// 201 Created, 200/204 OK, 405 already exists
+	if mkcolDirReady(ctx, client, cfg, dirURL, code) {
 		return nil
+	}
+	switch {
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
 		return formatWebDAVStatusError("directory creation", code)
 	case code == http.StatusConflict && depth < maxAncestorDepth:
@@ -164,7 +181,7 @@ func ensureWebDAVDirDepth(ctx context.Context, client *http.Client, cfg WebDAVCo
 		if retryErr != nil {
 			return retryErr
 		}
-		if (retryCode >= 200 && retryCode < 300) || retryCode == http.StatusMethodNotAllowed {
+		if mkcolDirReady(ctx, client, cfg, dirURL, retryCode) {
 			return nil
 		}
 		return formatWebDAVStatusError("directory creation", retryCode)
@@ -266,7 +283,10 @@ func downloadWebDAV(ctx context.Context, client *http.Client, cfg WebDAVConfig, 
 	// A PROPFIND validator never authenticates the preceding GET. Re-read
 	// under that precondition and bracket weak responses with a second probe.
 	resp.Body.Close()
-	tag := doPROPFINDETag(ctx, client, cfg, fileURL)
+	tag, pfErr := doPROPFINDETag(ctx, client, cfg, fileURL)
+	if pfErr != nil {
+		return nil, "", pfErr
+	}
 	if !StrongETag(tag) {
 		return data, "", nil
 	}
@@ -282,6 +302,9 @@ func downloadWebDAV(ctx context.Context, client *http.Client, cfg WebDAVConfig, 
 		if fresh.StatusCode == http.StatusPreconditionFailed || fresh.StatusCode == http.StatusNotFound {
 			return nil, "", ErrRemoteConflict
 		}
+		if fresh.StatusCode == http.StatusNotImplemented {
+			return data, "", nil
+		}
 		return nil, "", formatWebDAVStatusError("conditional download", fresh.StatusCode)
 	}
 	data, err = readBody(fresh)
@@ -291,7 +314,11 @@ func downloadWebDAV(ctx context.Context, client *http.Client, cfg WebDAVConfig, 
 	actual := strings.TrimSpace(fresh.Header.Get("ETag"))
 	if !StrongETag(actual) {
 		fresh.Body.Close()
-		actual = doPROPFINDETag(ctx, client, cfg, fileURL)
+		var pfErr2 error
+		actual, pfErr2 = doPROPFINDETag(ctx, client, cfg, fileURL)
+		if pfErr2 != nil {
+			return nil, "", pfErr2
+		}
 	}
 	if actual != tag {
 		return nil, "", ErrRemoteConflict
@@ -379,10 +406,10 @@ func extractPropfindETag(raw []byte, fileURL string) string {
 	return result
 }
 
-func doPROPFINDETag(ctx context.Context, client *http.Client, cfg WebDAVConfig, fileURL string) string {
+func doPROPFINDETag(ctx context.Context, client *http.Client, cfg WebDAVConfig, fileURL string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, "PROPFIND", fileURL, strings.NewReader(webdavPropfindETagBody))
 	if err != nil {
-		return ""
+		return "", err
 	}
 	req.Header.Set("Depth", "0")
 	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
@@ -391,18 +418,26 @@ func doPROPFINDETag(ctx context.Context, client *http.Client, cfg WebDAVConfig, 
 	applyWebDAVAuth(req, cfg)
 	resp, err := client.Do(req)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+		(resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", formatWebDAVStatusError("ETag probe", resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusMultiStatus && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return ""
+		return "", nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
-	if err != nil || len(body) > 65536 {
-		return ""
+	if err != nil {
+		return "", err
 	}
-	return extractPropfindETag(body, fileURL)
+	if len(body) > 65536 {
+		return "", nil
+	}
+	return extractPropfindETag(body, fileURL), nil
 }
 
 func WebDAVDownload(ctx context.Context, client *http.Client, cfg WebDAVConfig) ([]byte, error) {
@@ -430,6 +465,11 @@ func WebDAVUploadConditional(
 	expectedETag string,
 	createOnly bool,
 ) error {
+	return uploadWebDAV(ctx, client, cfg, data, expectedETag, createOnly, nil)
+}
+
+func uploadWebDAV(ctx context.Context, client *http.Client, cfg WebDAVConfig,
+	data []byte, expectedETag string, createOnly bool, baseDigest *[32]byte) error {
 	baseURL, fileURL, err := webdavFileURL(cfg)
 	if err != nil {
 		return err
@@ -438,6 +478,23 @@ func WebDAVUploadConditional(
 		return err
 	}
 	putOnce := func() (int, error) {
+		// Without If-Match the check and write cannot be atomic. Recheck after
+		// directory creation and on each retry to minimize the window.
+		if baseDigest != nil && expectedETag == "" && !createOnly {
+			raw, tag, err := downloadWebDAV(ctx, client, cfg, true)
+			if errors.Is(err, ErrRemoteNotFound) {
+				return 0, ErrRemoteConflict
+			}
+			if err != nil {
+				return 0, err
+			}
+			if sha256.Sum256(raw) != *baseDigest {
+				return 0, ErrRemoteConflict
+			}
+			if StrongETag(tag) {
+				expectedETag = tag
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, fileURL, bytes.NewReader(data))
 		if err != nil {
 			return 0, err

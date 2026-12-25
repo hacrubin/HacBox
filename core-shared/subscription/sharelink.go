@@ -456,7 +456,7 @@ func parseHysteria2(line string) (*ParsedProxy, bool) {
 	cfg.TlsEnabled = true
 	cfg.Sni = firstNonEmpty(q.Get("sni"), q.Get("peer"))
 	cfg.AllowInsecure = resolveAllowInsecure(q.Get("insecure"), q.Get("allowInsecure"), q.Get("allow_insecure"), q.Get("skip-cert-verify"))
-	cfg.ObfsType = q.Get("obfs")
+	cfg.ObfsType = topology.NormalizeHysteria2Obfs(q.Get("obfs"))
 	cfg.ObfsPassword = q.Get("obfs-password")
 	cfg.UpMbps = parseMbps(firstNonEmpty(q.Get("upmbps"), q.Get("up")))
 	cfg.DownMbps = parseMbps(firstNonEmpty(q.Get("downmbps"), q.Get("down")))

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::data_dir::DataDirError;
 use crate::target::{DesktopTarget, PlatformKind};
 
 #[derive(Debug, Error)]
@@ -15,6 +16,8 @@ pub enum PlatformError {
     },
     #[error("invalid platform input: {0}")]
     InvalidInput(String),
+    #[error("{0}")]
+    DataDir(#[from] DataDirError),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
     #[error("the HacBox login item is already used by another installation or application")]

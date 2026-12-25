@@ -174,6 +174,17 @@ func newTestBox(t *testing.T, doc map[string]any) *box.Box {
 // startMasqueEchoServer runs a real RFC 9484 HTTP/3 CONNECT-IP server backed by gVisor,
 // echoing all TCP streams and UDP datagrams sent to 198.51.100.10.
 func startMasqueEchoServer(t *testing.T, srvCert tls.Certificate, enableDatagrams bool) int {
+	return startMasqueEchoServerWithProto(t, srvCert, enableDatagrams, "connect-ip", http.StatusMethodNotAllowed, nil)
+}
+
+func startMasqueEchoServerWithProto(
+	t *testing.T,
+	srvCert tls.Certificate,
+	enableDatagrams bool,
+	expectedProto string,
+	rejectStatus int,
+	seenProtos *[]string,
+) int {
 	t.Helper()
 	udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -181,6 +192,7 @@ func startMasqueEchoServer(t *testing.T, srvCert tls.Certificate, enableDatagram
 	}
 	t.Cleanup(func() { _ = udpConn.Close() })
 
+	var protoMu sync.Mutex
 	srv := &http3.Server{
 		EnableDatagrams: enableDatagrams,
 		QUICConfig: &quic.Config{
@@ -191,8 +203,13 @@ func startMasqueEchoServer(t *testing.T, srvCert tls.Certificate, enableDatagram
 			NextProtos:   []string{http3.NextProtoH3},
 		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodConnect || r.Proto != "connect-ip" {
-				w.WriteHeader(http.StatusMethodNotAllowed)
+			if seenProtos != nil {
+				protoMu.Lock()
+				*seenProtos = append(*seenProtos, r.Proto)
+				protoMu.Unlock()
+			}
+			if r.Method != http.MethodConnect || r.Proto != expectedProto {
+				w.WriteHeader(rejectStatus)
 				return
 			}
 			w.Header().Set(http3.CapsuleProtocolHeader, "?1")
@@ -538,5 +555,101 @@ func TestMasqueRejectsMITMLeafWithPinnedIntermediateAndNoSystemDNSFallback(t *te
 	if c, err := dnsOut.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("localhost", 80)); err == nil {
 		_ = c.Close()
 		t.Fatal("expected MASQUE resolveDest to fail when sing-box DNSRouter returns SERVFAIL instead of falling back to system DNS")
+	}
+}
+
+func TestMasqueCloudflareWarpAndProtocolFallback(t *testing.T) {
+	clientPriv, _, _ := generateECDSAPair(t)
+	_, srvPub, srvCert := generateECDSAPair(t)
+
+	cases := []struct {
+		name          string
+		uri           string
+		sni           string
+		expectedProto string
+		rejectStatus  int
+		wantProtos    []string
+	}{
+		{
+			name:          "CloudflareWarpPrimaryCfConnectIP",
+			uri:           "https://cloudflareaccess.com",
+			sni:           "consumer-masque.cloudflareclient.com",
+			expectedProto: "cf-connect-ip",
+			rejectStatus:  http.StatusForbidden,
+			wantProtos:    []string{"cf-connect-ip"},
+		},
+		{
+			name:          "CustomURIFallbackToCfConnectIPOn403",
+			uri:           "https://masque.example/",
+			sni:           "masque.example",
+			expectedProto: "cf-connect-ip",
+			rejectStatus:  http.StatusForbidden,
+			wantProtos:    []string{"connect-ip", "cf-connect-ip"},
+		},
+		{
+			name:          "CloudflareURIFallbackToStandardConnectIPOn405",
+			uri:           "https://cloudflareaccess.com",
+			sni:           "consumer-masque.cloudflareclient.com",
+			expectedProto: "connect-ip",
+			rejectStatus:  http.StatusMethodNotAllowed,
+			wantProtos:    []string{"cf-connect-ip", "connect-ip"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen []string
+			port := startMasqueEchoServerWithProto(t, srvCert, true, tc.expectedProto, tc.rejectStatus, &seen)
+			clientBox := newTestBox(t, map[string]any{
+				"log": map[string]any{"disabled": true},
+				"outbounds": []any{
+					map[string]any{
+						"type":          "masque",
+						"tag":           "masque-warp",
+						"server":        "127.0.0.1",
+						"server_port":   port,
+						"private_key":   clientPriv,
+						"public_key":    srvPub,
+						"local_address": []string{"172.16.0.2/32"},
+						"uri":           tc.uri,
+						"tls": map[string]any{
+							"enabled":     true,
+							"server_name": tc.sni,
+						},
+					},
+				},
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			out, ok := clientBox.Outbound().Outbound("masque-warp")
+			if !ok {
+				t.Fatal("missing masque-warp")
+			}
+			conn, err := out.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("198.51.100.10", 8080))
+			if err != nil {
+				t.Fatalf("DialContext TCP (%s): %v", tc.name, err)
+			}
+			msg := []byte("warp-masque-" + tc.name)
+			if _, err := conn.Write(msg); err != nil {
+				t.Fatalf("Write TCP (%s): %v", tc.name, err)
+			}
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(conn, got); err != nil {
+				t.Fatalf("ReadFull TCP (%s): %v", tc.name, err)
+			}
+			_ = conn.Close()
+			if !bytes.Equal(got, msg) {
+				t.Fatalf("TCP echo mismatch: got %q want %q", got, msg)
+			}
+			if len(seen) != len(tc.wantProtos) {
+				t.Fatalf("expected :protocol attempts %v, got %v", tc.wantProtos, seen)
+			}
+			for i := range tc.wantProtos {
+				if seen[i] != tc.wantProtos[i] {
+					t.Fatalf("attempt %d: got %q want %q (all=%v)", i, seen[i], tc.wantProtos[i], seen)
+				}
+			}
+		})
 	}
 }

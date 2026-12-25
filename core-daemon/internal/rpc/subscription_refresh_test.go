@@ -624,7 +624,7 @@ func TestProviderEmptyNodesRefreshPreservesExisting(t *testing.T) {
 	}
 }
 
-func TestCycleWithValidSiblingAndInvalidFilterRejectedOnRefresh(t *testing.T) {
+func TestRefreshIsolatesGroupSelfReferenceAndPreservesRequiredDetours(t *testing.T) {
 	makeJSON := func(members string) string {
 		return fmt.Sprintf(`{"outbounds":[{"type":"selector","tag":"route","outbounds":["office"]},{"type":"selector","tag":"entry-group","outbounds":%s},{"type":"socks","tag":"entry","server":"entry.example","server_port":1080},{"type":"socks","tag":"office","server":"office.example","server_port":1080,"detour":"entry-group"}]}`, members)
 	}
@@ -639,11 +639,24 @@ func TestCycleWithValidSiblingAndInvalidFilterRejectedOnRefresh(t *testing.T) {
 				t.Fatalf("initial import failed: ok=%v err=%v", ok, err)
 			}
 			before := s.groupProfiles(g.ID)
-			if _, _, _, _, _, err := s.applyFullSubscriptionBody(t.Context(), g, makeJSON(members), 0, true, nil); err == nil {
-				t.Fatalf("cyclic refresh %s unexpectedly succeeded", members)
+			_, _, _, warnings, _, refreshErr := s.applyFullSubscriptionBody(t.Context(), g, makeJSON(members), 0, true, nil)
+			if members == `["entry","entry-group"]` {
+				// Removing a redundant self-reference leaves exactly the original
+				// proxy path. The refresh must preserve the IDs and the detour.
+				if refreshErr != nil || !strings.Contains(strings.Join(warnings, " "), "circular member") {
+					t.Fatalf("expected isolated group self-reference, warnings=%v err=%v", warnings, refreshErr)
+				}
+				groups, _ := s.store.EffectivePolicyGroupsForSub(g.ID)
+				if len(groups) != 2 || len(groups[1].MemberRefs) != 1 ||
+					groups[1].MemberRefs[0] != "node:"+formatID(before[0].ID) {
+					t.Fatalf("expected only the original upstream, got %+v", groups)
+				}
+			} else if refreshErr == nil {
+				t.Fatalf("accepted cyclic node detour %s", members)
 			}
 			after := s.groupProfiles(g.ID)
-			if len(after) != len(before) || after[0].ID != before[0].ID || after[1].ID != before[1].ID {
+			if len(after) != len(before) || after[0].ID != before[0].ID || after[1].ID != before[1].ID ||
+				after[1].Config.DetourRef != "pg:entry-group" {
 				t.Fatalf("cyclic refresh mutated stored profiles: before=%+v after=%+v", before, after)
 			}
 		})
@@ -960,12 +973,16 @@ func TestPartialProviderFailurePreservesScopedGroupAndOldNodes(t *testing.T) {
 				t.Fatal(err)
 			}
 			updated.Store(true)
-			_, err = s.refreshSubscriptionGroup(g)
-			if state != "ok" && err == nil {
-				t.Fatalf("state=%s: expected refresh error preserving previous nodes", state)
+			resAny, err := s.refreshSubscriptionGroup(g)
+			if err != nil {
+				t.Fatalf("state=%s: partial provider refresh must update healthy providers while preserving cached nodes for failed provider: %v", state, err)
 			}
-			if state == "ok" && err != nil {
-				t.Fatalf("state=ok: unexpected refresh error: %v", err)
+			if state != "ok" {
+				resMap, _ := resAny.(map[string]any)
+				warns, _ := resMap["warnings"].([]string)
+				if !strings.Contains(strings.Join(warns, "\n"), "kept 1 cached node") {
+					t.Fatalf("state=%s: expected partial-failure warning keeping cached node, got warnings=%v", state, warns)
+				}
 			}
 			got := s.groupProfiles(g.ID)
 			if len(got) != 2 {
@@ -1231,15 +1248,25 @@ rules:
 			}
 
 			update.Store(true)
-			_, refreshErr := s.refreshSubscriptionGroup(g)
-			if scenario == "unchanged" {
+			resAny, refreshErr := s.refreshSubscriptionGroup(g)
+			switch scenario {
+			case "unchanged", "empty_body":
 				if refreshErr != nil {
-					t.Fatalf("unchanged refresh failed: %v", refreshErr)
+					t.Fatalf("scenario %s refresh failed unexpectedly: %v", scenario, refreshErr)
 				}
-			} else if refreshErr == nil {
-				t.Fatalf("scenario %s expected refresh error to preserve previous scoped config", scenario)
-			} else if strings.Contains(refreshErr.Error(), children.URL) {
-				t.Fatalf("scenario %s leaked provider URL in error: %v", scenario, refreshErr)
+				if scenario == "empty_body" {
+					resMap, _ := resAny.(map[string]any)
+					warns, _ := resMap["warnings"].([]string)
+					if !strings.Contains(strings.Join(warns, "\n"), "kept 1 cached node") {
+						t.Fatalf("scenario empty_body expected warning keeping cached provider node, got %v", warns)
+					}
+				}
+			default:
+				if refreshErr == nil {
+					t.Fatalf("scenario %s expected refresh error to preserve previous scoped config", scenario)
+				} else if strings.Contains(refreshErr.Error(), children.URL) {
+					t.Fatalf("scenario %s leaked provider URL in error: %v", scenario, refreshErr)
+				}
 			}
 
 			st := s.store.Settings()

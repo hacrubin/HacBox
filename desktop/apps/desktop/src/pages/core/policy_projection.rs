@@ -364,7 +364,431 @@ impl Projection {
 struct OfflineNodes<'a> {
     sorted: Vec<&'a ProxyProfile>,
     tags: HashMap<i64, Rc<str>>,
-    filters: HashMap<String, Option<Rc<Regex>>>,
+    filters: HashMap<String, Option<Rc<FilterRegex>>>,
+}
+
+struct FilterAssert {
+    neg: bool,
+    re: Regex,
+}
+
+struct FilterBranch {
+    start_asserts: Vec<FilterAssert>,
+    rem: Option<Regex>,
+    has_trailing: bool,
+    prefix_re: Option<Regex>,
+    trail_asserts: Vec<FilterAssert>,
+    suffix_re: Option<Regex>,
+}
+
+impl FilterBranch {
+    fn is_match(&self, s: &str) -> bool {
+        for a in &self.start_asserts {
+            if a.re.is_match(s) == a.neg {
+                return false;
+            }
+        }
+        if !self.has_trailing {
+            return self.rem.as_ref().is_none_or(|re| re.is_match(s));
+        }
+        let Some(prefix_re) = self.prefix_re.as_ref() else {
+            return false;
+        };
+        for m in prefix_re.find_iter(s) {
+            let rest = &s[m.end()..];
+            let ok = self
+                .trail_asserts
+                .iter()
+                .all(|a| a.re.is_match(rest) != a.neg);
+            if ok && self.suffix_re.as_ref().is_none_or(|re| re.is_match(rest)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Mirrors Go's `topology.FilterRegex` so offline Desktop previews match running Go topology
+/// for common Clash/Mihomo lookahead expressions (`(?=...)`, `(?!...)`, `(?:(?!...).)*`).
+struct FilterRegex {
+    fast: Option<Regex>,
+    branches: Vec<FilterBranch>,
+}
+
+impl FilterRegex {
+    fn new(pattern: &str) -> Option<Self> {
+        if let Ok(re) = Regex::new(pattern) {
+            return Some(Self {
+                fast: Some(re),
+                branches: Vec::new(),
+            });
+        }
+        if !pattern.contains("(?=") && !pattern.contains("(?!") {
+            return None;
+        }
+        let (flags, rest) = extract_leading_inline_flags(pattern);
+        let raw_branches = split_top_level_alternation(rest)?;
+        let mut branches = Vec::with_capacity(raw_branches.len());
+        for raw in raw_branches {
+            branches.push(compile_lookahead_branch(&flags, raw)?);
+        }
+        Some(Self {
+            fast: None,
+            branches,
+        })
+    }
+
+    fn is_match(&self, s: &str) -> bool {
+        if let Some(re) = self.fast.as_ref() {
+            return re.is_match(s);
+        }
+        self.branches.iter().any(|b| b.is_match(s))
+    }
+}
+
+fn is_inline_flag_body(body: &str) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    let mut has_flag = false;
+    for b in body.bytes() {
+        match b {
+            b'i' | b'm' | b's' | b'U' => has_flag = true,
+            b'-' => {}
+            _ => return false,
+        }
+    }
+    has_flag
+}
+
+fn extract_leading_inline_flags(s: &str) -> (String, &str) {
+    let mut flags = String::new();
+    let mut rest = s;
+    while rest.starts_with("(?") {
+        let Some(end) = rest.find(')') else { break };
+        if end <= 2 || !is_inline_flag_body(&rest[2..end]) {
+            break;
+        }
+        flags.push_str(&rest[..=end]);
+        rest = &rest[end + 1..];
+    }
+    (flags, rest)
+}
+
+fn find_group_end(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut class_start = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if c == b']' && i > class_start {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'[' => {
+                in_class = true;
+                class_start = i + 1;
+                if class_start < bytes.len() && bytes[class_start] == b'^' {
+                    class_start += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_alternation(s: &str) -> Option<Vec<&str>> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut class_start = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if c == b']' && i > class_start {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'[' => {
+                in_class = true;
+                class_start = i + 1;
+                if class_start < bytes.len() && bytes[class_start] == b'^' {
+                    class_start += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            b'|' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 || in_class {
+        return None;
+    }
+    parts.push(&s[start..]);
+    Some(parts)
+}
+
+fn unwrap_outer_group(s: &str) -> Option<(String, &str)> {
+    if s.len() < 2 || !s.starts_with('(') || !s.ends_with(')') {
+        return None;
+    }
+    if find_group_end(s, 0)? != s.len() - 1 {
+        return None;
+    }
+    let body = &s[1..s.len() - 1];
+    if !body.starts_with('?') {
+        return Some((String::new(), body));
+    }
+    if let Some(inner) = body.strip_prefix("?:") {
+        return Some((String::new(), inner));
+    }
+    if let Some(colon) = body.find(':')
+        && colon > 1
+        && is_inline_flag_body(&body[1..colon])
+    {
+        return Some((format!("(?{})", &body[1..colon]), &body[colon + 1..]));
+    }
+    None
+}
+
+fn match_negative_dot_scan(group_body: &str) -> Option<&str> {
+    let body = group_body.strip_prefix("?:").unwrap_or(group_body);
+    if !body.starts_with("(?!") || !body.ends_with('.') {
+        return None;
+    }
+    let end = find_group_end(body, 0)?;
+    if end != body.len() - 2 {
+        return None;
+    }
+    Some(&body[3..end])
+}
+
+fn compile_lookahead_branch(flags: &str, mut branch: &str) -> Option<FilterBranch> {
+    let mut cur_flags = flags.to_owned();
+    while let Some((extra, inner)) = unwrap_outer_group(branch) {
+        cur_flags.push_str(&extra);
+        branch = inner;
+    }
+    let flags = cur_flags.clone();
+    if let Ok(re) = Regex::new(&format!("{flags}{branch}")) {
+        return Some(FilterBranch {
+            start_asserts: Vec::new(),
+            rem: Some(re),
+            has_trailing: false,
+            prefix_re: None,
+            trail_asserts: Vec::new(),
+            suffix_re: None,
+        });
+    }
+
+    let bytes = branch.as_bytes();
+    let mut start_asserts = Vec::new();
+    let mut trail_asserts = Vec::new();
+    let mut rem_buf: Vec<u8> = Vec::with_capacity(branch.len());
+    let mut suffix_buf: Vec<u8> = Vec::new();
+    let mut before_prefix = true;
+    let mut has_trailing = false;
+    let mut in_class = false;
+    let mut class_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\\' {
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let tok = &bytes[i..i + 2];
+            if !(!in_class && tok == b"\\A" && before_prefix) && !has_trailing {
+                before_prefix = false;
+            }
+            if has_trailing {
+                suffix_buf.extend_from_slice(tok);
+            } else {
+                rem_buf.extend_from_slice(tok);
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if c == b']' && i > class_start {
+                in_class = false;
+            }
+            if has_trailing {
+                suffix_buf.push(c);
+            } else {
+                rem_buf.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'[' {
+            in_class = true;
+            class_start = i + 1;
+            if class_start < bytes.len() && bytes[class_start] == b'^' {
+                class_start += 1;
+            }
+            if !has_trailing {
+                before_prefix = false;
+            }
+            if has_trailing {
+                suffix_buf.push(b'[');
+            } else {
+                rem_buf.push(b'[');
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'^' && before_prefix && !has_trailing {
+            rem_buf.push(b'^');
+            i += 1;
+            continue;
+        }
+        if c == b'(' {
+            let end = find_group_end(branch, i)?;
+            let group = &branch[i..=end];
+            let body = &branch[i + 1..end];
+            if let Some(flag_body) = body.strip_prefix('?')
+                && is_inline_flag_body(flag_body)
+            {
+                cur_flags.push_str(group);
+                if has_trailing {
+                    suffix_buf.extend_from_slice(group.as_bytes());
+                } else {
+                    rem_buf.extend_from_slice(group.as_bytes());
+                }
+                i = end + 1;
+                continue;
+            }
+            if body.starts_with("?=") || body.starts_with("?!") {
+                let neg = body.as_bytes()[1] == b'!';
+                let inner = &body[2..];
+                let re = Regex::new(&format!("{cur_flags}\\A(?:{inner})")).ok()?;
+                if !has_trailing && before_prefix {
+                    start_asserts.push(FilterAssert { neg, re });
+                } else {
+                    if has_trailing && !suffix_buf.is_empty() {
+                        return None;
+                    }
+                    has_trailing = true;
+                    trail_asserts.push(FilterAssert { neg, re });
+                }
+                i = end + 1;
+                continue;
+            }
+            if before_prefix
+                && !has_trailing
+                && end + 1 < bytes.len()
+                && matches!(bytes[end + 1], b'*' | b'+')
+            {
+                let rest_after = &branch[end + 2..];
+                if (rest_after.is_empty() || rest_after == "$" || rest_after == "\\z")
+                    && let Some(neg_inner) = match_negative_dot_scan(body)
+                {
+                    let re = Regex::new(&format!("{cur_flags}(?s:{neg_inner})")).ok()?;
+                    start_asserts.push(FilterAssert { neg: true, re });
+                    before_prefix = false;
+                    rem_buf.push(b'.');
+                    rem_buf.push(bytes[end + 1]);
+                    i = end + 2;
+                    continue;
+                }
+            }
+            if !has_trailing {
+                before_prefix = false;
+            }
+            if has_trailing {
+                suffix_buf.extend_from_slice(group.as_bytes());
+            } else {
+                rem_buf.extend_from_slice(group.as_bytes());
+            }
+            i = end + 1;
+            continue;
+        }
+        if !has_trailing {
+            before_prefix = false;
+        }
+        if has_trailing {
+            suffix_buf.push(c);
+        } else {
+            rem_buf.push(c);
+        }
+        i += 1;
+    }
+
+    let rem_str = std::str::from_utf8(&rem_buf).ok()?;
+    let suf_str = std::str::from_utf8(&suffix_buf).ok()?;
+    if !has_trailing {
+        let rem = if rem_str.is_empty() {
+            None
+        } else {
+            Some(Regex::new(&format!("{flags}{rem_str}")).ok()?)
+        };
+        return Some(FilterBranch {
+            start_asserts,
+            rem,
+            has_trailing: false,
+            prefix_re: None,
+            trail_asserts: Vec::new(),
+            suffix_re: None,
+        });
+    }
+    if rem_str == "."
+        || rem_str.ends_with(".*")
+        || rem_str.ends_with(".+")
+        || rem_str.ends_with(".*?")
+        || rem_str.ends_with(".+?")
+    {
+        return None;
+    }
+    let prefix_re = Regex::new(&format!("{flags}{rem_str}")).ok()?;
+    let suffix_re = if suf_str.is_empty() {
+        None
+    } else {
+        Some(Regex::new(&format!("{cur_flags}\\A(?:{suf_str})")).ok()?)
+    };
+    Some(FilterBranch {
+        start_asserts,
+        rem: None,
+        has_trailing: true,
+        prefix_re: Some(prefix_re),
+        trail_asserts,
+        suffix_re,
+    })
 }
 
 impl<'a> OfflineNodes<'a> {
@@ -387,14 +811,14 @@ impl<'a> OfflineNodes<'a> {
     }
 
     // Invalid expressions never widen the group.
-    fn filter(&mut self, raw: &str) -> Result<Option<Rc<Regex>>, ()> {
+    fn filter(&mut self, raw: &str) -> Result<Option<Rc<FilterRegex>>, ()> {
         let raw = raw.trim();
         if raw.is_empty() {
             return Ok(None);
         }
         self.filters
             .entry(raw.to_owned())
-            .or_insert_with(|| Regex::new(raw).ok().map(Rc::new))
+            .or_insert_with(|| FilterRegex::new(raw).map(Rc::new))
             .clone()
             .map(Some)
             .ok_or(())
@@ -464,5 +888,38 @@ impl<'a> OfflineNodes<'a> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod filter_regex_tests {
+    use super::FilterRegex;
+
+    #[test]
+    fn supports_clash_lookaheads_and_utf8_offline() {
+        let neg = FilterRegex::new(r"(?i)^(?!.*(香港|台湾|日本|HK|TW|JP)).*$").unwrap();
+        assert!(neg.is_match("德国 01"));
+        assert!(!neg.is_match("香港 IPLC"));
+        assert!(!neg.is_match("jp-01"));
+
+        let utf8_rem = FilterRegex::new(r"^(?!.*高倍)香港").unwrap();
+        assert!(utf8_rem.is_match("香港 IPLC"));
+        assert!(!utf8_rem.is_match("香港 高倍"));
+        assert!(!utf8_rem.is_match("日本 IPLC"));
+
+        let pos = FilterRegex::new(r"(?i)^(?=.*(香港|HK))(?=.*IPLC)(?!.*2x).*$").unwrap();
+        assert!(pos.is_match("香港 IPLC 01"));
+        assert!(!pos.is_match("香港 IPLC 2x"));
+        assert!(!pos.is_match("香港 BGP 01"));
+
+        let dot_scan = FilterRegex::new(r"(?i)^(?:(?!香港|日本).)*$").unwrap();
+        assert!(dot_scan.is_match("新加坡 01"));
+        assert!(!dot_scan.is_match("专线 日本 02"));
+
+        assert!(FilterRegex::new(r"(?i:hk(?!-X))").unwrap().is_match("HK"));
+        let late = format!("{}HK", "HKX".repeat(32));
+        assert!(FilterRegex::new(r"HK(?!X)").unwrap().is_match(&late));
+        assert!(FilterRegex::new(r"[unclosed").is_none());
+        assert!(FilterRegex::new(r"(?<=behind)foo").is_none());
     }
 }

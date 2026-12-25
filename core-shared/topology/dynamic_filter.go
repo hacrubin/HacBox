@@ -2,7 +2,6 @@ package topology
 
 import (
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -36,8 +35,8 @@ type compiledDynamicFilter struct {
 	includeActive  bool
 	includeRaw     string
 	excludeRaw     string
-	includeRe      *regexp.Regexp
-	excludeRe      *regexp.Regexp
+	includeRe      *FilterRegex
+	excludeRe      *FilterRegex
 	regexInvalid   bool
 }
 
@@ -70,7 +69,7 @@ func EvaluateDynamicFilterSignatures(req DynamicFilterSignatureRequest) DynamicF
 			}
 		}
 		if incRaw != "" {
-			re, err := regexp.Compile(incRaw)
+			re, err := CompileFilterRegex(incRaw)
 			if err != nil {
 				cg.regexInvalid = true
 			} else {
@@ -78,7 +77,7 @@ func EvaluateDynamicFilterSignatures(req DynamicFilterSignatureRequest) DynamicF
 			}
 		}
 		if excRaw != "" {
-			re, err := regexp.Compile(excRaw)
+			re, err := CompileFilterRegex(excRaw)
 			if err != nil {
 				cg.regexInvalid = true
 			} else {

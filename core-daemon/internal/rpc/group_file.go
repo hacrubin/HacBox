@@ -121,9 +121,6 @@ func (s *Server) importGroupFile(sender *clientConn, raw json.RawMessage) (any, 
 	var detours map[int]int
 	parsed, parseErr := subscription.ParseFullConfig(p.Content)
 	if p.TargetGroupID <= 0 && normalizeImportMode(p.ImportMode) == "FULL_CONFIG" && parseErr == nil && parsed.HasFullConfig() {
-		if err := subscription.ValidateBundleFilters(parsed); err != nil {
-			return nil, err
-		}
 		if len(parsed.ProxyProviders) > 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			subscription.FetchAndMergeProxyProviders(ctx, parsed, s.subscriptionProxyPort(), parser.DefaultSubscriptionUA)

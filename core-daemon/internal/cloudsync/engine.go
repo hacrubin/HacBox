@@ -1349,7 +1349,7 @@ func (e *Engine) NormalizePayload(p *SyncPayload) map[string]ModuleEnvelope {
 	return out
 }
 
-var syncRuleSetTagRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._!-]{0,63}$`)
+var syncRuleSetTagRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._@!-]{0,63}$`)
 
 func validateSyncRuleSetTag(raw string) (string, bool) {
 	tag := strings.ToLower(strings.TrimSpace(raw))

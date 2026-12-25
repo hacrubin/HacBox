@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -2975,12 +2974,12 @@ func (s *Store) SavePolicyGroupWithRules(g model.PolicyGroup, edits []PolicyRule
 		return model.PolicyGroup{}, errors.New("policy group name cannot be empty")
 	}
 	if inc := strings.TrimSpace(g.IncludeRegex); inc != "" {
-		if _, err := regexp.Compile(inc); err != nil {
+		if _, err := topology.CompileFilterRegex(inc); err != nil {
 			return model.PolicyGroup{}, fmt.Errorf("invalid include regex in group %q: %w", g.Tag, err)
 		}
 	}
 	if exc := strings.TrimSpace(g.ExcludeRegex); exc != "" {
-		if _, err := regexp.Compile(exc); err != nil {
+		if _, err := topology.CompileFilterRegex(exc); err != nil {
 			return model.PolicyGroup{}, fmt.Errorf("invalid exclude regex in group %q: %w", g.Tag, err)
 		}
 	}
@@ -3420,13 +3419,13 @@ func isSelectionValidForPolicyGroup(sel string, pg model.PolicyGroup, groupID in
 		}
 	}
 	if inc := strings.TrimSpace(pg.IncludeRegex); inc != "" {
-		re, err := regexp.Compile(inc)
+		re, err := topology.CompileFilterRegex(inc)
 		if err != nil || !re.MatchString(matchName) {
 			return false
 		}
 	}
 	if exc := strings.TrimSpace(pg.ExcludeRegex); exc != "" {
-		re, err := regexp.Compile(exc)
+		re, err := topology.CompileFilterRegex(exc)
 		if err != nil || re.MatchString(matchName) {
 			return false
 		}

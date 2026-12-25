@@ -6,9 +6,32 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::target::PlatformKind;
 use crate::traits::{PlatformError, PlatformResult};
+
+/// Typed validation errors for custom data directory configuration so the UI
+/// can render clear, localized messages instead of raw English fallback strings.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DataDirError {
+    #[error("data directory path cannot be empty")]
+    Empty,
+    #[error("data directory path contains invalid control characters")]
+    ControlChars,
+    #[error("data directory must be an absolute path")]
+    NotAbsolute,
+    #[error("data directory cannot be a filesystem root")]
+    FilesystemRoot,
+    #[error("data directory cannot be the application installation folder or contain it")]
+    SameOrContainsInstallDir,
+    #[error("data directory cannot use a reserved application folder inside the installation directory")]
+    ReservedInstallSubdir,
+    #[error("data directory target is an existing file")]
+    TargetIsFile,
+    #[error("migration target cannot be nested inside or contain the current data directory")]
+    OverlapsCurrentDir,
+}
 
 /// Filename stored inside the OS default config directory pointing to an optional custom data dir.
 /// Must stay byte-for-byte compatible with `core-daemon/cmd/hacbox-core/main.go`.
@@ -199,10 +222,61 @@ fn normalize_for_compare(path: &Path) -> String {
     }
 }
 
+fn is_reserved_install_entry(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "resources"
+            | "locales"
+            | "swiftshader"
+            | "version"
+            | "bin"
+            | "lib"
+            | "usr"
+            | "share"
+            | "hacbox.exe"
+            | "hacbox-cli.exe"
+    ) || lower.starts_with("hacbox-cli.exe.")
+}
+
+fn check_install_dir_conflict(candidate: &Path, install_dir: &Path) -> Option<DataDirError> {
+    let c = normalize_for_compare(candidate);
+    let inst = normalize_for_compare(install_dir);
+    if c.is_empty() || inst.is_empty() {
+        return None;
+    }
+    if c == inst {
+        return Some(DataDirError::SameOrContainsInstallDir);
+    }
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let c_prefix = if c.ends_with(sep) {
+        c.clone()
+    } else {
+        format!("{c}{sep}")
+    };
+    if inst.starts_with(&c_prefix) {
+        return Some(DataDirError::SameOrContainsInstallDir);
+    }
+    let inst_prefix = if inst.ends_with(sep) {
+        inst
+    } else {
+        format!("{inst}{sep}")
+    };
+    if let Some(rel) = c.strip_prefix(&inst_prefix) {
+        let first_seg = rel.split(sep).next().unwrap_or("");
+        if first_seg.is_empty() || is_reserved_install_entry(first_seg) {
+            return Some(DataDirError::ReservedInstallSubdir);
+        }
+    }
+    None
+}
+
 /// Validates a candidate custom data directory:
 /// - non-empty, no control characters, absolute, non-root;
-/// - does not overlap `install_dir` (prevents self-updater mirror wipes);
-/// - when `migrate` is true, cannot be nested inside `current_dir`;
+/// - cannot be the application installation folder, contain it, or occupy reserved app
+///   subdirectories (`resources/`, `locales/`, etc.), while allowing portable custom subfolders
+///   such as `<install_dir>/profile` or `<install_dir>/data`;
+/// - when `migrate` is true, cannot be nested inside or contain `current_dir`;
 /// - creatable and writable (verified via a temporary probe file).
 pub fn validate_custom_data_dir(
     target: &Path,
@@ -213,67 +287,68 @@ pub fn validate_custom_data_dir(
     let raw = target.to_string_lossy();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(PlatformError::InvalidInput(
-            "data directory path cannot be empty".into(),
-        ));
+        return Err(DataDirError::Empty.into());
     }
     if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
-        return Err(PlatformError::InvalidInput(
-            "data directory path contains invalid control characters".into(),
-        ));
+        return Err(DataDirError::ControlChars.into());
     }
     let candidate = lexical_clean(Path::new(trimmed));
     if !candidate.is_absolute() {
-        return Err(PlatformError::InvalidInput(
-            "data directory must be an absolute path".into(),
-        ));
+        return Err(DataDirError::NotAbsolute.into());
     }
     if candidate.parent().is_none() {
-        return Err(PlatformError::InvalidInput(
-            "data directory cannot be a filesystem root".into(),
-        ));
+        return Err(DataDirError::FilesystemRoot.into());
+    }
+    if let Ok(meta) = fs::metadata(&candidate)
+        && !meta.is_dir()
+    {
+        return Err(DataDirError::TargetIsFile.into());
     }
     if let Some(inst) = install_dir
         && !inst.as_os_str().is_empty()
-        && (path_is_within(&candidate, inst) || path_is_within(inst, &candidate))
+        && let Some(conflict) = check_install_dir_conflict(&candidate, inst)
     {
-        return Err(PlatformError::InvalidInput(
-            "data directory cannot overlap the application installation folder".into(),
-        ));
+        return Err(conflict.into());
     }
     if migrate
         && !paths_equal(&candidate, current_dir)
         && (path_is_within(&candidate, current_dir) || path_is_within(current_dir, &candidate))
     {
-        return Err(PlatformError::InvalidInput(
-            "migration target cannot be nested inside or contain the current data directory".into(),
-        ));
+        return Err(DataDirError::OverlapsCurrentDir.into());
     }
 
+    let existed_before = candidate.exists();
     fs::create_dir_all(&candidate)?;
+    let cleanup_if_created = || {
+        if !existed_before {
+            let _ = fs::remove_dir(&candidate);
+        }
+    };
     // Re-check overlap after directory creation to defeat symlink/junction tricks.
     if let Some(inst) = install_dir
         && !inst.as_os_str().is_empty()
-        && (path_is_within(&candidate, inst) || path_is_within(inst, &candidate))
+        && let Some(conflict) = check_install_dir_conflict(&candidate, inst)
     {
-        return Err(PlatformError::InvalidInput(
-            "data directory cannot overlap the application installation folder".into(),
-        ));
+        cleanup_if_created();
+        return Err(conflict.into());
     }
     if migrate
         && !paths_equal(&candidate, current_dir)
         && (path_is_within(&candidate, current_dir) || path_is_within(current_dir, &candidate))
     {
-        return Err(PlatformError::InvalidInput(
-            "migration target cannot be nested inside or contain the current data directory".into(),
-        ));
+        cleanup_if_created();
+        return Err(DataDirError::OverlapsCurrentDir.into());
     }
     let probe = candidate.join(format!(".hacbox-write-probe.{}", std::process::id()));
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&probe)?;
-        f.write_all(b"ok")?;
-    }
+        f.write_all(b"ok")
+    })();
     let _ = fs::remove_file(&probe);
+    if let Err(err) = write_res {
+        cleanup_if_created();
+        return Err(PlatformError::Io(err));
+    }
 
     Ok(candidate)
 }
@@ -325,15 +400,11 @@ pub fn migrate_data_dir_contents(src: &Path, dst: &Path) -> PlatformResult<usize
         return Ok(0);
     }
     if path_is_within(dst, src) || path_is_within(src, dst) {
-        return Err(PlatformError::InvalidInput(
-            "cannot migrate a data directory into an overlapping parent or subdirectory".into(),
-        ));
+        return Err(DataDirError::OverlapsCurrentDir.into());
     }
     fs::create_dir_all(dst)?;
     if path_is_within(dst, src) || path_is_within(src, dst) {
-        return Err(PlatformError::InvalidInput(
-            "cannot migrate a data directory into an overlapping parent or subdirectory".into(),
-        ));
+        return Err(DataDirError::OverlapsCurrentDir.into());
     }
     copy_dir_filtered(src, dst, true)
 }
@@ -419,25 +490,58 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_relative_root_install_overlap_and_nested_migration() {
+    fn validation_allows_portable_install_subdir_and_rejects_unsafe_paths() {
         let base = unique_tmp_dir("val");
         let install = base.join("install");
         let current = base.join("current");
         let ok_target = base.join("new-data");
+        let portable_target = install.join("profile");
+        let existing_file = base.join("file.txt");
         fs::create_dir_all(&install).unwrap();
         fs::create_dir_all(&current).unwrap();
+        fs::write(&existing_file, b"not-a-dir").unwrap();
 
-        assert!(
-            validate_custom_data_dir(Path::new("relative/dir"), Some(&install), &current, true)
-                .is_err()
-        );
-        assert!(
-            validate_custom_data_dir(&install.join("sub"), Some(&install), &current, true).is_err()
-        );
-        assert!(
-            validate_custom_data_dir(&current.join("nested"), Some(&install), &current, true)
-                .is_err()
-        );
+        assert!(matches!(
+            validate_custom_data_dir(Path::new("relative/dir"), Some(&install), &current, true),
+            Err(PlatformError::DataDir(DataDirError::NotAbsolute))
+        ));
+        assert!(matches!(
+            validate_custom_data_dir(&install, Some(&install), &current, true),
+            Err(PlatformError::DataDir(DataDirError::SameOrContainsInstallDir))
+        ));
+        assert!(matches!(
+            validate_custom_data_dir(&base, Some(&install), &current, true),
+            Err(PlatformError::DataDir(DataDirError::SameOrContainsInstallDir))
+        ));
+        for reserved in ["resources", "Resources", "locales", "swiftshader", "version"] {
+            assert!(matches!(
+                validate_custom_data_dir(&install.join(reserved), Some(&install), &current, true),
+                Err(PlatformError::DataDir(DataDirError::ReservedInstallSubdir))
+            ));
+            assert!(matches!(
+                validate_custom_data_dir(
+                    &install.join(reserved).join("nested"),
+                    Some(&install),
+                    &current,
+                    true
+                ),
+                Err(PlatformError::DataDir(DataDirError::ReservedInstallSubdir))
+            ));
+        }
+        assert!(matches!(
+            validate_custom_data_dir(&existing_file, Some(&install), &current, true),
+            Err(PlatformError::DataDir(DataDirError::TargetIsFile))
+        ));
+        assert!(matches!(
+            validate_custom_data_dir(&current.join("nested"), Some(&install), &current, true),
+            Err(PlatformError::DataDir(DataDirError::OverlapsCurrentDir))
+        ));
+
+        // Portable custom subfolder inside install dir (e.g., D:\Apps\HacBox\profile) is allowed.
+        let portable_validated =
+            validate_custom_data_dir(&portable_target, Some(&install), &current, true).unwrap();
+        assert_eq!(portable_validated, portable_target);
+        assert!(portable_target.is_dir());
 
         let validated =
             validate_custom_data_dir(&ok_target, Some(&install), &current, true).unwrap();
@@ -518,20 +622,34 @@ mod tests {
         fs::create_dir_all(&current).unwrap();
         fs::create_dir_all(&sibling).unwrap();
 
-        // Non-existent path containing `..` resolving inside `install` or `current` MUST be rejected!
-        let sneaky_install = sibling.join("..").join("install").join("nonexistent-sub");
-        assert!(validate_custom_data_dir(&sneaky_install, Some(&install), &current, true).is_err());
+        // Non-existent path containing `..` resolving to `install` itself or a reserved app subdir MUST be rejected!
+        let sneaky_install_root = sibling.join("..").join("install");
+        assert!(matches!(
+            validate_custom_data_dir(&sneaky_install_root, Some(&install), &current, true),
+            Err(PlatformError::DataDir(DataDirError::SameOrContainsInstallDir))
+        ));
+        let sneaky_resources = sibling.join("..").join("install").join("resources").join("sub");
+        assert!(matches!(
+            validate_custom_data_dir(&sneaky_resources, Some(&install), &current, true),
+            Err(PlatformError::DataDir(DataDirError::ReservedInstallSubdir))
+        ));
 
         let sneaky_nested = sibling
             .join("..")
             .join("parent")
             .join("current")
             .join("nonexistent-nested");
-        assert!(validate_custom_data_dir(&sneaky_nested, Some(&install), &current, true).is_err());
+        assert!(matches!(
+            validate_custom_data_dir(&sneaky_nested, Some(&install), &current, true),
+            Err(PlatformError::DataDir(DataDirError::OverlapsCurrentDir))
+        ));
 
         // Migrating into an ancestor containing `current` MUST also be rejected.
         let parent_dir = base.join("parent");
-        assert!(validate_custom_data_dir(&parent_dir, Some(&install), &current, true).is_err());
+        assert!(matches!(
+            validate_custom_data_dir(&parent_dir, Some(&install), &current, true),
+            Err(PlatformError::DataDir(DataDirError::OverlapsCurrentDir))
+        ));
 
         // UTF-8 BOM in data-dir.json must still parse cleanly.
         let ptr_home = base.join("bom-home");

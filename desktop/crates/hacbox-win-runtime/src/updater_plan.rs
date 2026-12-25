@@ -130,24 +130,12 @@ impl WindowsNativeUpdateApplier {
         core_source_exe: &Path,
         plan: &WindowsUpdatePlan,
     ) -> PlatformResult<()> {
-        // Best-effort cleanup of stale timestamped/legacy updater copies from previous runs.
-        if let Ok(entries) = std::fs::read_dir(updates_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if (name == "hacbox-updater.exe"
-                    || (name.starts_with("hacbox-updater-") && name.ends_with(".exe")))
-                    && entry.path().is_file()
-                {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let updater_exe = updates_dir.join(format!("hacbox-updater-{stamp}.exe"));
-        let plan_path = updates_dir.join("update-plan.json");
+        let plan_path = updates_dir.join(format!("update-plan-{stamp}.json"));
         if let Some(ref res_path) = plan.result_path {
             let _ = std::fs::remove_file(res_path);
         }
@@ -315,6 +303,7 @@ impl UpdateApplier for WindowsNativeUpdateApplier {
                 .join("bin")
                 .join("hacbox-core.exe")
         };
+        let _preparation = lock_preparation(&install_dir)?;
         let log_path = req.updates_dir.join("apply-update.log");
         let result_path = req.updates_dir.join("last-apply-result.json");
         // Always record pre-flight start in apply-update.log so even early ZIP/path failures
@@ -344,6 +333,92 @@ impl UpdateApplier for WindowsNativeUpdateApplier {
     }
 }
 
+fn lock_preparation(install_dir: &Path) -> PlatformResult<std::fs::File> {
+    let path = std::env::temp_dir().join(format!(
+        "HacBox-Updates-{}.lock",
+        install_scope_hash(install_dir)
+    ));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    lock.try_lock()
+        .map_err(|e| PlatformError::Other(format!("无法独占更新目录: {e}")))?;
+    Ok(lock)
+}
+
+// The detached helper can outlive the GUI. Only remove our own failed
+// preparation, never a sibling's package, executable or pending plan.
+struct UpdateTask {
+    dir: PathBuf,
+    handed_off: bool,
+}
+
+impl UpdateTask {
+    fn create(root: &Path) -> PlatformResult<Self> {
+        std::fs::create_dir_all(root)?;
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("task-")
+                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    && entry.path().join(".hacbox-finished").is_file()
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = root.join(format!("task-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        Ok(Self {
+            dir,
+            handed_off: false,
+        })
+    }
+}
+
+impl Drop for UpdateTask {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+fn install_scope_hash(install_dir: &Path) -> String {
+    let norm = install_dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in norm.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Chooses the working directory for transient updater artifacts (`staged-*`, `hacbox-updater-*.exe`,
+/// `update-plan-*.json`, and copied MSI payloads when needed). When `updates_dir` resides inside
+/// `install_dir` (portable custom data directory layout such as `D:\Apps\HacBox\profile`), staging
+/// is isolated under a per-installation OS temp folder so separate portable installations never
+/// collide and the updater never extracts or runs inside `install_dir`.
+pub fn resolve_windows_updater_runtime_dir(updates_dir: &Path, install_dir: &Path) -> PathBuf {
+    if hacbox_platform::path_is_within(updates_dir, install_dir) {
+        std::env::temp_dir().join(format!(
+            "HacBox-Updates-{}",
+            install_scope_hash(install_dir)
+        ))
+    } else {
+        updates_dir.to_path_buf()
+    }
+}
+
 impl WindowsNativeUpdateApplier {
     fn apply_update_inner(
         &self,
@@ -354,6 +429,15 @@ impl WindowsNativeUpdateApplier {
         log_path: PathBuf,
         result_path: PathBuf,
     ) -> PlatformResult<UpdateApplyOutcome> {
+        let root = resolve_windows_updater_runtime_dir(&req.updates_dir, &install_dir);
+        let mut task = UpdateTask::create(&root)?;
+        let runtime_dir = &task.dir;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+
         let pkg_lower = req.package_path.to_string_lossy().to_ascii_lowercase();
         if pkg_lower.ends_with(".msi") {
             if !installed_core_exe.exists() {
@@ -361,6 +445,13 @@ impl WindowsNativeUpdateApplier {
                     "未找到本地更新组件 hacbox-core.exe".into(),
                 ));
             }
+            let msi_path = if hacbox_platform::path_is_within(&req.package_path, &install_dir) {
+                let copied = runtime_dir.join(format!("hacbox-update-{stamp}.msi"));
+                std::fs::copy(&req.package_path, &copied)?;
+                copied
+            } else {
+                req.package_path.clone()
+            };
             let plan = build_windows_update_plan(WindowsUpdatePlanInput {
                 pid_to_wait: req.current_pid,
                 target_version: Some(req.target_version.clone()),
@@ -368,32 +459,19 @@ impl WindowsNativeUpdateApplier {
                 install_dir,
                 stage_dir: None,
                 pkg_path: None,
-                msi_path: Some(req.package_path.clone()),
+                msi_path: Some(msi_path),
                 exe_path,
                 log_path,
                 result_path: Some(result_path),
                 endpoint_path: None,
                 relaunch_args: req.relaunch_args.clone(),
             });
-            Self::spawn_native_updater(&req.updates_dir, &installed_core_exe, &plan)?;
+            Self::spawn_native_updater(runtime_dir, &installed_core_exe, &plan)?;
+            task.handed_off = true;
             return Ok(UpdateApplyOutcome::RestartRequired);
         }
 
-        // Clean leftover staged-* directories from previous interrupted attempts.
-        if let Ok(entries) = std::fs::read_dir(&req.updates_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_string_lossy().starts_with("staged-") && entry.path().is_dir() {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
-
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let stage_dir = req.updates_dir.join(format!("staged-{stamp}"));
+        let stage_dir = runtime_dir.join(format!("staged-{stamp}"));
         Self::extract_zip_to_stage(&installed_core_exe, &req.package_path, &stage_dir)?;
 
         let mut source_dir = stage_dir.clone();
@@ -409,7 +487,6 @@ impl WindowsNativeUpdateApplier {
             }
         }
         if !source_dir.join(&self.exe_name).exists() {
-            let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(PlatformError::Other(format!(
                 "更新包中未找到 {}",
                 self.exe_name
@@ -426,7 +503,6 @@ impl WindowsNativeUpdateApplier {
             installed_core_exe
         };
         if !helper_source.exists() {
-            let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(PlatformError::Other(
                 "更新包中未找到 hacbox-core.exe".into(),
             ));
@@ -446,7 +522,8 @@ impl WindowsNativeUpdateApplier {
             endpoint_path: Some(req.data_dir.join("service-endpoint.json")),
             relaunch_args: req.relaunch_args.clone(),
         });
-        Self::spawn_native_updater(&req.updates_dir, &helper_source, &plan)?;
+        Self::spawn_native_updater(runtime_dir, &helper_source, &plan)?;
+        task.handed_off = true;
         Ok(UpdateApplyOutcome::RestartRequired)
     }
 }
@@ -486,5 +563,55 @@ mod tests {
         assert!(!serialized.contains("powershell"));
         assert!(!serialized.contains("vbscript"));
         assert!(!serialized.contains("wscript"));
+    }
+
+    #[test]
+    fn update_preparation_is_exclusive_and_failure_only_cleans_own_task() {
+        let root = std::env::temp_dir().join(format!("hacbox-prepare-test-{}", std::process::id()));
+        let lock = lock_preparation(&root).unwrap();
+        assert!(lock_preparation(&root).is_err());
+        let first = UpdateTask::create(&root).unwrap();
+        let second = UpdateTask::create(&root).unwrap();
+        let plan = first.dir.join("update-plan.json");
+        std::fs::write(&plan, "{}").unwrap();
+        let second_dir = second.dir.clone();
+        drop(second);
+        let mut finished = UpdateTask::create(&root).unwrap();
+        std::fs::write(finished.dir.join(".hacbox-finished"), "").unwrap();
+        finished.handed_off = true;
+        let next = UpdateTask::create(&root).unwrap();
+        assert!(!finished.dir.exists());
+        assert!(plan.exists());
+        drop(next);
+        assert!(!second_dir.exists());
+        drop(first);
+        drop(lock);
+        assert!(lock_preparation(&root).is_ok());
+        let _ = std::fs::remove_dir(&root);
+    }
+
+    #[test]
+    fn updater_runtime_dir_escapes_install_dir_for_portable_data_subfolders() {
+        let install_dir = PathBuf::from(r"D:\Apps\HacBox");
+        let portable_updates = install_dir.join("profile").join("updates");
+        let external_updates = PathBuf::from(r"C:\Users\u\AppData\Roaming\HacBox\updates");
+
+        let resolved_portable =
+            resolve_windows_updater_runtime_dir(&portable_updates, &install_dir);
+        assert!(
+            !hacbox_platform::path_is_within(&resolved_portable, &install_dir),
+            "runtime staging dir must stay outside install_dir when data_dir is nested inside it"
+        );
+        let second_install = PathBuf::from(r"D:\PortableB\HacBox");
+        let second_updates = second_install.join("profile").join("updates");
+        let resolved_second = resolve_windows_updater_runtime_dir(&second_updates, &second_install);
+        assert_ne!(
+            resolved_portable, resolved_second,
+            "separate portable installs must use isolated temp updater runtime directories"
+        );
+        assert_eq!(
+            resolve_windows_updater_runtime_dir(&external_updates, &install_dir),
+            external_updates
+        );
     }
 }

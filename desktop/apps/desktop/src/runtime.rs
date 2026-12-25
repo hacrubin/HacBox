@@ -2230,14 +2230,46 @@ impl RuntimeController {
                             if let Ok(snap) = this.core.get_state() {
                                 this.publish_snapshot(snap);
                             }
-                            this.app_handle.update(|st, _| {
+                            let updated_groups = val
+                                .get("updatedGroups")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let failed_groups = val
+                                .get("failedGroups")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            this.app_handle.update(move |st, _| {
                                 st.refreshing_all_subscriptions = false;
-                                let msg = match st.strings().locale {
-                                    ResolvedLocale::ZhCn => "全部订阅已更新",
-                                    ResolvedLocale::ZhTw => "全部訂閱已更新",
-                                    ResolvedLocale::En => "All subscriptions updated",
-                                };
-                                st.push_toast(ToastTone::Success, msg);
+                                if failed_groups > 0 && updated_groups > 0 {
+                                    let msg = match st.strings().locale {
+                                        ResolvedLocale::ZhCn => {
+                                            format!("已更新 {updated_groups} 个订阅，{failed_groups} 个失败")
+                                        }
+                                        ResolvedLocale::ZhTw => {
+                                            format!("已更新 {updated_groups} 個訂閱，{failed_groups} 個失敗")
+                                        }
+                                        ResolvedLocale::En => {
+                                            format!("Updated {updated_groups} subscription(s), {failed_groups} failed")
+                                        }
+                                    };
+                                    st.push_toast(ToastTone::Warning, msg);
+                                } else if failed_groups > 0 {
+                                    let msg = match st.strings().locale {
+                                        ResolvedLocale::ZhCn => "全部订阅更新失败".to_string(),
+                                        ResolvedLocale::ZhTw => "全部訂閱更新失敗".to_string(),
+                                        ResolvedLocale::En => {
+                                            "All subscription updates failed".to_string()
+                                        }
+                                    };
+                                    st.push_toast(ToastTone::Error, msg);
+                                } else {
+                                    let msg = match st.strings().locale {
+                                        ResolvedLocale::ZhCn => "全部订阅已更新",
+                                        ResolvedLocale::ZhTw => "全部訂閱已更新",
+                                        ResolvedLocale::En => "All subscriptions updated",
+                                    };
+                                    st.push_toast(ToastTone::Success, msg);
+                                }
                             });
                         }
                         Err(e) => {
@@ -3604,30 +3636,26 @@ impl RuntimeController {
                 let install_dir = self.paths.executable_path.parent();
                 let current_dir = &self.paths.data_dir;
 
-                let op_result: Result<std::path::PathBuf, String> = (|| match target_dir {
+                let op_result: hacbox_platform::PlatformResult<std::path::PathBuf> = (|| match target_dir {
                     Some(raw) => {
                         let validated = hacbox_platform::validate_custom_data_dir(
                             &raw,
                             install_dir,
                             current_dir,
                             migrate,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        )?;
                         if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
                             // Stop running core ONLY when we will actually restart into the new dir;
                             // in `--data-dir` preview sessions keep the active proxy untouched.
                             if !self.isolated_run {
                                 let _ = self.core.core_stop();
                             }
-                            hacbox_platform::migrate_data_dir_contents(current_dir, &validated)
-                                .map_err(|e| e.to_string())?;
+                            hacbox_platform::migrate_data_dir_contents(current_dir, &validated)?;
                         }
                         if hacbox_platform::paths_equal(&validated, &default_dir) {
-                            hacbox_platform::write_custom_data_dir(&default_dir, None)
-                                .map_err(|e| e.to_string())?;
+                            hacbox_platform::write_custom_data_dir(&default_dir, None)?;
                         } else {
-                            hacbox_platform::write_custom_data_dir(&default_dir, Some(&validated))
-                                .map_err(|e| e.to_string())?;
+                            hacbox_platform::write_custom_data_dir(&default_dir, Some(&validated))?;
                         }
                         Ok(validated)
                     }
@@ -3637,17 +3665,14 @@ impl RuntimeController {
                             install_dir,
                             current_dir,
                             migrate,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        )?;
                         if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
                             if !self.isolated_run {
                                 let _ = self.core.core_stop();
                             }
-                            hacbox_platform::migrate_data_dir_contents(current_dir, &validated)
-                                .map_err(|e| e.to_string())?;
+                            hacbox_platform::migrate_data_dir_contents(current_dir, &validated)?;
                         }
-                        hacbox_platform::write_custom_data_dir(&default_dir, None)
-                            .map_err(|e| e.to_string())?;
+                        hacbox_platform::write_custom_data_dir(&default_dir, None)?;
                         Ok(validated)
                     }
                 })();
@@ -3669,12 +3694,12 @@ impl RuntimeController {
                             self.app_handle.relaunch();
                         }
                     }
-                    Err(msg) => {
-                        let err_copy = msg.clone();
+                    Err(err) => {
                         self.app_handle.update(move |st, _| {
-                            st.modal_edits.data_dir_error = Some(err_copy);
+                            let msg = st.strings().data_dir_error(&err);
+                            st.modal_edits.data_dir_error = Some(msg.clone());
+                            st.push_toast(ToastTone::Error, msg);
                         });
-                        self.toast(ToastTone::Error, msg);
                     }
                 }
             }

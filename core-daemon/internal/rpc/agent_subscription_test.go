@@ -106,13 +106,26 @@ rules:
 	}
 	version.Store(2)
 	rejectSecond.Store(true)
+	secondBefore := s.groupProfiles(second)
+	partial, err := s.agentWrite(nil, "agent/subscription/refreshAll", "admin", agentParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := partial.(map[string]any)
+	if counts["updated"] != 1 || counts["failed"] != 1 || counts["success"] != true || counts["partial"] != true {
+		t.Fatalf("expected one committed and one rejected subscription, got %v", counts)
+	}
+	check(first, 1083)
+	check(second, 1082)
+	if !reflect.DeepEqual(secondBefore, s.groupProfiles(second)) {
+		t.Fatal("rejected subscription lost its previous profiles")
+	}
+	if _, err := s.agentWrite(nil, "agent/rollback/apply", "admin", agentParams{SnapshotID: counts["snapshotId"].(string)}); err != nil {
+		t.Fatal(err)
+	}
+	check(first, 1082)
+	check(second, 1082)
 	before = s.store.Snapshot()
-	if _, err := s.agentWrite(nil, "agent/subscription/refreshAll", "admin", agentParams{}); err == nil {
-		t.Fatal("invalid policy accepted")
-	}
-	if !reflect.DeepEqual(before, s.store.Snapshot()) {
-		t.Fatal("partial refreshAll commit")
-	}
 	rejectSecond.Store(false)
 	downgrade.Store(true)
 	if _, err := s.agentWrite(nil, "agent/subscription/refresh", "admin", params); err == nil || !reflect.DeepEqual(before, s.store.Snapshot()) {

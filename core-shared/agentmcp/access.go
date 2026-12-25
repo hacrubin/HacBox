@@ -116,10 +116,17 @@ func scrubField(v any, secret Secrets, field string) any {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, item := range x {
-			key := strings.ToLower(normalizeKey().Replace(k))
-			if secret.contains(k) || Label(k) != k || strings.Contains(key, "token") || strings.Contains(key, "password") || strings.Contains(key, "secret") || strings.Contains(key, "privatekey") || strings.Contains(key, "authkey") || strings.Contains(key, "subscriptionurl") || strings.Contains(key, "slug") || key == "url" || key == "uuid" || key == "psk" || key == "authorization" || key == "credentials" || key == "cloudsync" || key == "config" || key == "externalcontroller" || key == "headers" {
-				delete(x, k)
-				continue
+			if field == "hosts" {
+				if secret.contains(k) || DomainLabel(k) != k {
+					delete(x, k)
+					continue
+				}
+			} else {
+				key := strings.ToLower(normalizeKey().Replace(k))
+				if secret.contains(k) || Label(k) != k || strings.Contains(key, "token") || strings.Contains(key, "password") || strings.Contains(key, "secret") || strings.Contains(key, "privatekey") || strings.Contains(key, "authkey") || strings.Contains(key, "subscriptionurl") || strings.Contains(key, "slug") || key == "url" || key == "uuid" || key == "psk" || key == "authorization" || key == "credentials" || key == "cloudsync" || key == "config" || key == "externalcontroller" || key == "headers" {
+					delete(x, k)
+					continue
+				}
 			}
 			if id, ok := item.(string); ok && !secret.contains(id) && ((k == "id" || k == "snapshotId") && auditID().MatchString(id) || k == "id" && x["network"] != nil && x["ruleType"] != nil && connectionID().MatchString(id)) {
 				continue

@@ -59,7 +59,8 @@ func registerPhysicalDNS(registry *dns.TransportRegistry) *dns.TransportRegistry
 
 type physicalDNS struct {
 	dns.TransportAdapter
-	platform AndroidPlatform
+	platform        AndroidPlatform
+	systemBootstrap bool
 }
 
 func newPhysicalDNS(ctx context.Context, _ log.ContextLogger, tag string, _ struct{}) (adapter.DNSTransport, error) {
@@ -70,6 +71,8 @@ func newPhysicalDNS(ctx context.Context, _ log.ContextLogger, tag string, _ stru
 	return &physicalDNS{
 		TransportAdapter: dns.NewTransportAdapter(physicalDNSType, tag, nil),
 		platform:         bridge.android,
+		// Offline probes and the temporary proxy have no VPN network to bind.
+		systemBootstrap: tag == "dns-bootstrap" && (bridge.android == nil || bridge.isPrimary && bridge.tunFd < 0),
 	}, nil
 }
 
@@ -85,6 +88,9 @@ func (t *physicalDNS) Environment() []string {
 
 func (t *physicalDNS) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	network := currentPhysicalNetwork.Load()
+	if t.systemBootstrap && (network == nil || t.platform == nil) {
+		return bootstrapDNSHost(ctx, message)
+	}
 	if network == nil || len(network.servers) == 0 || t.platform == nil {
 		return nil, fmt.Errorf("no physical DNS server available")
 	}
@@ -121,6 +127,34 @@ func (t *physicalDNS) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Ms
 		lastErr = err
 	}
 	return nil, lastErr
+}
+
+// Android's cgo resolver uses the system network when the VPN is offline.
+// This path is never used for routing rules or ordinary application queries.
+func bootstrapDNSHost(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	if len(message.Question) != 1 {
+		return dns.FixedResponseStatus(message, mDNS.RcodeFormatError), nil
+	}
+	q := message.Question[0]
+	var family string
+	switch q.Qtype {
+	case mDNS.TypeA:
+		family = "ip4"
+	case mDNS.TypeAAAA:
+		family = "ip6"
+	default:
+		return dns.FixedResponseStatus(message, mDNS.RcodeRefused), nil
+	}
+	addresses, err := net.DefaultResolver.LookupNetIP(ctx, family, strings.TrimSuffix(q.Name, "."))
+	if err != nil {
+		return nil, err
+	}
+	// LookupNetIP may return IPv4-mapped addresses. FixedResponse emits
+	// A records only for native IPv4 addresses.
+	for i, addr := range addresses {
+		addresses[i] = addr.Unmap()
+	}
+	return dns.FixedResponse(message.Id, q, addresses, 60), nil
 }
 
 func (t *physicalDNS) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {

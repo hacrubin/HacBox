@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -357,17 +356,25 @@ func (st *compilerState) dynamicMembers(pg PolicyGroupInput) ([]int, error) {
 	return indices, err
 }
 
+func isDanglingCandidateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, " not found") || strings.Contains(msg, "has no hops")
+}
+
 func (st *compilerState) matchDynamicMembers(pg PolicyGroupInput) ([]int, error) {
-	var includeRe, excludeRe *regexp.Regexp
+	var includeRe, excludeRe *FilterRegex
 	var err error
 	if strings.TrimSpace(pg.IncludeRegex) != "" {
-		includeRe, err = regexp.Compile(strings.TrimSpace(pg.IncludeRegex))
+		includeRe, err = CompileFilterRegex(strings.TrimSpace(pg.IncludeRegex))
 		if err != nil {
 			return nil, fmt.Errorf("invalid include regex in group %q: %w", pg.Tag, err)
 		}
 	}
 	if strings.TrimSpace(pg.ExcludeRegex) != "" {
-		excludeRe, err = regexp.Compile(strings.TrimSpace(pg.ExcludeRegex))
+		excludeRe, err = CompileFilterRegex(strings.TrimSpace(pg.ExcludeRegex))
 		if err != nil {
 			return nil, fmt.Errorf("invalid exclude regex in group %q: %w", pg.Tag, err)
 		}
@@ -1395,6 +1402,11 @@ func (st *compilerState) compilePolicyGroup(
 					st.warnings = append(st.warnings, fmt.Sprintf("skipped %q from group %q to avoid cycle", p.Name, pg.Tag))
 					continue
 				}
+				if selected, ok := parseNodeRefOrTag(pg.Selected); (!ok || selected != p.ID) && isDanglingCandidateError(err) {
+					skipped = true
+					st.warnings = append(st.warnings, fmt.Sprintf("group %q skipped broken candidate %q: %v", pg.Tag, p.Name, err))
+					continue
+				}
 				return err
 			}
 		}
@@ -2218,9 +2230,9 @@ func BuildProxyOutbound(c ProxyConfig, proto, tag, domainResolverTag, domainReso
 		if c.DownMbps > 0 {
 			ob["down_mbps"] = c.DownMbps
 		}
-		if c.ObfsType != "" {
+		if obfsType := NormalizeHysteria2Obfs(c.ObfsType); obfsType != "" {
 			ob["obfs"] = map[string]any{
-				"type":     c.ObfsType,
+				"type":     obfsType,
 				"password": c.ObfsPassword,
 			}
 		}

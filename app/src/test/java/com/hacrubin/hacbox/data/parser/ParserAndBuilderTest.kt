@@ -426,9 +426,9 @@ class ParserAndBuilderTest {
                 !obj.containsKey("domain_keyword")
         }
         assertTrue(cnRuleIdx >= 0 && (globalHttpsIdx == -1 || cnRuleIdx < globalHttpsIdx))
-        // Hostname-based DoH server should get domain_resolver
+        // Hostname-based DoH server should get Android physical bootstrap domain_resolver
         val remoteDnsObj = dnsObj["servers"]!!.jsonArray.first().jsonObject
-        assertEquals("dns-local", remoteDnsObj["domain_resolver"]!!.jsonPrimitive.content)
+        assertEquals("dns-bootstrap", remoteDnsObj["domain_resolver"]!!.jsonPrimitive.content)
 
         // Default navBarHapticsEnabled must be false
         assertTrue(!AppSettings().navBarHapticsEnabled)
@@ -1315,6 +1315,31 @@ class ParserAndBuilderTest {
             InetAddress.getByName("2001:db8::53"),
             InetAddress.getByName(filteredDualStack[1]),
         )
+    }
+
+    @Test
+    fun directDnsHostnameBootstrapsIndependentlyOfLocalSuffixes() {
+        val node = ProxyConfig(protocol = ProxyProtocol.SOCKS5, server = "node.example", serverPort = 1080)
+        val settings = AppSettings(directDns = "https://resolver.example/dns-query")
+        val configs = listOf(
+            SingBoxConfigBuilder.buildRuntimeConfig(node, settings, emptyList()),
+            SingBoxConfigBuilder.buildRuntimeConfig(node, settings.copy(localDnsDomainSuffixes = "lan.example"), emptyList()),
+            SingBoxConfigBuilder.buildUrlTestConfig(node, settings),
+            SingBoxConfigBuilder.buildBatchUrlTestConfig(listOf("test" to node), settings),
+        )
+        for (config in configs) {
+            val dns = json.parseToJsonElement(config).jsonObject["dns"]!!.jsonObject
+            val servers = dns["servers"]!!.jsonArray.associate { it.jsonObject["tag"]!!.jsonPrimitive.content to it.jsonObject }
+            assertEquals("android-physical", servers.getValue("dns-bootstrap")["type"]!!.jsonPrimitive.content)
+            for (tag in listOf("dns-direct", "dns-node-default", "dns-direct-eval")) {
+                if (tag == "dns-direct-eval" && tag !in servers) continue
+                assertEquals("dns-bootstrap", servers.getValue(tag)["domain_resolver"]!!.jsonPrimitive.content)
+            }
+            assertFalse(dns["rules"].toString().contains("dns-bootstrap"))
+            assertFalse(dns["final"]!!.jsonPrimitive.content == "dns-bootstrap")
+        }
+        val literal = SingBoxConfigBuilder.buildUrlTestConfig(node, settings.copy(directDns = "https://[2001:db8::1]/dns-query"))
+        assertFalse(literal.contains("dns-bootstrap"))
     }
 
     @Test

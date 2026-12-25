@@ -371,10 +371,31 @@ class AgentMcpTest {
     }
 
     @Test fun humanLabelsAndDomainRulesKeepTheirStructure() {
-        for (value in listOf("HongKong-Premium-IPLC-Streaming-01", "geosite-category-games-cn-extras", "Example@2.5Gbps")) {
+        for (value in listOf(
+            "HongKong-Premium-IPLC-Streaming-01",
+            "geosite-category-games-cn-extras",
+            "Example@2.5Gbps",
+            "香港 01 @IPLC",
+            "日本 @1.5x",
+            "香港 倍率=2x",
+            "geosite-apple@cn",
+        )) {
             assertEquals(value, agentLabel(value))
         }
-        for (value in listOf("name@example.test", "tskey-example", "hb_mcp_example", "a".repeat(32), "x".repeat(40))) {
+        assertEquals("geosite-apple@cn", ruleSetLabel("geosite-apple@cn"))
+        for (value in listOf(
+            "name@example.test",
+            "user:pass@proxy.local",
+            "token=secret123",
+            "auth=shortdemo",
+            "passwd=sample",
+            "a=1&b=2",
+            "SGVsbG8gd29ybGQgMTIzNA==",
+            "tskey-example",
+            "hb_mcp_example",
+            "a".repeat(32),
+            "x".repeat(40),
+        )) {
             assertEquals("[redacted]", agentLabel(value))
         }
         val domains = List(12) { "service$it.example.test" }
@@ -428,8 +449,15 @@ class AgentMcpTest {
         assertEquals("https://8.8.8.8/dns-query", updated.remoteDns)
         assertEquals("https://223.5.5.5/dns-query", updated.directDns)
         assertEquals(settings, updated.restoreAgentBackup(settings.agentBackup(patch.keys)))
+        // Custom-path DoH URLs (NextDNS / Control D / AliDNS) are writable via MCP while still redacted on read.
+        for (customDoh in listOf("https://dns.nextdns.io/a1b2c3", "https://freedns.controld.com/p2", "https://dns.alidns.com/resolve")) {
+            assertEquals("[redacted]", agentDns(customDoh))
+            val customUpdated = settings.patchAgentSettings(buildJsonObject { put("remoteDns", customDoh) })
+            assertEquals(customDoh, customUpdated.remoteDns)
+            assertEquals("[redacted]", customUpdated.agentSettingsView().getValue("remoteDns").jsonPrimitive.content)
+        }
         // Unsafe or empty DNS URLs remain strictly rejected.
-        for (bad in listOf("", "   ", "https://user:pw@resolver.example.test", "https://example.test/secret", "http://1.1.1.1")) {
+        for (bad in listOf("", "   ", "https://user:pw@resolver.example.test", "https://example.test/dns-query?k=v", "https://example.test/../secret", "http://1.1.1.1", "tcp://example.test/resolve")) {
             assertTrue(runCatching { settings.patchAgentSettings(buildJsonObject { put("remoteDns", bad) }) }.isFailure)
             assertTrue(runCatching { settings.patchAgentSettings(buildJsonObject { put("directDns", bad) }) }.isFailure)
         }

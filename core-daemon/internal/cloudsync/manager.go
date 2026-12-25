@@ -358,14 +358,14 @@ func DownloadRaw(
 	return raw, err
 }
 
-func UploadRawConditional(
-	ctx context.Context,
-	settings *model.AppSettings,
-	proxyDialer N.Dialer,
-	data []byte,
-	expectedETag string,
-	createOnly bool,
-) error {
+func UploadRawConditional(ctx context.Context, settings *model.AppSettings, proxyDialer N.Dialer,
+	data []byte, expectedETag string, createOnly bool) error {
+	return UploadRawMerged(ctx, settings, proxyDialer, data, expectedETag, createOnly, nil)
+}
+
+// UploadRawMerged verifies the base snapshot on the transport used for each write.
+func UploadRawMerged(ctx context.Context, settings *model.AppSettings, proxyDialer N.Dialer,
+	data []byte, expectedETag string, createOnly bool, baseDigest *[32]byte) error {
 	if strings.TrimSpace(settings.WebdavUrl) == "" {
 		return fmt.Errorf("configure a WebDAV server first")
 	}
@@ -376,10 +376,10 @@ func UploadRawConditional(
 		FileName: settings.SyncFileName,
 	}
 	directClient := NewHTTPClient(nil, 25*time.Second)
-	err := WebDAVUploadConditional(ctx, directClient, cfg, data, expectedETag, createOnly)
+	err := uploadWebDAV(ctx, directClient, cfg, data, expectedETag, createOnly, baseDigest)
 	if err != nil && !errors.Is(err, ErrAuthFailed) && !errors.Is(err, ErrRemoteConflict) && proxyDialer != nil {
 		proxyClient := NewHTTPClient(proxyDialer, 25*time.Second)
-		if err2 := WebDAVUploadConditional(ctx, proxyClient, cfg, data, expectedETag, createOnly); err2 == nil || errors.Is(err2, ErrRemoteConflict) || errors.Is(err2, ErrAuthFailed) {
+		if err2 := uploadWebDAV(ctx, proxyClient, cfg, data, expectedETag, createOnly, baseDigest); err2 == nil || errors.Is(err2, ErrRemoteConflict) || errors.Is(err2, ErrAuthFailed) {
 			return err2
 		}
 	}

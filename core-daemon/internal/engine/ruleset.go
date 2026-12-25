@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ import (
 
 const maxRuleSetBytes = 32 * 1024 * 1024
 
-var validRuleSetTagRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._!-]{0,63}$`)
+var validRuleSetTagRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._@!-]{0,63}$`)
 
 var BundledRuleSetTags = []string{
 	"geosite-private",
@@ -112,8 +113,9 @@ func sagerNetUrls(tag, source string) []string {
 }
 
 type RuleSetManager struct {
-	dataDir    string
-	bundledDir string
+	dataDir           string
+	bundledDir        string
+	httpClientFactory func(proxyPort int) *http.Client
 }
 
 func NewRuleSetManager(dataDir, bundledDir string) *RuleSetManager {
@@ -282,6 +284,15 @@ func (m *RuleSetManager) FetchEntry(
 	source string,
 	proxyPort int,
 ) (model.RuleSetEntry, RuleSetFileBackup, error) {
+	return m.fetchEntry(ctx, entry, source, proxyPort, false)
+}
+
+// FetchViaProxy keeps bootstrap requests on the temporary loopback listener.
+func (m *RuleSetManager) FetchViaProxy(ctx context.Context, entry model.RuleSetEntry, source string, proxyPort int) (model.RuleSetEntry, RuleSetFileBackup, error) {
+	return m.fetchEntry(ctx, entry, source, proxyPort, true)
+}
+
+func (m *RuleSetManager) fetchEntry(ctx context.Context, entry model.RuleSetEntry, source string, proxyPort int, proxyOnly bool) (model.RuleSetEntry, RuleSetFileBackup, error) {
 	tag, err := ValidateRuleSetTag(entry.Tag)
 	if err != nil {
 		return entry, RuleSetFileBackup{}, err
@@ -309,8 +320,45 @@ func (m *RuleSetManager) FetchEntry(
 		urls = []string{rawURL}
 	}
 
-	client := m.newHTTPClient(proxyPort)
-	body, err := fetchValidatedRuleSet(ctx, client, urls, format)
+	allLocal := len(urls) > 0
+	for _, u := range urls {
+		if !isLocalOrPrivateURL(u) {
+			allLocal = false
+			break
+		}
+	}
+	makeClient := func(port int) *http.Client {
+		if m.httpClientFactory != nil {
+			return m.httpClientFactory(port)
+		}
+		return m.newHTTPClient(port)
+	}
+	var body []byte
+	if proxyOnly {
+		if proxyPort < 1 || proxyPort > 65535 {
+			return entry, RuleSetFileBackup{}, fmt.Errorf("invalid bootstrap proxy port")
+		}
+		body, err = fetchValidatedRuleSet(ctx, makeClient(proxyPort), urls, format)
+	} else if proxyPort > 0 && !allLocal {
+		// P2-07: Bound the proxy attempt to at most half the remaining budget (capped at 12s)
+		// so a hanging or slow local proxy always leaves enough time for direct fallback.
+		proxyBudget := 12 * time.Second
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl) / 2; rem > 0 && rem < proxyBudget {
+				proxyBudget = rem
+			}
+		}
+		proxyCtx, proxyCancel := context.WithTimeout(ctx, proxyBudget)
+		body, err = fetchValidatedRuleSet(proxyCtx, makeClient(proxyPort), urls, format)
+		proxyCancel()
+		if err != nil && ctx.Err() == nil {
+			if directBody, directErr := fetchValidatedRuleSet(ctx, makeClient(0), urls, format); directErr == nil {
+				body, err = directBody, nil
+			}
+		}
+	} else {
+		body, err = fetchValidatedRuleSet(ctx, makeClient(0), urls, format)
+	}
 	if err != nil {
 		return entry, RuleSetFileBackup{}, err
 	}
@@ -735,6 +783,22 @@ func (m *RuleSetManager) UpdateAll(
 	return updated, updatedCustom, nil
 }
 
+func isLocalOrPrivateURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()
+	}
+	return false
+}
+
 func (m *RuleSetManager) newHTTPClient(proxyPort int) *http.Client {
 	tr := &http.Transport{}
 	if proxyPort > 0 {
@@ -810,9 +874,6 @@ func ValidateRuleSetPayload(format string, data []byte) error {
 	plain, err := compat.Upgrade()
 	if err != nil {
 		return fmt.Errorf("unsupported sing-box rule-set version: %w", err)
-	}
-	if len(plain.Rules) == 0 {
-		return fmt.Errorf("empty sing-box rule-set")
 	}
 	ctx := context.Background()
 	for i, r := range plain.Rules {

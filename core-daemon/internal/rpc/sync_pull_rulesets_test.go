@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1126,4 +1127,603 @@ func TestRuntimeUsesSyncedDetourScope(t *testing.T) {
 	group.Type = model.GroupManual
 	group.ImportMode = "NODES_ONLY"
 	check(false)
+}
+
+func TestSyncPushFallsBackGracefullyWithoutStrongETag(t *testing.T) {
+	cases := []struct {
+		name     string
+		getETag  string
+		propETag string
+		propCode int
+		condCode int
+	}{
+		{name: "no_etag", getETag: "", propETag: "", propCode: http.StatusMultiStatus},
+		{name: "weak_etag", getETag: `W/"weak-v1"`, propETag: `W/"weak-v1"`, propCode: http.StatusMultiStatus},
+		{name: "unquoted_etag", getETag: "bare-hash-123", propETag: "bare-hash-123", propCode: http.StatusMultiStatus},
+		{name: "propfind_unsupported", getETag: "", propETag: "", propCode: http.StatusMethodNotAllowed},
+		{name: "conditional_get_501", getETag: `W/"weak-v1"`, propETag: `"strong-v1"`, propCode: http.StatusMultiStatus, condCode: http.StatusNotImplemented},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestRPCServer(t)
+
+			var (
+				mu            sync.Mutex
+				remoteBody    []byte
+				putCount      int
+				secondIfMatch string
+				firstIfNone   string
+			)
+
+			davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch r.Method {
+				case "PROPFIND":
+					if tc.propCode != http.StatusMultiStatus {
+						w.WriteHeader(tc.propCode)
+						return
+					}
+					w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+					w.WriteHeader(http.StatusMultiStatus)
+					if len(remoteBody) > 0 && tc.propETag != "" {
+						_, _ = fmt.Fprintf(w, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/hacbox-sync-v1.json</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:getetag>%s</D:getetag></D:prop></D:propstat></D:response></D:multistatus>`, tc.propETag)
+					} else {
+						_, _ = w.Write([]byte(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"></D:multistatus>`))
+					}
+				case "MKCOL":
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				case http.MethodGet:
+					if len(remoteBody) == 0 {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					if tc.condCode != 0 && r.Header.Get("If-Match") != "" {
+						w.WriteHeader(tc.condCode)
+						return
+					}
+					if tc.getETag != "" {
+						w.Header().Set("ETag", tc.getETag)
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(remoteBody)
+				case http.MethodPut:
+					putCount++
+					if putCount == 1 {
+						firstIfNone = r.Header.Get("If-None-Match")
+					} else if putCount == 2 {
+						secondIfMatch = r.Header.Get("If-Match")
+					}
+					body, _ := io.ReadAll(r.Body)
+					remoteBody = body
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer davSrv.Close()
+
+			if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+				st.ThemeMode = "LIGHT"
+				st.SyncProvider = cloudsync.ProviderWebDAV
+				st.WebdavUrl = davSrv.URL + "/dav/"
+				st.SyncFileName = "hacbox-sync-v1.json"
+			}); err != nil {
+				t.Fatalf("configure webdav: %v", err)
+			}
+
+			// First push creates the backup with If-None-Match: *.
+			if _, err := s.handleSyncPush([]string{cloudsync.ModuleAppearance}); err != nil {
+				t.Fatalf("first push failed: %v", err)
+			}
+			if firstIfNone != "*" {
+				t.Fatalf("expected first push If-None-Match=*, got %q", firstIfNone)
+			}
+
+			// Second push updates the existing backup without failing on missing/weak ETag.
+			if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+				st.ThemeMode = "DARK"
+			}); err != nil {
+				t.Fatalf("update theme: %v", err)
+			}
+			if _, err := s.handleSyncPush([]string{cloudsync.ModuleAppearance}); err != nil {
+				t.Fatalf("second push without strong ETag must succeed via unconditional PUT, got: %v", err)
+			}
+			if secondIfMatch != "" {
+				t.Fatalf("expected second push to omit If-Match when no strong ETag is available, got %q", secondIfMatch)
+			}
+
+			mu.Lock()
+			finalRaw := append([]byte(nil), remoteBody...)
+			mu.Unlock()
+			finalPayload, err := cloudsync.DecodeEnvelope(finalRaw, "")
+			if err != nil {
+				t.Fatalf("decode final backup: %v", err)
+			}
+			if finalPayload.SharedSettings.ThemeMode != "DARK" {
+				t.Fatalf("expected merged ThemeMode=DARK, got %q", finalPayload.SharedSettings.ThemeMode)
+			}
+		})
+	}
+}
+
+func TestWebDAVMKCOL403And501FallBackToPropfind(t *testing.T) {
+	for _, mkcolStatus := range []int{http.StatusForbidden, http.StatusNotImplemented} {
+		t.Run(fmt.Sprintf("MKCOL_%d", mkcolStatus), func(t *testing.T) {
+			s := newTestRPCServer(t)
+			s.state = model.StateStopped
+			var mu sync.Mutex
+			var remoteBody []byte
+			var propfindDirHits int
+			davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch r.Method {
+				case "MKCOL":
+					w.WriteHeader(mkcolStatus)
+				case "PROPFIND":
+					if strings.HasSuffix(r.URL.Path, "/dav/") {
+						propfindDirHits++
+						w.WriteHeader(207)
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+				case http.MethodGet:
+					if len(remoteBody) == 0 {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(remoteBody)
+				case http.MethodPut:
+					body, _ := io.ReadAll(r.Body)
+					remoteBody = body
+					w.WriteHeader(http.StatusCreated)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer davSrv.Close()
+
+			if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+				st.SyncProvider = cloudsync.ProviderWebDAV
+				st.WebdavUrl = davSrv.URL + "/dav/"
+				st.SyncFileName = "hacbox-sync-v1.json"
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.handleSyncPush([]string{cloudsync.ModuleAppearance}); err != nil {
+				t.Fatalf("push failed on MKCOL %d with existing directory: %v", mkcolStatus, err)
+			}
+			if propfindDirHits == 0 || len(remoteBody) == 0 {
+				t.Fatalf("expected PROPFIND directory verification and PUT upload, hits=%d bytes=%d", propfindDirHits, len(remoteBody))
+			}
+		})
+	}
+}
+
+func TestFreshDeviceBootstrapSyncPullAllowsUnreachableRuleSets(t *testing.T) {
+	s := newTestRPCServer(t)
+	s.state = model.StateStopped
+
+	// Remote backup contains a node, a routing rule referencing custom-rs, and custom-rs from a dead URL.
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer deadSrv.Close()
+
+	remoteState := cloudsync.SyncState{
+		Settings: model.DefaultAppSettings(),
+		Groups:   []model.ProxyGroup{{ID: 1, Name: "MainSub", Type: "LOCAL"}},
+		Profiles: []model.ProxyProfile{{
+			ID: 1, GroupID: 1, Name: "HK-1",
+			Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "198.51.100.1", ServerPort: 1080},
+		}},
+		Rules: []model.RoutingRule{{
+			ID: 1, Name: "BlockCustom", Enabled: true, ProfileID: model.DefaultRoutingProfileID,
+			RuleSets: "bootstrap-rs", Outbound: "block",
+		}},
+		CustomRuleSets: []model.RuleSetEntry{{
+			Tag: "bootstrap-rs", Name: "Bootstrap", SourceType: "REMOTE_URL",
+			Format: "source", URL: deadSrv.URL + "/missing.json",
+		}},
+	}
+	mods := []string{cloudsync.ModuleSubscriptions, cloudsync.ModuleRouting, cloudsync.ModuleCustomRuleSets}
+	payload, _, err := cloudsync.DefaultEngine().ComposePushPayload(remoteState, nil, mods, "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := cloudsync.EncodeEnvelope(payload, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encoded)
+	}))
+	defer davSrv.Close()
+
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.OutboundMode = "RULE"
+		st.SyncProvider = cloudsync.ProviderWebDAV
+		st.WebdavUrl = davSrv.URL + "/dav/"
+		st.SyncFileName = "hacbox-sync-v1.json"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resAny, err := s.handleSyncPull(mods)
+	if err != nil {
+		t.Fatalf("fresh-device bootstrap pull must not roll back all nodes when remote rule-set fails: %v", err)
+	}
+	resMap := resAny.(map[string]any)
+	failed, _ := resMap["failedRuleSets"].([]string)
+	if len(failed) != 1 || failed[0] != "bootstrap-rs" {
+		t.Fatalf("expected failedRuleSets=[bootstrap-rs], got %v", resMap["failedRuleSets"])
+	}
+	if len(s.store.Profiles()) != 1 || s.store.Profiles()[0].Name != "HK-1" {
+		t.Fatalf("expected pulled profile persisted on fresh device, got %+v", s.store.Profiles())
+	}
+}
+
+func TestRepairDanglingSelectorFallsBackToSubGroupAndParallelRuleSetSave(t *testing.T) {
+	s := newTestRPCServer(t)
+	s.state = model.StateStopped
+
+	// 1. Selector containing only a sub-group + a deleted node should fall back to pg:<subGroup>.
+	grp, err := s.store.CreateGroup(model.ProxyGroup{Name: "Sub", Type: "LOCAL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := s.store.SaveProfile(model.ProxyProfile{
+		GroupID: grp.ID,
+		Name:    "NodeA",
+		Config:  model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "198.51.100.1", ServerPort: 1080},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.PolicyGroupsEnabled = true
+		st.SelectedGroupId = grp.ID
+		st.SelectedProfileId = p1.ID
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.SavePolicyGroup(model.PolicyGroup{
+		Tag: "Auto", Type: "urltest", IncludeAllNodes: true, SourceGroupIds: []int64{grp.ID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.SavePolicyGroup(model.PolicyGroup{
+		Tag: "Proxy", Type: "selector", MemberRefs: []string{"pg:Auto"}, Selected: "node:9999",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.repairDanglingSelectorsForGroup(s.store, grp.ID, nil, true); err != nil {
+		t.Fatalf("expected selector to repair to pg:Auto instead of failing: %v", err)
+	}
+	var proxySel string
+	for _, pg := range s.store.PolicyGroups() {
+		if pg.Tag == "Proxy" {
+			proxySel = pg.Selected
+		}
+	}
+	if proxySel != "pg:Auto" {
+		t.Fatalf("expected Proxy selected=pg:Auto, got %q", proxySel)
+	}
+
+	// 2. Concurrent single-tag ruleset/save on two different tags must not conflict.
+	rsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version":2,"rules":[{"domain_suffix":["example.test"]}]}`))
+	}))
+	defer rsSrv.Close()
+
+	before := s.store.CustomRuleSets()
+	if _, err := s.store.SaveCustomRuleSet(model.RuleSetEntry{
+		Tag: "other-tag", Name: "Other", SourceType: "REMOTE_URL", Format: "source", URL: rsSrv.URL + "/a.json",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	release, err := s.lockFetchedRuleSetTag(context.Background(), "second-tag", before)
+	if err != nil {
+		t.Fatalf("expected unrelated tag edit not to conflict with second-tag: %v", err)
+	}
+	release()
+}
+
+func TestSelectorRepairSkipsDirectSubGroupAndPicksProxySubGroup(t *testing.T) {
+	s := newTestRPCServer(t)
+	s.state = model.StateStopped
+	grp, err := s.store.CreateGroup(model.ProxyGroup{Name: "Sub", Type: "LOCAL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := s.store.SaveProfile(model.ProxyProfile{
+		GroupID: grp.ID, Name: "NodeA",
+		Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "198.51.100.1", ServerPort: 1080},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+		st.PolicyGroupsEnabled = true
+		st.SelectedGroupId = grp.ID
+		st.SelectedProfileId = p1.ID
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.SavePolicyGroup(model.PolicyGroup{
+		Tag: "Local", Type: "selector", MemberRefs: []string{"direct"}, Selected: "direct",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.SavePolicyGroup(model.PolicyGroup{
+		Tag: "Auto", Type: "urltest", IncludeAllNodes: true, SourceGroupIds: []int64{grp.ID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range []string{"fallback", "urltest"} {
+		if _, err := s.store.SavePolicyGroup(model.PolicyGroup{
+			Tag: typ, Type: typ, MemberRefs: []string{"node:" + formatID(p1.ID), "direct"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.store.SavePolicyGroup(model.PolicyGroup{
+		Tag: "Main", Type: "selector", MemberRefs: []string{"pg:Local", "pg:fallback", "pg:urltest", "pg:Auto"}, Selected: "node:9999",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.repairDanglingSelectorsForGroup(s.store, grp.ID, nil, true); err != nil {
+		t.Fatalf("repair failed: %v", err)
+	}
+	var mainSel string
+	for _, pg := range s.store.PolicyGroups() {
+		if pg.Tag == "Main" {
+			mainSel = pg.Selected
+		}
+	}
+	if mainSel != "pg:Auto" {
+		t.Fatalf("Main must skip direct-resolving pg:Local and pick pg:Auto, got %q", mainSel)
+	}
+}
+
+func TestCloudSyncAtTagAndTwoDeviceConcurrentPushWithoutETag(t *testing.T) {
+	// 1. P1-01: geosite-apple@cn must pass CloudSync structural validation end-to-end.
+	stAt := cloudsync.SyncState{
+		Settings: model.DefaultAppSettings(),
+		CustomRuleSets: []model.RuleSetEntry{{
+			Tag: "geosite-apple@cn", Name: "Apple CN", SourceType: "REMOTE_URL",
+			Format: "source", URL: "https://rules.example.test/apple.json",
+		}},
+	}
+	payloadAt, _, err := cloudsync.DefaultEngine().ComposePushPayload(stAt, nil, []string{cloudsync.ModuleCustomRuleSets}, "android")
+	if err != nil {
+		t.Fatalf("compose @-tag ruleset failed: %v", err)
+	}
+	pulledAt, _, err := cloudsync.DefaultEngine().ApplyPullPayload(cloudsync.SyncState{Settings: model.DefaultAppSettings()}, &payloadAt, []string{cloudsync.ModuleCustomRuleSets}, "windows")
+	if err != nil || len(pulledAt.CustomRuleSets) != 1 || pulledAt.CustomRuleSets[0].Tag != "geosite-apple@cn" {
+		t.Fatalf("pull @-tag ruleset failed: err=%v rulesets=%+v", err, pulledAt.CustomRuleSets)
+	}
+
+	// 2. P1-10 + P2-05: Two devices push concurrently to a no-ETag WebDAV server whose
+	// recursive MKCOL retry returns 403 on an existing directory (confirmed by PROPFIND 207).
+	devA := newTestRPCServer(t)
+	devB := newTestRPCServer(t)
+	devA.state = model.StateStopped
+	devB.state = model.StateStopped
+
+	seedGroup, _ := devA.store.CreateGroup(model.ProxyGroup{Name: "Seed", Type: "LOCAL"})
+	_, _ = devA.store.SaveProfile(model.ProxyProfile{
+		GroupID: seedGroup.ID, Name: "InitialNode",
+		Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "198.51.100.1", ServerPort: 1080},
+	})
+	initPayload, _, err := cloudsync.DefaultEngine().ComposePushPayload(devA.currentSyncStateFromStore(devA.store), nil, []string{cloudsync.ModuleSubscriptions, cloudsync.ModuleAppearance}, "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Bytes, err := cloudsync.EncodeEnvelope(initPayload, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepare V2 written concurrently by Device A (adds NewNodeA to subscriptions).
+	_, _ = devA.store.SaveProfile(model.ProxyProfile{
+		GroupID: seedGroup.ID, Name: "NewNodeA",
+		Config: model.ProxyConfig{Protocol: model.ProtocolSOCKS5, Server: "198.51.100.2", ServerPort: 1080},
+	})
+	v2Payload, _, err := cloudsync.DefaultEngine().ComposePushPayload(devA.currentSyncStateFromStore(devA.store), &initPayload, []string{cloudsync.ModuleSubscriptions}, "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Bytes, err := cloudsync.EncodeEnvelope(v2Payload, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	remoteBody := v1Bytes
+	getCount := 0
+	mkcolLeafHits := 0
+	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			getCount++
+			if getCount == 2 {
+				// Simulate Device A finishing its push while Device B was composing!
+				remoteBody = v2Bytes
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(remoteBody)
+		case "PROPFIND":
+			if strings.HasSuffix(r.URL.Path, "/") {
+				w.WriteHeader(207)
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case "MKCOL":
+			if strings.HasSuffix(r.URL.Path, "/nested/dav/") {
+				mkcolLeafHits++
+				if mkcolLeafHits == 1 {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				// P2-05: recursive retry returns 403 -> must probe PROPFIND 207 and succeed!
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			remoteBody = b
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer davSrv.Close()
+
+	if _, err := devB.store.UpdateSettings(func(st *model.AppSettings) {
+		st.ThemeMode = "DARK"
+		st.SyncProvider = cloudsync.ProviderWebDAV
+		st.WebdavUrl = davSrv.URL + "/nested/dav/"
+		st.SyncFileName = "hacbox-sync-v1.json"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devB.handleSyncPush([]string{cloudsync.ModuleAppearance}); err != nil {
+		t.Fatalf("Device B push failed: %v", err)
+	}
+	mu.Lock()
+	finalRaw := append([]byte(nil), remoteBody...)
+	mu.Unlock()
+	finalPayload, err := cloudsync.DecodeEnvelope(finalRaw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalPayload.SharedSettings.ThemeMode != "DARK" {
+		t.Fatalf("lost Device B ThemeMode=DARK: %+v", finalPayload.SharedSettings.ThemeMode)
+	}
+	pulledMerged, _, err := cloudsync.DefaultEngine().ApplyPullPayload(cloudsync.SyncState{Settings: model.DefaultAppSettings()}, finalPayload, []string{cloudsync.ModuleSubscriptions}, "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundA := false
+	for _, p := range pulledMerged.Profiles {
+		if p.Name == "NewNodeA" {
+			foundA = true
+		}
+	}
+	if !foundA {
+		t.Fatalf("Device B clobbered Device A's concurrent subscription update instead of re-merging! profiles=%+v", pulledMerged.Profiles)
+	}
+}
+
+func TestPartialMultiProviderRefreshAndBrokenUnusedDetourIsolation(t *testing.T) {
+	s := newTestRPCServer(t)
+	s.state = model.StateStopped
+
+	var failProvB bool
+	provSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a":
+			if failProvB {
+				_, _ = w.Write([]byte("proxies:\n  - {name: A-Updated, type: socks5, server: 198.51.100.11, port: 1080}\n"))
+			} else {
+				_, _ = w.Write([]byte("proxies:\n  - {name: A-Old, type: socks5, server: 198.51.100.10, port: 1080}\n"))
+			}
+		case "/b":
+			if failProvB {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte("proxies:\n  - {name: B-Cached, type: socks5, server: 198.51.100.20, port: 1080}\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer provSrv.Close()
+
+	// P1-05 + P1-04: Subscription contains 2 providers + 1 unused broken detour node.
+	fullYAML := fmt.Sprintf(`proxies:
+  - {name: BrokenUnused, type: socks5, server: 198.51.100.99, port: 1080, dialer-proxy: RemovedUpstream}
+proxy-providers:
+  provA: {type: http, url: %s/a}
+  provB: {type: http, url: %s/b}
+proxy-groups:
+  - {name: Main, type: select, use: [provA, provB]}
+`, provSrv.URL, provSrv.URL)
+
+	grp, err := s.store.CreateGroup(model.ProxyGroup{Name: "MultiProv", Type: model.GroupSubscription, ImportMode: "FULL_CONFIG"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, ok, err := s.applyFullSubscriptionBody(context.Background(), grp, fullYAML, 0, false, nil); !ok || err != nil {
+		t.Fatalf("initial import with unused broken detour failed: ok=%v err=%v", ok, err)
+	}
+	// BrokenUnused must be quarantined (NOT imported as direct!), while A-Old and B-Cached exist.
+	for _, p := range s.groupProfiles(grp.ID) {
+		if p.Name == "BrokenUnused" {
+			t.Fatalf("broken detour node must be quarantined, not imported!")
+		}
+	}
+
+	// Now fail provB on refresh: provA MUST update to A-Updated while B-Cached is preserved!
+	failProvB = true
+	if _, _, _, _, ok, err := s.applyFullSubscriptionBody(context.Background(), grp, fullYAML, 0, true, nil); !ok || err != nil {
+		t.Fatalf("partial multi-provider refresh must succeed and preserve cached provB nodes: ok=%v err=%v", ok, err)
+	}
+	names := make(map[string]bool)
+	for _, p := range s.groupProfiles(grp.ID) {
+		names[p.Name] = true
+	}
+	if !names["A-Updated"] || !names["B-Cached"] || names["BrokenUnused"] {
+		t.Fatalf("expected A-Updated + B-Cached without BrokenUnused, got %+v", names)
+	}
+}
+
+func TestAgentPartialBatchRefreshAndUppercaseRuleSetTag(t *testing.T) {
+	s := testAgentServer(t)
+	setAgent(t, s, true, "admin")
+	c := loginAgent(t, s)
+
+	okSub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"outbounds":[{"type":"socks","tag":"ok-node","server":"192.0.2.1","server_port":8001}]}`)
+	}))
+	defer okSub.Close()
+	badSub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer badSub.Close()
+
+	if _, err := s.store.CreateGroup(model.ProxyGroup{Name: "GoodSub", Type: model.GroupSubscription, SubscriptionUrl: okSub.URL, ImportMode: "NODES_ONLY"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.CreateGroup(model.ProxyGroup{Name: "DeadSub", Type: model.GroupSubscription, SubscriptionUrl: badSub.URL, ImportMode: "NODES_ONLY"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-09: agent/subscription/refreshAll succeeds partially instead of failing all on DeadSub.
+	raw := c.call(t, "agent/subscription/refreshAll", nil, 0)
+	var batchRes struct {
+		Updated int `json:"updated"`
+		Failed  int `json:"failed"`
+	}
+	if err := json.Unmarshal(raw, &batchRes); err != nil || batchRes.Updated != 1 || batchRes.Failed != 1 {
+		t.Fatalf("expected updated=1 failed=1, got %s", raw)
+	}
+
+	// P2-02: Uppercase @-suffixed rule-set tag normalizes cleanly on add and delete.
+	rsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"version":2,"rules":[]}`)
+	}))
+	defer rsSrv.Close()
+	c.call(t, "agent/ruleset/add", map[string]string{
+		"tag": "GeoSite-Apple@CN", "format": "source", "name": "Apple CN", "url": rsSrv.URL,
+	}, 0)
+	c.call(t, "agent/ruleset/delete", map[string]string{"tag": "GeoSite-Apple@CN"}, 0)
 }

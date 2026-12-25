@@ -1671,16 +1671,22 @@ func validateRuleSetDependencies(
 				}
 			}
 			if canAlterOutbound {
-				return nil, fmt.Errorf(
-					"missing required rule-set(s) [%s] for rule %q; download the rule-set or disable the rule",
-					strings.Join(missing, ", "),
-					label,
-				)
+				return nil, &MissingRuleSetsError{Tags: missing, Rule: label}
 			}
 		}
 		warnings = append(warnings, fmt.Sprintf("rule %q skipped missing rule-set(s): %s", label, strings.Join(missing, ", ")))
 	}
 	return warnings, nil
+}
+
+// MissingRuleSetsError distinguishes downloadable dependencies from other build failures.
+type MissingRuleSetsError struct {
+	Tags []string
+	Rule string
+}
+
+func (e *MissingRuleSetsError) Error() string {
+	return fmt.Sprintf("missing required rule-set(s) [%s] for rule %q; download the rule-set or disable the rule", strings.Join(e.Tags, ", "), e.Rule)
 }
 
 func SplitTokens(raw string) []string {

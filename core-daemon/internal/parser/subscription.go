@@ -1078,7 +1078,7 @@ func parseSingBoxOutbound(ob map[string]any) (*ParsedProxy, bool) {
 		}
 		cfg.TlsEnabled = true
 		if obfs, ok := ob["obfs"].(map[string]any); ok {
-			cfg.ObfsType = strVal(obfs["type"])
+			cfg.ObfsType = topology.NormalizeHysteria2Obfs(strVal(obfs["type"]))
 			cfg.ObfsPassword = strVal(obfs["password"])
 		}
 	case "hysteria":

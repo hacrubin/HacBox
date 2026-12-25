@@ -137,7 +137,7 @@ func PatchSettings(current model.AppSettings, patch map[string]json.RawMessage) 
 	for k, v := range map[string]string{"remoteDns": next.RemoteDns, "directDns": next.DirectDns} {
 		if patch[k] != nil {
 			trimmed := strings.TrimSpace(v)
-			if trimmed == "" || agentmcp.RedactDNS(trimmed) != trimmed {
+			if !agentmcp.ValidDNSAddress(trimmed) {
 				return current, ErrConfig
 			}
 			if k == "remoteDns" {

@@ -12,7 +12,7 @@ import (
 	parser "github.com/hacrubin/hacbox/core-shared/subscription"
 )
 
-var sensitiveRule = regexp.MustCompile(`(?i)bearer|tskey-|hb_mcp_|auth(?:orization|key)|password|private[-_ ]?key|psk|uuid|secret|token|://|[a-z]:[\\/]|\\\\|(?:^|[,\s])/`)
+var sensitiveRule = regexp.MustCompile(`(?i)\bbearer\s+|tskey-|hb_mcp_|(?:^|[\s,;:{\["'^])(?:auth(?:orization|key)|password|private[-_ ]?key|psk|uuid|secret|token)\s*[:=]|://|[a-z]:[\\/]|\\\\|(?:^|[,\s])/`)
 
 // Regex syntax is allowed only inside a parsed matcher. Never project a raw
 // JSON rule, a path, or a credential disguised as a target or matcher.
@@ -32,7 +32,7 @@ func ruleLabel(line string) string {
 			return hidden
 		}
 		check := strings.NewReplacer("\\", " ", "?", " ", "=", " ").Replace(line)
-		if unsafeLabel().MatchString(check) || strings.Contains(check, "@") {
+		if unsafeLabel().MatchString(check) || emailOrUserInfo().MatchString(check) {
 			return hidden
 		}
 		for _, tok := range longToken().FindAllString(check, -1) {

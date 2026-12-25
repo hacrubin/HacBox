@@ -189,6 +189,17 @@ class SubscriptionCandidateTest {
     }
 
     @Test
+    fun deferredRuleSetsParticipateInValidationWithoutShadowingInstalledFiles() {
+        val json = buildZeroNodeCandidateBaseJson(
+            "127.0.0.1", 10808, listOf("one", "two"), mapOf("one" to "one.json"), setOf("one", "TWO"),
+        )
+        assertEquals(true, json.contains(""""path":"one.json""""))
+        assertEquals(true, json.contains(""""tag":"two""""))
+        assertEquals(true, json.contains(""""type":"inline""""))
+        assertEquals(false, json.contains(""""path":"""""))
+    }
+
+    @Test
     fun zeroNodeCandidateBaseMountsLocallyAvailableOverrideRuleSetsOnly() {
         val withLocal = buildZeroNodeCandidateBaseJson(
             listenAddr = "127.0.0.1",

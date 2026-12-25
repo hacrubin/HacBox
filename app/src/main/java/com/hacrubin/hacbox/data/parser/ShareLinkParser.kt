@@ -375,7 +375,7 @@ object ShareLinkParser {
                 sni = query["sni"] ?: query["peer"] ?: if (realm) "" else host,
                 alpn = splitCsv(query["alpn"]),
                 allowInsecure = resolveAllowInsecure(query["insecure"], query["allowInsecure"], query["allow_insecure"], query["skip-cert-verify"]),
-                obfsType = query["obfs"] ?: "",
+                obfsType = SubscriptionCompat.hysteria2Obfs(query["obfs"] ?: ""),
                 obfsPassword = query["obfs-password"] ?: "",
                 upMbps = parseMbps(query["upmbps"] ?: query["up"], 0),
                 downMbps = parseMbps(query["downmbps"] ?: query["down"], 0),
@@ -1868,7 +1868,8 @@ object ShareLinkParser {
                     serverPort = norm.port
                 }
             }
-            if (obfsType.isBlank()) {
+            obfsType = SubscriptionCompat.hysteria2Obfs(obfsType)
+            if (obfsType.isEmpty()) {
                 obfsPassword = ""
             }
         }

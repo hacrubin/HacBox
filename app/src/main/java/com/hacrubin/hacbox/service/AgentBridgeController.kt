@@ -107,7 +107,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
         val op = Mutation(method, p, s)
         return try {
             val result = op.execute()
-            if (!p.dryRun) record(AgentAction(method, p.scope, op.failures == 0, op.snapshotId), s)
+            if (!p.dryRun) record(AgentAction(method, p.scope, op.succeeded, op.snapshotId), s)
             result
         } catch (failure: Exception) {
             if (!p.dryRun) record(AgentAction(method, p.scope, false, op.snapshotId), s)
@@ -122,6 +122,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
         private var resultId: JsonPrimitive? = null
         private var removed: Int? = null
         private var updated = 0
+        val succeeded get() = updated > 0 || failures == 0
         private var reload = false
         private var stop = false
         private var queued = false
@@ -191,8 +192,12 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 else -> error("unsupported method")
             }
             return buildJsonObject {
-                put("success", failures == 0)
-                put("valid", failures == 0)
+                put("success", succeeded)
+                put("valid", succeeded)
+                if (failures > 0 && updated > 0) {
+                    put("partial", true)
+                    warnings += "Some items could not be refreshed. Their previous data was retained."
+                }
                 put("canUndo", snapshotId.isNotBlank())
                 put("wouldReload", reload)
                 putJsonArray("warnings") { warnings.forEach { add(it) } }
@@ -541,36 +546,44 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
             val adding = method.endsWith("/add")
             val deleting = method.endsWith("/delete")
             val entries = repo.getAllCustomRuleSets().associateBy { it.tag }
+            val normTag = RuleSetManager.validateTag(p.tag)
             val tags = if (adding || deleting) {
-                require(RuleSetManager.validateTag(p.tag) == p.tag && !RuleSetManager.isBundledTag(p.tag))
-                require((p.tag in entries) == deleting)
-                listOf(p.tag)
+                require(normTag != null && !RuleSetManager.isBundledTag(normTag))
+                require((normTag in entries) == deleting)
+                listOf(normTag)
             } else (RuleSetManager.ALL_BUNDLED_TAGS + entries.keys).distinct()
-                .filter { method.endsWith("All") || it == p.tag }
+                .filter { method.endsWith("All") || it == normTag }
             require(tags.isNotEmpty())
+            val targetTag = normTag ?: p.tag
             val targets = if (adding) {
                 requireAgentSourceUrl(p.url)
                 require(p.name.isNotBlank() && p.format in setOf("source", "binary"))
-                listOf(CustomRuleSetEntity(p.tag, name = p.name, url = p.url, format = p.format, mirrorAware = false))
+                listOf(CustomRuleSetEntity(targetTag, name = p.name, url = p.url, format = p.format, mirrorAware = false))
             } else tags.map { entries[it] ?: CustomRuleSetEntity(tag = it, sourceType = "CATALOG") }
-            suspend fun capture() {
+            suspend fun capture(changed: Set<String>) {
                 val current = repo.getAllCustomRuleSets().associateBy { it.tag }
-                if (deleting) require(sameRuleSetSource(entries[p.tag], current[p.tag]))
-                backup(AgentSnapshot(tags = tags, entries = tags.mapNotNull(current::get), adminOnly = true))
+                if (deleting) require(sameRuleSetSource(entries[targetTag], current[targetTag]))
+                backup(AgentSnapshot(tags = changed.toList(), entries = changed.mapNotNull(current::get), adminOnly = true))
             }
             if (deleting) {
                 app.cloudSync.withRuleSetMutation(preview = p.dryRun) {
-                    app.cloudSync.checkRuleSetRemoval(p.tag)
-                    capture()
-                    if (!p.dryRun) app.cloudSync.removeLocalRuleSet(p.tag, false, ::authorize)
+                    app.cloudSync.checkRuleSetRemoval(targetTag)
+                    capture(tags.toSet())
+                    if (!p.dryRun) app.cloudSync.removeLocalRuleSet(targetTag, false, ::authorize)
                 }
             } else if (p.dryRun) {
                 warnings += "Remote rule-set contents are validated on download."
             } else {
-                app.cloudSync.refreshLocalRuleSets(
+                val saved = app.cloudSync.refreshLocalRuleSets(
                     targets, settings.ruleSetSource, awaitReload = false,
-                    expected = entries, beforePublish = ::capture, authorize = ::authorize,
+                    allowPartial = method.endsWith("All"),
+                    expected = entries, beforePublish = ::capture, recordFailures = false, authorize = ::authorize,
                 )
+                check(saved.isNotEmpty()) { "No rule-set updates could be published" }
+                if (method.endsWith("All")) {
+                    updated = saved.size
+                    failures = (targets.size - saved.size).coerceAtLeast(0)
+                }
             }
             reload = true
         }
@@ -752,6 +765,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                             }
                             if (saved.overrideEdit && !saved.graph) repo.validateCandidateConfig(
                                 app, next.copy(policyGroupsEnabled = true, outboundMode = OutboundMode.RULE), verifyPolicy = true,
+                                allowMissingOverrideNodes = false,
                             ).checkedAgentConfig()
                             repo.validateCandidateConfig(app, next, verifyPolicy = true).checkedAgentConfig()
                             if (p.dryRun) throw PreviewComplete()

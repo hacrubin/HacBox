@@ -351,6 +351,14 @@ func (cfg Config) RuleNodeRefs() []string {
 	return refs
 }
 
+// ApplyOptions controls strictness when applying user overrides to a sing-box config.
+type ApplyOptions struct {
+	// AllowMissingNodeTargets degrades rules/MATCH targeting deleted node:<id> profiles
+	// to fail-closed reject/block with warnings instead of aborting compilation (used on
+	// external subscription refreshes and runtime startup; user override saves stay strict).
+	AllowMissingNodeTargets bool
+}
+
 func ApplyToSingBoxJSON(configJSON string, cfg Config, subHosts map[string][]string, primaryTag string) (string, []string, error) {
 	return ApplyForMode(configJSON, cfg, subHosts, primaryTag, "RULE")
 }
@@ -358,6 +366,10 @@ func ApplyToSingBoxJSON(configJSON string, cfg Config, subHosts map[string][]str
 // ApplyForMode keeps routing policy under the control of the mode selected by
 // the user. Filtering happens before rule compilation (including paired DNS).
 func ApplyForMode(configJSON string, cfg Config, subHosts map[string][]string, primaryTag, mode string) (string, []string, error) {
+	return ApplyForModeWithOptions(configJSON, cfg, subHosts, primaryTag, mode, ApplyOptions{})
+}
+
+func ApplyForModeWithOptions(configJSON string, cfg Config, subHosts map[string][]string, primaryTag, mode string, opts ApplyOptions) (string, []string, error) {
 	restricted := strings.EqualFold(mode, "GLOBAL") || strings.EqualFold(mode, "DIRECT")
 	if restricted {
 		cfg.PrependRules = nil
@@ -411,9 +423,10 @@ func ApplyForMode(configJSON string, cfg Config, subHosts map[string][]string, p
 	// 1. Optional DNS server overrides (directDns / remoteDns) run before rule compilation
 	// so direct-domain DNS/resolve hygiene sees the effective dns-direct / dns-remote config.
 	if cfg.Enabled {
-		hasLocalDns := hasDnsServerTag(root, "dns-local")
 		resolver := ""
-		if hasLocalDns {
+		if hasDnsServerTag(root, "dns-bootstrap") {
+			resolver = "dns-bootstrap"
+		} else if hasDnsServerTag(root, "dns-local") {
 			resolver = "dns-local"
 		}
 		if d := strings.TrimSpace(cfg.DirectDns); d != "" {
@@ -438,9 +451,11 @@ func ApplyForMode(configJSON string, cfg Config, subHosts map[string][]string, p
 
 	// 2. Prepend / Append Mihomo rule lines (with paired DNS/resolve hygiene for FakeIP/Direct)
 	if cfg.Enabled && (len(cfg.PrependRules) > 0 || len(cfg.AppendRules) > 0) {
-		for _, ref := range cfg.RuleNodeRefs() {
-			if _, ok := resolveOverrideTargetTag(ref, knownTags, primaryTag); !ok {
-				return "", warnings, fmt.Errorf("override rule node %q unavailable", ref)
+		if !opts.AllowMissingNodeTargets {
+			for _, ref := range cfg.RuleNodeRefs() {
+				if _, ok := resolveOverrideTargetTag(ref, knownTags, primaryTag); !ok {
+					return "", warnings, fmt.Errorf("override rule node %q unavailable", ref)
+				}
 			}
 		}
 		routeObj, _ := root["route"].(map[string]any)
@@ -460,8 +475,8 @@ func ApplyForMode(configJSON string, cfg Config, subHosts map[string][]string, p
 		}
 		dnsOpts := inspectDnsRuleOptions(root)
 		existingRules, _ := routeObj["rules"].([]any)
-		prepended, prependDNS, _ := compileRuleLines(cfg.PrependRules, knownTags, knownRuleSets, primaryTag, false, dnsOpts, &warnings)
-		appended, appendDNS, appendFinal := compileRuleLines(cfg.AppendRules, knownTags, knownRuleSets, primaryTag, true, dnsOpts, &warnings)
+		prepended, prependDNS, _ := compileRuleLines(cfg.PrependRules, knownTags, knownRuleSets, primaryTag, false, opts.AllowMissingNodeTargets, dnsOpts, &warnings)
+		appended, appendDNS, appendFinal := compileRuleLines(cfg.AppendRules, knownTags, knownRuleSets, primaryTag, true, opts.AllowMissingNodeTargets, dnsOpts, &warnings)
 
 		if len(prepended) > 0 {
 			insertAt := findPrependInsertIndex(existingRules, tailscaleTags)
@@ -895,6 +910,7 @@ func compileRuleLines(
 	knownRuleSets map[string]string,
 	primaryTag string,
 	allowMatchFinal bool,
+	allowMissingNodeTargets bool,
 	dnsOpts overrideDnsOptions,
 	warnings *[]string,
 ) ([]any, []any, string) {
@@ -935,6 +951,9 @@ func compileRuleLines(
 			default:
 				if resolved, ok := resolveOverrideTargetTag(t, knownTags, primaryTag); ok {
 					finalOverride = resolved
+				} else if allowMissingNodeTargets && strings.HasPrefix(strings.ToLower(t), "node:") {
+					finalOverride = "block"
+					*warnings = append(*warnings, fmt.Sprintf("override MATCH target %q unavailable; blocked until updated", t))
 				} else {
 					*warnings = append(*warnings, fmt.Sprintf("override MATCH target %q not found; kept default final", t))
 				}
@@ -1061,6 +1080,19 @@ func compileRuleLines(
 		default:
 			resolved, ok := resolveOverrideTargetTag(target, knownTags, primaryTag)
 			if !ok {
+				if allowMissingNodeTargets && strings.HasPrefix(strings.ToLower(target), "node:") {
+					ruleObj["action"] = "reject"
+					ruleObj["no_drop"] = true
+					if dnsMatcher != nil {
+						dr := cloneMap(dnsMatcher)
+						dr["action"] = "predefined"
+						dr["rcode"] = "NOERROR"
+						dnsRules = append(dnsRules, dr)
+					}
+					*warnings = append(*warnings, fmt.Sprintf("override rule target %q unavailable; blocked until updated", target))
+					out = append(out, ruleObj)
+					continue
+				}
 				*warnings = append(*warnings, fmt.Sprintf("override rule target %q not found; routed to %s", target, primaryTag))
 				resolved = primaryTag
 			}

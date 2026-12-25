@@ -77,6 +77,17 @@ func SSPluginOptions(plugin, raw string) string {
 	return out.String()
 }
 
+// NormalizeHysteria2Obfs normalizes Hysteria2 obfs type values from Clash, sing-box, and share links.
+// "none" (case-insensitive) means no obfuscation and normalizes to "".
+func NormalizeHysteria2Obfs(raw string) string {
+	switch name := strings.ToLower(strings.TrimSpace(raw)); name {
+	case "", "none":
+		return ""
+	default:
+		return name
+	}
+}
+
 func hopIntervals(raw string) (string, string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -145,8 +156,9 @@ func CompatibilityError(c ProxyConfig) error {
 				return err
 			}
 		}
-		if strings.EqualFold(c.Protocol, "HYSTERIA2") && c.ObfsType != "" {
-			if (c.ObfsType != "salamander" && c.ObfsType != "gecko") || c.ObfsPassword == "" {
+		if strings.EqualFold(c.Protocol, "HYSTERIA2") {
+			obfsType := NormalizeHysteria2Obfs(c.ObfsType)
+			if obfsType != "" && ((obfsType != "salamander" && obfsType != "gecko") || c.ObfsPassword == "") {
 				return errors.New("invalid Hysteria2 obfuscation")
 			}
 		}

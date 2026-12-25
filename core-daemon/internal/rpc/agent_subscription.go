@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,12 +22,12 @@ type agentImport struct {
 	bundle         *subscription.ParsedBundle
 }
 
-func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImport, error) {
+func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImport, int, error) {
 	var groups []model.ProxyGroup
 	switch method {
 	case "agent/subscription/add":
 		if strings.TrimSpace(p.Name) == "" || p.ImportMode != "FULL_CONFIG" && p.ImportMode != "NODES_ONLY" || p.IntervalHours < 0 || p.IntervalHours > 720 {
-			return nil, agent.ErrInvalid
+			return nil, 0, agent.ErrInvalid
 		}
 		if p.IntervalHours == 0 {
 			p.IntervalHours = 24
@@ -34,7 +35,7 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 		groups = []model.ProxyGroup{{Type: model.GroupSubscription, Name: p.Name, SubscriptionUrl: p.URL, ImportMode: p.ImportMode, UserAgent: p.UserAgent, AutoUpdate: p.AutoUpdate, AutoUpdateIntervalHr: p.IntervalHours}}
 	case "agent/subscription/importText":
 		if p.GroupID < 0 || p.GroupID > 0 && p.GroupName != "" {
-			return nil, agent.ErrInvalid
+			return nil, 0, agent.ErrInvalid
 		}
 		if p.GroupName != "" {
 			p.Name = p.GroupName
@@ -48,13 +49,26 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 		}
 	}
 	if len(groups) == 0 {
-		return nil, agent.ErrInvalid
+		return nil, 0, agent.ErrInvalid
 	}
+	allowPartial := method == "agent/subscription/refreshAll"
 	var prepared []agentImport
+	failed := 0
+	var firstErr error
 	settings := s.store.Settings()
 	port := 0
 	if s.engine.IsRunning() && settings.OutboundMode != "DIRECT" {
 		port = settings.MixedPort
+	}
+	recordFailure := func(err error) bool {
+		if !allowPartial {
+			return false
+		}
+		failed++
+		if firstErr == nil {
+			firstErr = err
+		}
+		return true
 	}
 	for _, g := range groups {
 		var nodes []parser.ParsedProxy
@@ -68,17 +82,26 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 		} else {
 			u, err := url.Parse(g.SubscriptionUrl)
 			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-				return nil, agent.ErrInvalid
+				if recordFailure(agent.ErrInvalid) {
+					continue
+				}
+				return nil, 0, agent.ErrInvalid
 			}
 			full := normalizeImportMode(g.ImportMode) == "FULL_CONFIG"
 			fetched, err := s.fetchSubscriptionWithFallback(g.SubscriptionUrl, port, g.UserAgent, full, full && s.hasSubscriptionPolicies(g))
 			if err != nil {
-				return nil, err
+				if recordFailure(err) {
+					continue
+				}
+				return nil, 0, err
 			}
 			if full {
 				item.bundle, err = prepareAgentBundle(fetched.RawBody, port, g.UserAgent)
 				if err != nil {
-					return nil, err
+					if recordFailure(err) {
+						continue
+					}
+					return nil, 0, err
 				}
 			} else {
 				nodes = fetched.Proxies
@@ -95,24 +118,41 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 			}
 		}
 		if len(nodes) == 0 && item.bundle == nil {
-			return nil, agent.ErrConfig
+			if recordFailure(agent.ErrConfig) {
+				continue
+			}
+			return nil, 0, agent.ErrConfig
 		}
 		item.group = g
+		hasCustom := false
 		for _, node := range nodes {
 			if node.Config.Protocol == model.ProtocolCustom {
-				return nil, agent.ErrConfig
+				hasCustom = true
+				break
 			}
 			item.nodes = append(item.nodes, model.ProxyProfile{Name: node.Name, Protocol: node.Config.Protocol, Config: node.Config})
 		}
+		if hasCustom {
+			if recordFailure(agent.ErrConfig) {
+				continue
+			}
+			return nil, 0, agent.ErrConfig
+		}
 		prepared = append(prepared, item)
 	}
-	return prepared, nil
+	if len(prepared) == 0 {
+		if firstErr != nil {
+			return nil, failed, firstErr
+		}
+		return nil, failed, agent.ErrConfig
+	}
+	return prepared, failed, nil
 }
 
 // Fetch providers once, before entering the retryable store transaction.
 func prepareAgentBundle(raw string, port int, userAgent string) (*subscription.ParsedBundle, error) {
 	bundle, err := subscription.ParseFullConfig(raw)
-	if err != nil || !bundle.HasFullConfig() || subscription.ValidateBundleFilters(bundle) != nil {
+	if err != nil || !bundle.HasFullConfig() {
 		return nil, agent.ErrConfig
 	}
 	if len(bundle.ProxyProviders) > 0 {
@@ -120,7 +160,7 @@ func prepareAgentBundle(raw string, port int, userAgent string) (*subscription.P
 		defer cancel()
 		subscription.FetchAndMergeProxyProviders(ctx, bundle, port, userAgent)
 	}
-	if len(bundle.ProviderFetchFailures) > 0 || len(bundle.Proxies) == 0 {
+	if len(bundle.Proxies) == 0 {
 		return nil, agent.ErrConfig
 	}
 	for _, node := range bundle.Proxies {
@@ -129,6 +169,26 @@ func prepareAgentBundle(raw string, port int, userAgent string) (*subscription.P
 		}
 	}
 	return bundle, nil
+}
+
+// Refresh each group in a private view. A failed parse or validation must
+// discard its metadata and ID changes as well as its nodes.
+func (s *Server) applyAgentBatch(view *store.Store, imports []agentImport) (updated, failed int, err error) {
+	for _, item := range imports {
+		candidate, merge := view.PrepareSubscription()
+		if err := s.applyAgentImports(candidate, []agentImport{item}); err != nil {
+			failed++
+			continue
+		}
+		if err := merge(); err != nil {
+			return 0, 0, err
+		}
+		updated++
+	}
+	if updated == 0 {
+		return 0, failed, agent.ErrConfig
+	}
+	return updated, failed, nil
 }
 
 func (s *Server) applyAgentImports(view *store.Store, imports []agentImport) error {
@@ -157,8 +217,17 @@ func (s *Server) applyAgentImports(view *store.Store, imports []agentImport) err
 		imports[i].appliedGroupID = g.ID
 		if item.bundle != nil {
 			bundle := *item.bundle
-			// Resolving detours updates parsed proxies. Retry from the original input.
-			bundle.Proxies = append([]subscription.ParsedProxy(nil), bundle.Proxies...)
+			// Finalization rewrites members, indices and route targets. A retry
+			// must start from the fetched data, not from the earlier store view.
+			bundle.Proxies = slices.Clone(bundle.Proxies)
+			bundle.Rules = slices.Clone(bundle.Rules)
+			bundle.Warnings = slices.Clone(bundle.Warnings)
+			bundle.PolicyGroups = slices.Clone(bundle.PolicyGroups)
+			for i := range bundle.PolicyGroups {
+				group := &bundle.PolicyGroups[i]
+				group.Members = slices.Clone(group.Members)
+				group.ProviderMemberIndices = slices.Clone(group.ProviderMemberIndices)
+			}
 			count, _, _, _, handled, err := s.previewBuilder().applyFullBundle(view, g, &bundle, true, nil)
 			if err != nil || !handled || count == 0 {
 				return agent.ErrConfig

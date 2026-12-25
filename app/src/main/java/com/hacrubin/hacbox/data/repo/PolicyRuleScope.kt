@@ -7,6 +7,7 @@ import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
+import com.hacrubin.hacbox.data.parser.MissingRuleSetsException
 import kotlinx.serialization.json.*
 
 internal fun resolveRoutingProfileId(
@@ -110,7 +111,7 @@ internal fun checkOverrideRuleSets(required: Collection<String>, available: Coll
     if (required.isEmpty()) return
     val ready = available.mapTo(HashSet()) { it.trim().lowercase() }
     val missing = required.filterNot { it.trim().lowercase() in ready }
-    check(missing.isEmpty()) { "Missing required override rule-set(s): ${missing.joinToString()}" }
+    if (missing.isNotEmpty()) throw MissingRuleSetsException("Missing required override rule-set(s): ${missing.joinToString()}")
 }
 
 internal fun validRoutingReorder(

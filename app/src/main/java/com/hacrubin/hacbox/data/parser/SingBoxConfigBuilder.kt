@@ -22,6 +22,32 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import java.net.URI
 
+internal class MissingRuleSetsException(message: String) : IllegalStateException(message)
+
+internal fun ruleSetPathsForValidation(
+    paths: Map<String, String>,
+    deferred: Set<String>,
+): Map<String, String?> = buildMap {
+    deferred.forEach { put(it.trim().lowercase(), null) }
+    paths.forEach { (tag, path) -> put(tag.trim().lowercase(), path) }
+}
+
+// Deferred downloads exist only in a sync candidate. An inline rule lets the
+// core check the complete override and its references before a file exists.
+internal fun JsonArrayBuilder.addRuleSetDefinition(tag: String, path: String?) {
+    addJsonObject {
+        put("tag", tag)
+        if (path == null) {
+            put("type", "inline")
+            putJsonArray("rules") { addJsonObject { put("domain", "preview.invalid") } }
+        } else {
+            put("type", "local")
+            put("format", if (path.endsWith(".json", ignoreCase = true)) "source" else "binary")
+            put("path", path)
+        }
+    }
+}
+
 /**
  * Generates sing-box v1.14.6-compliant JSON configuration.
  * Key v1.14 schema rules respected:
@@ -67,6 +93,7 @@ object SingBoxConfigBuilder {
         underlyingIpv6Available: Boolean = true,
         defaultFinalOutbound: String = "proxy",
         overrideRuleSets: List<String> = emptyList(),
+        deferredRuleSets: Set<String> = emptySet(),
     ): String {
         val isDirectOnly = settings.outboundMode == OutboundMode.DIRECT
         if (!isDirectOnly && config.protocol == ProxyProtocol.CUSTOM && config.rawSingBoxJson.isNotBlank()) {
@@ -90,7 +117,7 @@ object SingBoxConfigBuilder {
             emptyList()
         }
         val blockQuicEnabled = rules.any(::isGlobalQuicBlockRule)
-        val normalizedRuleSetPaths = ruleSetPaths.entries.associate { (k, v) -> k.trim().lowercase() to v }
+        val normalizedRuleSetPaths = ruleSetPathsForValidation(ruleSetPaths, deferredRuleSets)
         val activeRuleSetTags = linkedSetOf<String>()
         if (settings.policyGroupsEnabled && settings.outboundMode == OutboundMode.RULE) {
             overrideRuleSets.filterTo(activeRuleSetTags) { it in normalizedRuleSetPaths }
@@ -106,7 +133,12 @@ object SingBoxConfigBuilder {
 
         val resolvedFinal = resolveRouteFinal(settings.outboundMode, defaultFinalOutbound)
         if (settings.outboundMode == OutboundMode.RULE) {
-            validateRuleSetDependencies(enabledRules, activeRuleSetTags, resolvedFinal, primaryTag = "proxy")
+            validateRuleSetDependencies(
+                enabledRules = enabledRules,
+                availableRuleSets = activeRuleSetTags + deferredRuleSets,
+                finalOutbound = resolvedFinal,
+                primaryTag = "proxy",
+            )
         }
 
         val isWireGuard = !isDirectOnly && config.protocol == ProxyProtocol.WIREGUARD
@@ -243,14 +275,7 @@ object SingBoxConfigBuilder {
                 if (activeRuleSetTags.isNotEmpty()) {
                     putJsonArray("rule_set") {
                         activeRuleSetTags.forEach { tag ->
-                            val path = normalizedRuleSetPaths[tag] ?: return@forEach
-                            val format = if (path.endsWith(".json", ignoreCase = true)) "source" else "binary"
-                            addJsonObject {
-                                put("type", "local")
-                                put("tag", tag)
-                                put("format", format)
-                                put("path", path)
-                            }
+                            addRuleSetDefinition(tag, normalizedRuleSetPaths.getValue(tag))
                         }
                     }
                 }
@@ -488,19 +513,41 @@ object SingBoxConfigBuilder {
         val useDirectEvalAlias = isRuleModeRouting && directIpv6Enabled && (hasGeoIpCnForEval || matchPrivateForEval)
 
         putJsonArray("servers") {
-            if (includeRemote) {
-                add(parseDnsServer(settings.remoteDns, "dns-remote", detour = remoteDetourTag.ifBlank { "proxy" }))
+            val remote = if (includeRemote) {
+                parseDnsServer(
+                    settings.remoteDns,
+                    "dns-remote",
+                    detour = remoteDetourTag.ifBlank { "proxy" },
+                    bootstrapResolver = BOOTSTRAP_DNS_TAG,
+                )
+            } else {
+                null
             }
-            add(parseDnsServer(settings.directDns, "dns-direct", detour = null))
+            if (remote != null) {
+                add(remote)
+            }
+            // Android has no resolv.conf for sing-box's local resolver. Direct,
+            // remote, and overridden domain DNS hosts all use this bootstrap transport.
+            val direct = parseDnsServer(settings.directDns, "dns-direct", null, BOOTSTRAP_DNS_TAG)
+            val needBootstrap = "domain_resolver" in direct ||
+                (remote != null && "domain_resolver" in remote) ||
+                (settings.policyGroupsEnabled && hasOverrideDomainDns(settings.overrideJson))
+            if (needBootstrap) {
+                addJsonObject {
+                    put("type", "android-physical")
+                    put("tag", BOOTSTRAP_DNS_TAG)
+                }
+            }
+            add(direct)
             // Dedicated shared-pool alias for proxy server bootstrap resolution (`route.default_domain_resolver`
             // and per-node DNS bootstrap) so dynamic `directV6=false` AAAA suppression on `dns-direct`
             // never blocks IPv6-only or dual-stack proxy server endpoints.
-            add(parseDnsServer(settings.directDns, NODE_DEFAULT_DNS_TAG, detour = null))
+            add(JsonObject(direct + ("tag" to JsonPrimitive(NODE_DEFAULT_DNS_TAG))))
             if (useDirectEvalAlias) {
                 // Separate alias tag for unlisted-domain `evaluate` rules (shared pool in libcore)
                 // so IPv4-only dynamic gating never truncates unlisted IPv6-only overseas domains
                 // before they reach `dns-fakeip` / `dns-remote`.
-                add(parseDnsServer(settings.directDns, "dns-direct-eval", detour = null))
+                add(JsonObject(direct + ("tag" to JsonPrimitive("dns-direct-eval"))))
             }
             extraNodeDnsServers.forEach { (tag, addresses) ->
                 if (addresses.isEmpty()) return@forEach
@@ -909,6 +956,18 @@ object SingBoxConfigBuilder {
         }
     }
 
+    private fun hasOverrideDomainDns(overrideJson: String): Boolean {
+        val raw = overrideJson.trim()
+        if (raw.isEmpty()) return false
+        val root = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return false
+        val enabled = (root["enabled"] as? JsonPrimitive)?.content?.equals("true", ignoreCase = true) == true
+        if (!enabled) return false
+        return listOf("directDns", "remoteDns").any { key ->
+            val value = (root[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+            value.isNotEmpty() && "domain_resolver" in parseDnsServer(value, "dns-probe", null, BOOTSTRAP_DNS_TAG)
+        }
+    }
+
     private fun isIpLiteral(host: String): Boolean {
         val h = host.trim('[', ']')
         if (h.contains(':')) return h.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
@@ -1168,9 +1227,10 @@ object SingBoxConfigBuilder {
                 }
                 if (c.upMbps > 0) put("up_mbps", c.upMbps)
                 if (c.downMbps > 0) put("down_mbps", c.downMbps)
-                if (c.obfsType.isNotBlank()) {
+                val obfsType = SubscriptionCompat.hysteria2Obfs(c.obfsType)
+                if (obfsType.isNotEmpty()) {
                     putJsonObject("obfs") {
-                        put("type", c.obfsType)
+                        put("type", obfsType)
                         put("password", c.obfsPassword)
                     }
                 }
@@ -1673,7 +1733,7 @@ object SingBoxConfigBuilder {
             }
             if (canAlterOutbound) {
                 val label = rule.name.trim().ifBlank { "#${rule.id}" }
-                throw IllegalStateException(
+                throw MissingRuleSetsException(
                     "Missing required rule-set(s) [${missing.joinToString(", ")}] for rule \"$label\"; download the rule-set or disable the rule",
                 )
             }
@@ -1751,6 +1811,7 @@ object SingBoxConfigBuilder {
         underlyingIpv6Available: Boolean = true,
         defaultFinalOutbound: String = "proxy",
         overrideRuleSets: List<String> = emptyList(),
+        deferredRuleSets: Set<String> = emptySet(),
     ): String {
         val isDirectOnly = settings.outboundMode == OutboundMode.DIRECT
         if (settings.tailscale.enabled) {
@@ -1766,7 +1827,7 @@ object SingBoxConfigBuilder {
             emptyList()
         }
         val blockQuicEnabled = rules.any(::isGlobalQuicBlockRule)
-        val normalizedRuleSetPaths = ruleSetPaths.entries.associate { (k, v) -> k.trim().lowercase() to v }
+        val normalizedRuleSetPaths = ruleSetPathsForValidation(ruleSetPaths, deferredRuleSets)
         val activeRuleSetTags = linkedSetOf<String>()
         if (settings.policyGroupsEnabled && settings.outboundMode == OutboundMode.RULE) {
             overrideRuleSets.filterTo(activeRuleSetTags) { it in normalizedRuleSetPaths }
@@ -1799,7 +1860,10 @@ object SingBoxConfigBuilder {
             (el as? JsonObject)?.get("tag")?.let { (it as? JsonPrimitive)?.content }
                 ?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { usedTagsLower += it }
         }
-        val usedDnsTagsLower = mutableSetOf("dns-remote", "dns-direct", "dns-local", "dns-fakeip", NODE_DEFAULT_DNS_TAG, PHYSICAL_DNS_TAG)
+        val usedDnsTagsLower = mutableSetOf(
+            "dns-remote", "dns-direct", "dns-local", "dns-fakeip",
+            NODE_DEFAULT_DNS_TAG, PHYSICAL_DNS_TAG, BOOTSTRAP_DNS_TAG,
+        )
         compiled.nodeDnsServers.keys.forEach { k ->
             k.trim().lowercase().takeIf { it.isNotEmpty() }?.let { usedDnsTagsLower += it }
         }
@@ -1817,7 +1881,7 @@ object SingBoxConfigBuilder {
         if (settings.outboundMode == OutboundMode.RULE) {
             validateRuleSetDependencies(
                 enabledRules = enabledRules,
-                availableRuleSets = activeRuleSetTags,
+                availableRuleSets = activeRuleSetTags + deferredRuleSets,
                 finalOutbound = resolvedFinal,
                 primaryTag = primaryTag,
                 outboundMap = effectiveRuleOutboundMap,
@@ -1930,14 +1994,7 @@ object SingBoxConfigBuilder {
                 if (activeRuleSetTags.isNotEmpty()) {
                     putJsonArray("rule_set") {
                         activeRuleSetTags.forEach { tag ->
-                            val path = normalizedRuleSetPaths[tag] ?: return@forEach
-                            val format = if (path.endsWith(".json", ignoreCase = true)) "source" else "binary"
-                            addJsonObject {
-                                put("type", "local")
-                                put("tag", tag)
-                                put("format", format)
-                                put("path", path)
-                            }
+                            addRuleSetDefinition(tag, normalizedRuleSetPaths.getValue(tag))
                         }
                     }
                 }
@@ -2199,6 +2256,7 @@ object SingBoxConfigBuilder {
     }
 
     private const val PHYSICAL_DNS_TAG = "dns-physical"
+    private const val BOOTSTRAP_DNS_TAG = "dns-bootstrap"
     private const val NODE_DEFAULT_DNS_TAG = "dns-node-default"
 
     private fun buildLocalDnsResolveRule(

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -638,5 +639,72 @@ proxy-groups:
 	}
 	if got := bundle2.Proxies[*office2.DialerProxyIndex].Config.Server; got != "new.example" {
 		t.Fatalf("expected same-provider gateway new.example, got %q", got)
+	}
+}
+
+func TestClashLookaheadFilterHysteria2ObfsNoneAndProvider403Fallback(t *testing.T) {
+	yamlDoc := `proxies:
+  - {name: 香港 01, type: hysteria2, server: hk.example, port: 443, password: pw1, obfs: none}
+  - {name: 德国 01, type: hysteria2, server: de.example, port: 443, password: pw2, obfs: Salamander, obfs-password: secret}
+  - {name: 日本 01, type: socks5, server: jp.example, port: 1080}
+proxy-groups:
+  - name: 其他地区
+    type: select
+    include-all: true
+    filter: "(?i)^(?!.*(香港|日本)).*$"
+`
+	bundle, err := ParseFullConfig(yamlDoc)
+	if err != nil {
+		t.Fatalf("ParseFullConfig failed: %v", err)
+	}
+	if err := ValidateBundleDependencies(bundle); err != nil {
+		t.Fatalf("ValidateBundleDependencies rejected lookahead filter: %v", err)
+	}
+	PopulateDynamicGroupMatches(bundle)
+	if len(bundle.Proxies) != 3 {
+		t.Fatalf("expected 3 proxies, got %d", len(bundle.Proxies))
+	}
+	if bundle.Proxies[0].Config.ObfsType != "" {
+		t.Fatalf("expected hy2 obfs=none normalized to empty, got %q", bundle.Proxies[0].Config.ObfsType)
+	}
+	if bundle.Proxies[1].Config.ObfsType != "salamander" {
+		t.Fatalf("expected hy2 obfs=Salamander normalized to salamander, got %q", bundle.Proxies[1].Config.ObfsType)
+	}
+	if len(bundle.PolicyGroups) != 1 || len(bundle.PolicyGroups[0].MatchedDynamicNodes) != 1 || bundle.PolicyGroups[0].MatchedDynamicNodes[0] != "德国 01" {
+		t.Fatalf("expected lookahead group to match only 德国 01, got %+v", bundle.PolicyGroups)
+	}
+
+	// Proxy-provider returning HTTP 403 via proxy should fall back to direct client.
+	proxyHits := 0
+	fakeProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits++
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer fakeProxy.Close()
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("proxies:\n  - {name: Direct-Node, type: socks5, server: direct.example, port: 1080}\n"))
+	}))
+	defer directSrv.Close()
+
+	uProxy, err := url.Parse(fakeProxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proxyPort int
+	_, _ = fmt.Sscanf(uProxy.Port(), "%d", &proxyPort)
+	provBundle, err := ParseFullConfig(fmt.Sprintf(`proxy-providers:
+  p1: {type: http, url: %s}
+proxy-groups:
+  - {name: Sub, type: select, use: [p1]}
+`, directSrv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	FetchAndMergeProxyProviders(context.Background(), provBundle, proxyPort, "")
+	if proxyHits == 0 {
+		t.Fatalf("expected initial request through proxy")
+	}
+	if len(provBundle.ProviderFetchFailures) != 0 || len(provBundle.Proxies) != 1 || provBundle.Proxies[0].Name != "Direct-Node" {
+		t.Fatalf("expected HTTP 403 via proxy to fall back to direct, got failures=%v proxies=%+v", provBundle.ProviderFetchFailures, provBundle.Proxies)
 	}
 }

@@ -32,6 +32,7 @@ import com.hacrubin.hacbox.BuildConfig
 import com.hacrubin.hacbox.HacBoxApp
 import com.hacrubin.hacbox.MainActivity
 import com.hacrubin.hacbox.R
+import com.hacrubin.hacbox.data.db.CustomRuleSetEntity
 import com.hacrubin.hacbox.data.model.ActiveControllerStatus
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.CoreState
@@ -39,9 +40,12 @@ import com.hacrubin.hacbox.data.model.Ipv6Mode
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ServiceMode
-import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.model.ExternalControllerSettings
+import com.hacrubin.hacbox.data.model.RuleSetSource
+import com.hacrubin.hacbox.data.parser.MissingRuleSetsException
+import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.repo.RuleSetManager
+import com.hacrubin.hacbox.data.repo.checkOverrideRuleSets
 import com.hacrubin.hacbox.data.repo.SingBoxDashboardAssets
 import com.hacrubin.hacbox.data.repo.isTopologyTarget
 import com.hacrubin.hacbox.data.repo.forEachOverrideNode
@@ -57,7 +61,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -301,6 +307,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private val networkStateLock = Any()
     private val networkStateMachine = UnderlyingNetworkStateMachine()
     private val coreOpMutex = Mutex()
+    private var startJob: Job? = null
+    @Volatile private var bootstrapping = false
     private val monitorWakeSignal = Channel<Unit>(Channel.CONFLATED)
     @Volatile
     private var tunPfd: ParcelFileDescriptor? = null
@@ -393,6 +401,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                startJob?.cancel()
                 serviceScope.launch {
                     stopCoreAndSelf()
                 }
@@ -414,7 +423,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             }
             ACTION_START, null -> {
                 promoteToForeground("Starting sing-box…")
-                serviceScope.launch {
+                if (startJob?.isActive == true) return START_STICKY
+                startJob = serviceScope.launch {
                     try {
                         startOrReloadCore(isReloadOnly = false)
                     } catch (ce: CancellationException) {
@@ -430,6 +440,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     override fun onRevoke() {
+        startJob?.cancel()
         serviceScope.launch {
             stopCoreAndSelf()
         }
@@ -437,21 +448,23 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     override fun onDestroy() {
-        if (activeInstance === this) {
-            activeInstance = null
-        }
+        val wasActive = activeInstance === this
+        if (wasActive) activeInstance = null
+        serviceScope.cancel()
         app.coreController.setMonitorWakeCallback(null)
         unregisterPowerReceiver()
         unregisterNetworkCallback()
         screenOffTrimJob?.cancel()
         screenOffTrimJob = null
         monitorJob?.cancel()
-        runCatching { CoreBridge.stop() }
+        if (wasActive) {
+            runCatching { CoreBridge.stop() }
+            CoreBridge.setPlatform(null)
+        }
         runCatching { tunPfd?.close() }
         tunPfd = null
         uidPackageCache.clear()
         app.coreController.onServiceStopped()
-        serviceScope.cancel()
         super.onDestroy()
     }
 
@@ -480,21 +493,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         syncPowerStateFromManager("screen-on")
                         scheduleUnderlyingNetworkReconcile("screen-on")
                     }
-                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
-                        val idle = cachedPowerManager?.isDeviceIdleMode == true
-                        serviceScope.launch {
-                            if (idle) {
-                                if (isCoreDevicePaused.compareAndSet(false, true)) {
-                                    CoreBridge.devicePause()
-                                }
-                            } else {
-                                isCoreDevicePaused.set(false)
-                                CoreBridge.deviceWake()
-                                monitorWakeSignal.trySend(Unit)
-                                scheduleUnderlyingNetworkReconcile("doze-exit")
-                            }
-                        }
-                    }
+                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED ->
+                        syncPowerStateFromManager("idle-broadcast", force = true)
                 }
             }
         }
@@ -522,16 +522,23 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
      * `ACTION_DEVICE_IDLE_MODE_CHANGED` broadcasts when exiting Doze. Poll `PowerManager`
      * directly so sing-box is never stranded in `DevicePause()` after wake.
      */
-    private fun syncPowerStateFromManager(reason: String) {
+    private fun syncPowerStateFromManager(reason: String, force: Boolean = false) {
         val pm = cachedPowerManager ?: return
-        val actualIdle = runCatching { pm.isDeviceIdleMode }.getOrDefault(false)
-        if (!actualIdle && isCoreDevicePaused.compareAndSet(true, false)) {
-            serviceScope.launch {
-                if (CoreBridge.isRunning()) {
-                    CoreBridge.appendLog(4, "[Power] Recovered missed Doze exit via $reason")
-                    CoreBridge.deviceWake()
-                    scheduleUnderlyingNetworkReconcile("$reason-doze-wake")
-                }
+        if (!force && isScreenInteractive && !isCoreDevicePaused.get()) return
+        val gen = networkCallbackGeneration.get()
+        // Serialize pause/wake with handoffs. Read the current state when this
+        // event runs so a delayed idle broadcast cannot pause an awake device.
+        serviceScope.launch(networkEventDispatcher) {
+            if (!networkMonitoringActive || networkCallbackGeneration.get() != gen || !CoreBridge.isRunning()) return@launch
+            val idle = runCatching { pm.isDeviceIdleMode }.getOrNull() ?: return@launch
+            if (isCoreDevicePaused.getAndSet(idle) == idle) return@launch
+            if (idle) {
+                CoreBridge.devicePause()
+            } else {
+                CoreBridge.deviceWake()
+                CoreBridge.appendLog(4, "[Power] Resumed from Doze via $reason")
+                monitorWakeSignal.trySend(Unit)
+                scheduleUnderlyingNetworkReconcile("$reason-doze-wake")
             }
         }
     }
@@ -609,6 +616,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         network: Network,
         knownLinkProperties: LinkProperties? = null,
         allowIpv6: Boolean = lastUnderlyingIpv6,
+        knownCapabilities: NetworkCapabilities? = null,
     ): Pair<UnderlyingNetworkSnapshot, LinkProperties?> {
         val lp = knownLinkProperties ?: runCatching { cm?.getLinkProperties(network) }.getOrNull()
         val ifName = lp?.interfaceName?.trim().orEmpty()
@@ -624,17 +632,75 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             hasLinkProperties = lp != null,
             ipv4Addresses = ipv4Addresses,
             globalIpv6Addresses = globalIpv6Addresses,
+            cellularSuspended = PhysicalNetworkMonitor.cellularSuspended(
+                knownCapabilities ?: runCatching { cm?.getNetworkCapabilities(network) }.getOrNull(),
+            ),
         ) to lp
     }
 
-    private suspend fun startOrReloadCore(isReloadOnly: Boolean = false) = coreOpMutex.withLock {
+    private data class RuleSetBootstrap(
+        val json: String,
+        val port: Int,
+        val profileId: Long,
+        val entries: List<CustomRuleSetEntity>,
+        val source: RuleSetSource,
+    )
+
+    private suspend fun startOrReloadCore(isReloadOnly: Boolean = false) {
+        var plan: RuleSetBootstrap? = null
+        coreOpMutex.withLock {
+            if (isReloadOnly && bootstrapping) return
+            val canBootstrap = !isReloadOnly && !CoreBridge.isRunning()
+            publishConfiguration(isReloadOnly, if (canBootstrap) ({ plan = it }) else null)
+            bootstrapping = plan != null
+        }
+        val pending = plan ?: return
+        // A rule-set writer may itself be waiting for a reload. Release both
+        // runtime and configuration locks before entering its publish queue.
+        try {
+            withTimeoutOrNull(45_000L) {
+                app.cloudSync.refreshLocalRuleSets(
+                    pending.entries, pending.source, awaitReload = false, allowPartial = true,
+                    withDownloadProxy = { download ->
+                        coreOpMutex.withLock {
+                            currentCoroutineContext().ensureActive()
+                            CoreBridge.start(
+                                pending.json, -1, this@HacBoxVpnService, ExternalControllerSettings(),
+                                pending.profileId, emptyMap(),
+                            ).getOrThrow()
+                            try {
+                                download(pending.port)
+                            } finally {
+                                CoreBridge.stop().getOrThrow()
+                            }
+                        }
+                    },
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            CoreBridge.appendLog(3, "Rule-set bootstrap failed (${e.javaClass.simpleName})")
+        } finally {
+            bootstrapping = false
+        }
+        currentCoroutineContext().ensureActive()
+        // Re-read the selection, settings and file snapshot. Never reuse the
+        // pre-download configuration or recursively retry a missing dependency.
+        coreOpMutex.withLock { publishConfiguration(isReloadOnly = false, scheduleBootstrap = null) }
+    }
+
+    private suspend fun publishConfiguration(
+        isReloadOnly: Boolean,
+        scheduleBootstrap: ((RuleSetBootstrap) -> Unit)?,
+    ) {
         val controller = app.coreController
         val repo = app.repository
         if (isReloadOnly) {
             val st = controller.coreState.value
             if (st == CoreState.STOPPING || (st == CoreState.STOPPED && !CoreBridge.isRunning())) {
                 stopCoreAndSelfLocked()
-                return@withLock
+                return
             }
         }
         // Ensure any cold-start crash recovery of rule-set journals / pending sync settings
@@ -654,7 +720,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 return
             }
             try {
-                startWithRecoveredConfiguration(isReloadOnly)
+                startWithRecoveredConfiguration(isReloadOnly, scheduleBootstrap)
             } finally {
                 RuleSetManager.releaseRuntimeFiles(candidateRuleFiles)
                 candidateRuleFiles = null
@@ -662,7 +728,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
     }
 
-    private suspend fun startWithRecoveredConfiguration(isReloadOnly: Boolean) {
+    private suspend fun startWithRecoveredConfiguration(
+        isReloadOnly: Boolean,
+        scheduleBootstrap: ((RuleSetBootstrap) -> Unit)?,
+    ) {
         val controller = app.coreController
         val repo = app.repository
         // Capture settingsCommitSeq BEFORE reading DataStore so settingsRevision >= targetRev
@@ -788,8 +857,9 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
         var desiredSelections: Map<String, String> = emptyMap()
         var primaryTag = "proxy"
-        val baseSingBoxJson = try {
-            if (needsTopologyCompiler) {
+        var compiledTopology: com.hacrubin.hacbox.data.model.TopologyCompileResultDto? = null
+        suspend fun buildBaseConfig(paths: Map<String, String>): String = if (needsTopologyCompiler) {
+            val compiled = compiledTopology ?: run {
                 val allProfiles = repo.topologyProfiles { row ->
                     probeIdentities[row.id] = row.probeIdentity(probeDigest)
                 }
@@ -810,17 +880,10 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     ),
                 )
                 if (compiledRes.isFailure) {
-                    val msg = compiledRes.exceptionOrNull()?.message ?: "Topology compile error"
-                    handlePreStopFailureLocked(
-                        isReloadOnly = isReloadOnly,
-                        attemptedSettings = effectiveSettings,
-                        observedSettingsRev = observedSettingsRev,
-                        failureMessage = "Config compile failed: $msg",
-                    )
-                    return
+                    throw compiledRes.exceptionOrNull() ?: IllegalStateException("Topology compile failed")
                 }
-                val compiled = compiledRes.getOrThrow()
-                compiledProfileIds = compiled.tagToProfileId.values
+                val c = compiledRes.getOrThrow()
+                compiledProfileIds = c.tagToProfileId.values
                 val compiledSet = HashSet<Long>(compiledProfileIds.size + 1).apply {
                     addAll(compiledProfileIds)
                     if (activeProfileId > 0L) add(activeProfileId)
@@ -828,42 +891,107 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 probeIdentities.keys.retainAll(compiledSet)
                 if (effectiveSettings.externalController.enabled) {
                     val byId = allProfiles.associateBy { it.id }
-                    compiled.tagToProfileId.forEach { (tag, id) ->
+                    c.tagToProfileId.forEach { (tag, id) ->
                         byId[id]?.let { profileNames[tag] = it.name }
                     }
                 }
-                desiredSelections = compiled.desiredSelections
-                primaryTag = compiled.primaryTag.ifBlank { "proxy" }
-                compiled.warnings.forEach { w -> CoreBridge.appendLog(3, "topology warning: $w") }
-                SingBoxConfigBuilder.buildRuntimeConfigFromTopology(
-                    compiled,
-                    effectiveSettings,
-                    rules,
-                    ruleSetPaths,
-                    underlyingIpv6Available = configUnderlyingIpv6,
-                    defaultFinalOutbound = defaultFinalOutbound,
-                    overrideRuleSets = overrideRuleSets,
-                )
-            } else {
-                SingBoxConfigBuilder.buildRuntimeConfig(
-                    config,
-                    effectiveSettings,
-                    rules,
-                    ruleSetPaths,
-                    underlyingIpv6Available = configUnderlyingIpv6,
-                    defaultFinalOutbound = defaultFinalOutbound,
-                    overrideRuleSets = overrideRuleSets,
-                )
+                desiredSelections = c.desiredSelections
+                primaryTag = c.primaryTag.ifBlank { "proxy" }
+                c.warnings.forEach { w -> CoreBridge.appendLog(3, "topology warning: $w") }
+                compiledTopology = c
+                c
             }
+            SingBoxConfigBuilder.buildRuntimeConfigFromTopology(
+                compiled,
+                effectiveSettings,
+                rules,
+                paths,
+                underlyingIpv6Available = configUnderlyingIpv6,
+                defaultFinalOutbound = defaultFinalOutbound,
+                overrideRuleSets = overrideRuleSets,
+            )
+        } else {
+            SingBoxConfigBuilder.buildRuntimeConfig(
+                config,
+                effectiveSettings,
+                rules,
+                paths,
+                underlyingIpv6Available = configUnderlyingIpv6,
+                defaultFinalOutbound = defaultFinalOutbound,
+                overrideRuleSets = overrideRuleSets,
+            )
+        }
+
+        val baseSingBoxJson = try {
+            val json = buildBaseConfig(ruleSetPaths)
+            checkOverrideRuleSets(overrideRuleSets, ruleSetPaths.keys)
+            json
         } catch (ce: CancellationException) {
             throw ce
-        } catch (t: Throwable) {
-            val msg = t.message ?: "Config build error"
+        } catch (e: Exception) {
+            if (scheduleBootstrap != null && e is MissingRuleSetsException &&
+                effectiveSettings.outboundMode == OutboundMode.RULE &&
+                config.protocol != com.hacrubin.hacbox.data.model.ProxyProtocol.CUSTOM
+            ) {
+                val required = (rules.filter { it.enabled }.flatMap { SingBoxConfigBuilder.splitTokens(it.ruleSets) } +
+                    overrideRuleSets).mapTo(hashSetOf()) { it.trim().lowercase() }
+                val pending = repo.getAllCustomRuleSets().filter { entry ->
+                    entry.tag.lowercase() in required && entry.lastUpdatedMs == 0L &&
+                        !RuleSetManager.isBundledTag(entry.tag) && entry.tag !in ruleSetPaths
+                }
+                if (pending.isNotEmpty()) {
+                    val bootstrapPort = java.net.ServerSocket(0).use { it.localPort }
+                    val tempSettings = effectiveSettings.copy(
+                        serviceMode = ServiceMode.PROXY_ONLY,
+                        outboundMode = OutboundMode.GLOBAL,
+                        mixedPort = bootstrapPort,
+                        allowLan = false,
+                        externalController = ExternalControllerSettings(),
+                        overrideJson = "",
+                        policyGroupsEnabled = false,
+                        perAppEnabled = false,
+                        tailscale = effectiveSettings.tailscale.copy(enabled = false),
+                    )
+                    // Compile the selected node and its required chain only.
+                    // The normal GLOBAL selector can default to DIRECT.
+                    val tempJson = if (needsTopologyCompiler) {
+                        val bootstrapTopology = CoreBridge.compileTopology(
+                            com.hacrubin.hacbox.data.model.TopologyCompileRequestDto(
+                                activeProfileId = activeProfileId,
+                                activeGroupId = resolvedActiveGroupId,
+                                profiles = repo.topologyProfiles(),
+                                policyGroups = repo.effectivePolicyGroupsForSub(resolvedActiveGroupId).first,
+                                allPolicyGroups = repo.allEffectivePolicyGroups(),
+                                serverDomainStrategy = tempSettings.serverDomainStrategy.singBoxValue,
+                                defaultUrlTestUrl = tempSettings.urlTestUrl,
+                                outboundMode = OutboundMode.GLOBAL.name,
+                            ),
+                        ).getOrThrow()
+                        SingBoxConfigBuilder.buildRuntimeConfigFromTopology(
+                            bootstrapTopology,
+                            tempSettings,
+                            emptyList(),
+                            emptyMap(),
+                            underlyingIpv6Available = configUnderlyingIpv6,
+                            defaultFinalOutbound = defaultFinalOutbound,
+                        )
+                    } else {
+                        SingBoxConfigBuilder.buildRuntimeConfig(
+                            config,
+                            tempSettings,
+                            emptyList(),
+                            emptyMap(),
+                            underlyingIpv6Available = configUnderlyingIpv6,
+                            defaultFinalOutbound = defaultFinalOutbound,
+                        )
+                    }
+                    scheduleBootstrap(RuleSetBootstrap(tempJson, bootstrapPort, activeProfileId, pending, effectiveSettings.ruleSetSource))
+                    return
+                }
+            }
             handlePreStopFailureLocked(
-                isReloadOnly = isReloadOnly,
-                attemptedSettings = effectiveSettings,
-                observedSettingsRev = observedSettingsRev,
-                failureMessage = "Config build failed: $msg",
+                isReloadOnly, effectiveSettings, observedSettingsRev,
+                "Config build failed: ${e.message ?: "Config build error"}",
             )
             return
         }
@@ -881,6 +1009,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 subHostsJson = subHostsJson,
                 primaryTag = primaryTag,
                 mode = effectiveSettings.outboundMode.name,
+                allowMissingNodeTargets = true,
             )
             if (overrideRes.isFailure) {
                 val msg = overrideRes.exceptionOrNull()?.message ?: "Override apply error"
@@ -1927,7 +2056,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             }
             val caps = runCatching { cm.getNetworkCapabilities(latest) }.getOrNull()
             if (!isPhysicalInternetCapabilities(caps)) return@launch
-            handlePhysicalNetworkCandidate(cm, latest, knownLinkProperties = null, source = reason, expectedGen = gen)
+            handlePhysicalNetworkCandidate(cm, latest, null, reason, gen, caps)
         }
     }
 
@@ -1937,6 +2066,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         knownLinkProperties: LinkProperties?,
         source: String,
         expectedGen: Long,
+        knownCapabilities: NetworkCapabilities? = null,
     ) {
         if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedGen || !CoreBridge.isRunning()) return
         val resolvedLp = knownLinkProperties ?: runCatching { cm.getLinkProperties(network) }.getOrNull()
@@ -1968,6 +2098,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             network = network,
             knownLinkProperties = resolvedLp,
             allowIpv6 = probedIpv6,
+            knownCapabilities = knownCapabilities,
         )
         if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedGen || !CoreBridge.isRunning()) return
         val decision = synchronized(networkStateLock) {
@@ -1976,9 +2107,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
         applyUnderlyingDecision(cm, network, lp, snapshot, decision, expectedGen)
 
-        // If IPv6 disappeared in-place on the same network handle (without triggering a switch
-        // reset), close only active direct-IPv6 connections so healthy IPv4 and proxied flows
-        // remain completely undisturbed.
+        // A failed route probe alone does not justify interrupting unrelated streams.
         if (directIpv6Changed && !probedIpv6 && !decision.shouldResetCore) {
             CoreBridge.closeDirectIpv6Connections()
         }
@@ -2051,6 +2180,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
 
         if (decision.shouldResetCore) {
             CoreBridge.resetNetwork()
+        } else if (decision.closeIdleConnections) {
+            CoreBridge.closeIdleConnections()
         }
 
         decision.notifyHostReason?.let { reason ->
@@ -2082,8 +2213,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                 }
             },
             probeKernelDefaultLocalAddr = ::probeDefaultPhysicalLocalAddr,
-            onBestNetworkChanged = { network, knownLp, source ->
-                handlePhysicalNetworkCandidate(cm, network, knownLinkProperties = knownLp, source = source, expectedGen = gen)
+            onBestNetworkChanged = { network, knownLp, knownCaps, source ->
+                handlePhysicalNetworkCandidate(cm, network, knownLp, source, gen, knownCaps)
             },
             onBestNetworkLost = { lostNetwork ->
                 handlePhysicalNetworkLost(cm, lostNetwork, expectedGen = gen)
@@ -2096,6 +2227,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         } else {
             CoreBridge.appendLog(3, "[UnderlyingNW] Failed to register physical network monitor; relying on reconcile fallback")
         }
+        syncPowerStateFromManager("core-start", force = true)
     }
 
     private fun unregisterNetworkCallback(clearPhysicalDns: Boolean = true) {

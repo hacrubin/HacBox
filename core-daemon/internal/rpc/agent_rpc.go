@@ -322,7 +322,9 @@ func (s *Server) agentCheck(view *store.Store, allowEmpty bool) error {
 	if allowEmpty && !s.engine.IsRunning() && len(view.Profiles()) == 0 {
 		st.OutboundMode = "DIRECT"
 	}
-	built, ok, err := s.previewBuilder().buildCandidate(view, st, st.OverrideJson)
+	builder := s.previewBuilder()
+	builder.allowMissingOverrideNodes = true
+	built, ok, err := builder.buildCandidate(view, st, st.OverrideJson)
 	if err != nil || !ok || built == nil || s.engine.CheckConfigWithController(built.ConfigJSON, st.ExternalController) != nil {
 		return agent.ErrConfig
 	}
@@ -364,9 +366,10 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		}
 	}
 	var imports []agentImport
+	var subFailed int
 	var err error
 	if sub && method != "agent/rollback/apply" {
-		imports, err = s.prepareAgentImports(method, p)
+		imports, subFailed, err = s.prepareAgentImports(method, p)
 		if err != nil {
 			return nil, err
 		}
@@ -377,12 +380,21 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 	}
 	var entries []model.RuleSetEntry
 	var backups []engine.RuleSetFileBackup
+	var rulesetFailed int
+	var rulesetUpdated int
 	pending, updates := restore.Files, restore.Entries
 	if ruleset {
+		// P2-02: Normalize rule-set tag case once at entry so GeoSite-Apple@CN works consistently.
+		if strings.TrimSpace(p.Tag) != "" {
+			if norm, normErr := engine.ValidateRuleSetTag(p.Tag); normErr == nil {
+				p.Tag = norm
+			}
+		}
 		// P2-01: Fetch remote rule-sets OUTSIDE lockRuleSetWriter() so 90s network I/O
 		// never starves cross-process `.publish.lock` handoffs (3s timeout in NewServer).
 		var customBefore []model.RuleSetEntry
 		var targets []model.RuleSetEntry
+		var succeededTargets []model.RuleSetEntry
 		adding, deleting := method == "agent/ruleset/add", method == "agent/ruleset/delete"
 		if adding {
 			entry, err := newRemoteEntry(p)
@@ -411,24 +423,53 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 			if s.engine.IsRunning() && !strings.EqualFold(st.OutboundMode, "DIRECT") {
 				proxyPort = st.MixedPort
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			allowPartial := method == "agent/ruleset/updateAll"
+			var firstErr error
+			ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 			defer cancel()
 			for _, rs := range targets {
 				if !s.agentActive(ep) {
 					return nil, agent.ErrDenied
 				}
-				updated, file, err := s.rules.FetchEntry(ctx, rs, st.RuleSetSource, proxyPort)
+				if ctx.Err() != nil {
+					if allowPartial {
+						rulesetFailed++
+						if firstErr == nil {
+							firstErr = ctx.Err()
+						}
+						continue
+					}
+					return nil, ctx.Err()
+				}
+				entryCtx, entryCancel := context.WithTimeout(ctx, 25*time.Second)
+				updated, file, err := s.rules.FetchEntry(entryCtx, rs, st.RuleSetSource, proxyPort)
+				entryCancel()
 				if !s.agentActive(ep) {
 					return nil, agent.ErrDenied
 				}
 				if err != nil {
+					if allowPartial {
+						rulesetFailed++
+						if firstErr == nil {
+							firstErr = err
+						}
+						continue
+					}
 					return nil, err
 				}
+				succeededTargets = append(succeededTargets, rs)
 				pending = append(pending, file)
 				if !engine.IsBundledRuleSetTag(rs.Tag) {
 					updates = append(updates, updated)
 				}
 			}
+			if len(succeededTargets) == 0 {
+				if firstErr != nil {
+					return nil, firstErr
+				}
+				return nil, agent.ErrConfig
+			}
+			rulesetUpdated = len(succeededTargets)
 		}
 
 		if method != "agent/rollback/apply" {
@@ -453,9 +494,10 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		} else if adding || deleting {
 			exists := slices.ContainsFunc(custom, func(rs model.RuleSetEntry) bool { return rs.Tag == p.Tag })
 			tag, e := engine.ValidateRuleSetTag(p.Tag)
-			if e != nil || tag != p.Tag || engine.IsBundledRuleSetTag(p.Tag) || exists != deleting {
+			if e != nil || engine.IsBundledRuleSetTag(tag) || exists != deleting {
 				return nil, agent.ErrInvalid
 			}
+			p.Tag = tag
 			backups = append(backups, s.rules.BackupLocalFiles(p.Tag))
 			if deleting && !dry {
 				pending = append(pending, engine.RuleSetFileBackup{Tag: p.Tag, SrsAbsent: true, JsonAbsent: true})
@@ -467,7 +509,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 				}
 			}
 		} else {
-			for _, rs := range targets {
+			for _, rs := range succeededTargets {
 				if !engine.IsBundledRuleSetTag(rs.Tag) && !slices.ContainsFunc(custom, func(e model.RuleSetEntry) bool {
 					return e.Tag == rs.Tag && e.URL == rs.URL && e.Format == rs.Format && e.SourceType == rs.SourceType
 				}) {
@@ -611,7 +653,13 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 				return false, err
 			}
 		case sub:
-			if err := s.applyAgentImports(view, imports); err != nil {
+			if method == "agent/subscription/refreshAll" {
+				updated, failed, err := s.applyAgentBatch(view, imports)
+				if err != nil {
+					return false, err
+				}
+				result["updated"], result["failed"] = updated, subFailed+failed
+			} else if err := s.applyAgentImports(view, imports); err != nil {
 				return false, err
 			}
 			if method == "agent/subscription/importText" || method == "agent/subscription/add" {
@@ -625,10 +673,17 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 				result["updated"] = count
 				result["failed"] = 0
 			}
+		case ruleset && method == "agent/ruleset/updateAll" && !dry:
+			result["updated"] = rulesetUpdated
+			result["failed"] = rulesetFailed
 		case !ruleset:
 			if err := s.mutateAgent(view, method, p); err != nil {
 				return false, err
 			}
+		}
+		if failed, _ := result["failed"].(int); failed > 0 {
+			result["partial"] = true
+			result["warnings"] = []string{"Some items could not be refreshed. Their previous data was retained."}
 		}
 		for _, entry := range updates {
 			if _, err := view.SaveCustomRuleSet(entry); err != nil {
@@ -643,8 +698,12 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 			result["warnings"] = warnings
 		}
 		allowEmpty := method == "agent/rollback/apply" || ruleset || graph
-		if err := s.agentCheck(view, allowEmpty); err != nil {
-			return false, err
+		// A pending file may be the missing dependency. Check the candidate
+		// against the staged files below before committing the store.
+		if len(pending) == 0 || dry {
+			if err := s.agentCheck(view, allowEmpty); err != nil {
+				return false, err
+			}
 		}
 		if !s.manageSysProxyInCore() {
 			// The real commit already holds opMu.
@@ -661,7 +720,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		}
 		if s.engine.IsRunning() {
 			hot = s.agentHotSelection(view, method, p)
-			if remote && hot == nil && !dry {
+			if remote && hot == nil && !dry && len(pending) == 0 {
 				if _, _, _, err := s.buildAndCheckStagedRuntimeLocked(action.Summary, view); err != nil {
 					return false, agent.ErrConfig
 				}
@@ -692,6 +751,11 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 			}
 			if err := s.agentCheck(view, allowEmpty); err != nil {
 				return false, err
+			}
+			if remote && s.engine.IsRunning() && hot == nil {
+				if _, _, _, err := s.buildAndCheckStagedRuntimeLocked(action.Summary, view); err != nil {
+					return false, agent.ErrConfig
+				}
 			}
 		}
 		// Remote writes publish the validated store first. The live core
@@ -891,6 +955,17 @@ func (s *Server) probeOnce(key [3]string, run func() error) error {
 var errProbeBusy = errors.New("latency test already running")
 
 func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentParams, ids []int64, result map[string]any, dry bool) error {
+	if method == "agent/core/start" && !dry {
+		return s.startCoreChecked(func() error {
+			if !s.agentActive(ep) {
+				return agent.ErrDenied
+			}
+			if !s.manageSysProxyInCore() {
+				return s.checkAgentDesktopLocked(method, s.store)
+			}
+			return nil
+		})
+	}
 	if strings.HasPrefix(method, "agent/core/") {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
@@ -933,11 +1008,6 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 		return nil
 	}
 	switch method {
-	case "agent/core/start":
-		if s.state == model.StateRunning {
-			return nil
-		}
-		return s.startRequestedCoreLocked()
 	case "agent/core/stop":
 		return s.stopCoreLocked()
 	case "agent/core/reload":

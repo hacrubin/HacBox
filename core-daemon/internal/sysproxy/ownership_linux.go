@@ -182,7 +182,8 @@ func loadOwnershipRecordFile() (*OwnershipRecord, error) {
 	}
 	var rec OwnershipRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil, fmt.Errorf("decode proxy ownership record: %w", err)
+		_ = deleteOwnershipRecordFile()
+		return nil, nil
 	}
 	if rec.Target == "" && rec.PendingTarget == "" {
 		return nil, nil

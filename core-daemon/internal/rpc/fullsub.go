@@ -181,9 +181,6 @@ func (s *Server) applyFullSubscriptionBody(
 	if err != nil || bundle == nil {
 		return 0, 0, 0, nil, false, err
 	}
-	if err := subscription.ValidateBundleFilters(bundle); err != nil {
-		return 0, 0, 0, bundle.Warnings, true, err
-	}
 	if len(bundle.ProxyProviders) > 0 {
 		subscription.FetchAndMergeProxyProviders(ctx, bundle, proxyPort, grp.UserAgent)
 	}
@@ -205,47 +202,17 @@ func (s runtimeBuilder) applyFullBundle(
 		return 0, 0, 0, nil, true, fmt.Errorf("subscription preview requires a staging store")
 	}
 	existingProfiles := groupProfilesFrom(source, grp.ID)
-	if len(bundle.ProviderFetchFailures) > 0 {
-		if len(bundle.Proxies) == 0 || (isRefresh && len(existingProfiles) > 0) {
-			return 0, 0, 0, bundle.Warnings, true, fmt.Errorf(
-				"proxy-provider fetch failed (%s); existing nodes preserved",
-				strings.Join(bundle.ProviderFetchFailures, ", "),
-			)
-		}
-	}
 	if isRefresh && len(existingProfiles) > 0 && len(bundle.Proxies) == 0 {
 		return 0, 0, 0, bundle.Warnings, true, fmt.Errorf("subscription refresh yielded no valid proxy nodes; existing nodes preserved")
-	}
-	if isRefresh && len(existingProfiles) > 0 {
-		if emptyScoped := subscription.EmptyScopedProviderGroups(bundle); len(emptyScoped) > 0 {
-			prevHadMembers := make(map[string]bool)
-			for _, pg := range source.PolicyGroups() {
-				if pg.OriginGroupId == grp.ID && len(pg.MemberRefs) > 0 {
-					prevHadMembers[pg.Tag] = true
-				}
-			}
-			var lost []string
-			for _, tag := range emptyScoped {
-				if prevHadMembers[tag] {
-					lost = append(lost, tag)
-				}
-			}
-			if len(lost) > 0 {
-				return 0, 0, 0, bundle.Warnings, true, fmt.Errorf(
-					"policy group(s) %s matched no nodes from declared proxy-provider(s); existing configuration preserved",
-					strings.Join(lost, ", "),
-				)
-			}
-		}
 	}
 	if len(bundle.Proxies) == 0 && len(bundle.PolicyGroups) == 0 {
 		return 0, 0, 0, bundle.Warnings, false, nil
 	}
-	if err := subscription.ValidateBundleDependencies(bundle); err != nil {
-		return 0, 0, 0, bundle.Warnings, true, err
+	var cached []topology.ProfileInput
+	if isRefresh {
+		cached = config.TopologyProfiles(existingProfiles)
 	}
-
-	if err := bundle.ValidateCompatibility(); err != nil {
+	if err := subscription.FinalizeFullBundle(bundle, cached); err != nil {
 		return 0, 0, 0, bundle.Warnings, true, err
 	}
 	profiles := make([]model.ProxyProfile, 0, len(bundle.Proxies))
@@ -452,7 +419,9 @@ func (s runtimeBuilder) validateSubscription(view *store.Store, groupID int64, p
 		targets = append(targets, current.ID)
 	}
 	for _, id := range targets {
-		built, err := s.build(view, id, settings, settings.OverrideJson)
+		relaxed := s
+		relaxed.allowMissingOverrideNodes = true
+		built, err := relaxed.build(view, id, settings, settings.OverrideJson)
 		if err != nil {
 			return fmt.Errorf("invalid subscription topology (%s); existing configuration preserved", subscription.ValidationReason(err.Error()))
 		}
@@ -819,14 +788,16 @@ func (s *Server) buildRuntimeFromStore(
 	coreSettings model.AppSettings,
 	overrideJson string,
 ) (*config.RuntimeBuildOutput, error) {
-	return runtimeBuilder{Server: s}.build(source, activeID, coreSettings, overrideJson)
+	return runtimeBuilder{Server: s, allowMissingOverrideNodes: true}.build(source, activeID, coreSettings, overrideJson)
 }
 
 // Previews use the same topology builder without triggering application scans
 // or copying bundled rule sets to the user's data directory.
 type runtimeBuilder struct {
 	*Server
-	preview bool
+	preview                   bool
+	allowMissingOverrideNodes bool
+	deferredRuleSets          []string
 }
 
 func (s *Server) previewBuilder() runtimeBuilder {
@@ -896,6 +867,12 @@ func (s runtimeBuilder) build(
 		resolve = s.rules.PreviewPaths
 	}
 	rsPaths := resolve(reqTags)
+	for _, tag := range s.deferredRuleSets {
+		key := strings.ToLower(strings.TrimSpace(tag))
+		if _, ready := rsPaths[key]; !ready {
+			rsPaths[key] = config.DeferredRuleSetPath
+		}
+	}
 
 	allProfiles := source.Profiles()
 	// Supply both the active subscription's scoped policy groups (driving PolicyGroupsEnabled
@@ -929,7 +906,7 @@ func (s runtimeBuilder) build(
 		if grp, ok := source.GetGroup(activeSubID); ok && strings.EqualFold(grp.ImportMode, "FULL_CONFIG") {
 			subHostsJson = grp.HostsJson
 		}
-		if err := config.ApplyOverridesToRuntimeBuild(built, overrideJson, subHostsJson); err != nil {
+		if err := config.ApplyOverridesToRuntimeBuildWithOptions(built, overrideJson, subHostsJson, s.allowMissingOverrideNodes); err != nil {
 			return nil, fmt.Errorf("apply overrides: %w", err)
 		}
 	}

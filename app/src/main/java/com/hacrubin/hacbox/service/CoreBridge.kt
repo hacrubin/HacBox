@@ -284,6 +284,11 @@ object CoreBridge {
         runCatching { Libcore.resetNetwork() }
     }
 
+    fun closeIdleConnections() {
+        if (!libcoreInitialized) return
+        runCatching { Libcore.closeIdleConnections() }
+    }
+
     fun devicePause() {
         if (!libcoreInitialized) return
         runCatching { Libcore.devicePause() }
@@ -631,9 +636,14 @@ object CoreBridge {
         rawContent: String,
         proxyPort: Int = 0,
         userAgent: String = "",
+        cached: List<com.hacrubin.hacbox.data.model.TopologyProfileInputDto> = emptyList(),
     ): Result<FullSubscriptionBundleDto> = runCatching {
         ensureInitialized()
-        val raw = Libcore.parseFullSubscriptionWithProvidersJson(rawContent, proxyPort, userAgent)
+        val raw = if (cached.isEmpty()) {
+            Libcore.parseFullSubscriptionWithProvidersJson(rawContent, proxyPort, userAgent)
+        } else {
+            Libcore.parseFullSubscriptionWithCacheJson(rawContent, proxyPort, userAgent, json.encodeToString(cached))
+        }
         json.decodeFromString<FullSubscriptionBundleDto>(raw)
     }
 
@@ -709,11 +719,20 @@ object CoreBridge {
         primaryTag: String = "proxy",
         mode: String,
         warnings: MutableList<String>? = null,
+        allowMissingNodeTargets: Boolean = false,
     ): Result<String> = runCatching {
         if (overrideJson.isBlank() && subHostsJson.isBlank()) return@runCatching configJson
         ensureInitialized()
         if (warnings == null) {
-            Libcore.applyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, mode)
+            if (allowMissingNodeTargets) {
+                try {
+                    Libcore.applyConfigOverrideModeRuntimeJson(configJson, overrideJson, subHostsJson, primaryTag, mode)
+                } catch (_: LinkageError) {
+                    Libcore.applyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, mode)
+                }
+            } else {
+                Libcore.applyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, mode)
+            }
         } else {
             val candidate = Libcore.agentApplyOverride(configJson, overrideJson, subHostsJson, primaryTag, mode)
             warnings.addAll(json.decodeFromString<List<String>>(candidate.warningsJson))

@@ -299,16 +299,8 @@ func (h *Outbound) dialTunnel(ctx context.Context) (*masqueTunnel, error) {
 		return nil, context.Cause(quicConn.Context())
 	}
 
-	reqStream, err := h3Client.OpenRequestStream(ctx)
-	if err != nil {
-		_ = quicConn.CloseWithError(0, "open stream failed")
-		_ = rawConn.Close()
-		return nil, E.Cause(err, "masque: open HTTP/3 request stream")
-	}
-
 	parsedURI, err := url.Parse(h.connectURI)
 	if err != nil {
-		_ = reqStream.Close()
 		_ = quicConn.CloseWithError(0, "bad uri")
 		_ = rawConn.Close()
 		return nil, err
@@ -316,33 +308,60 @@ func (h *Outbound) dialTunnel(ctx context.Context) (*masqueTunnel, error) {
 	if parsedURI.Path == "" {
 		parsedURI.Path = "/"
 	}
-	req := &http.Request{
-		Method: http.MethodConnect,
-		Proto:  "connect-ip",
-		URL:    parsedURI,
-		Host:   parsedURI.Host,
-		Header: http.Header{
-			http3.CapsuleProtocolHeader: []string{"?1"},
-		},
-	}
-	if err := reqStream.SendRequestHeader(req); err != nil {
-		_ = reqStream.Close()
-		_ = quicConn.CloseWithError(0, "send CONNECT-IP failed")
-		_ = rawConn.Close()
-		return nil, E.Cause(err, "masque: send CONNECT-IP header")
-	}
-	resp, err := reqStream.ReadResponse()
-	if err != nil {
-		_ = reqStream.Close()
-		_ = quicConn.CloseWithError(0, "read CONNECT-IP response failed")
-		_ = rawConn.Close()
-		return nil, E.Cause(err, "masque: read CONNECT-IP response")
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		_ = reqStream.Close()
+
+	protos := connectIPProtocols(parsedURI, h.tlsConfig.ServerName)
+	var (
+		reqStream  *http3.RequestStream
+		lastProto  string
+		lastStatus int
+	)
+	for idx, proto := range protos {
+		s, err := h3Client.OpenRequestStream(ctx)
+		if err != nil {
+			_ = quicConn.CloseWithError(0, "open stream failed")
+			_ = rawConn.Close()
+			return nil, E.Cause(err, "masque: open HTTP/3 request stream")
+		}
+		req := &http.Request{
+			Method: http.MethodConnect,
+			Proto:  proto,
+			URL:    parsedURI,
+			Host:   parsedURI.Host,
+			Header: http.Header{
+				http3.CapsuleProtocolHeader: []string{"?1"},
+			},
+		}
+		if err := s.SendRequestHeader(req); err != nil {
+			_ = s.Close()
+			_ = quicConn.CloseWithError(0, "send CONNECT-IP failed")
+			_ = rawConn.Close()
+			return nil, E.Cause(err, "masque: send CONNECT-IP header")
+		}
+		resp, err := s.ReadResponse()
+		if err != nil {
+			_ = s.Close()
+			_ = quicConn.CloseWithError(0, "read CONNECT-IP response failed")
+			_ = rawConn.Close()
+			return nil, E.Cause(err, "masque: read CONNECT-IP response")
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+			reqStream = s
+			break
+		}
+		lastProto = proto
+		lastStatus = resp.StatusCode
+		_ = s.Close()
+		if idx+1 < len(protos) && shouldRetryConnectIPProto(resp.StatusCode) {
+			continue
+		}
 		_ = quicConn.CloseWithError(0, "connect-ip rejected")
 		_ = rawConn.Close()
-		return nil, fmt.Errorf("masque: CONNECT-IP rejected with HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("masque: %s rejected with HTTP %d", lastProto, lastStatus)
+	}
+	if reqStream == nil {
+		_ = quicConn.CloseWithError(0, "connect-ip rejected")
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("masque: %s rejected with HTTP %d", lastProto, lastStatus)
 	}
 
 	useDatagrams := quicConn.ConnectionState().SupportsDatagrams.Remote && h3Client.Settings().EnableDatagrams
@@ -354,6 +373,36 @@ func (h *Outbound) dialTunnel(ctx context.Context) (*masqueTunnel, error) {
 		return nil, err
 	}
 	return t, nil
+}
+
+func isCloudflareMasque(parsedURI *url.URL, sni string) bool {
+	if parsedURI != nil {
+		host := strings.ToLower(strings.TrimSuffix(parsedURI.Hostname(), "."))
+		if host == "cloudflareaccess.com" || strings.HasSuffix(host, ".cloudflareaccess.com") ||
+			host == "cloudflareclient.com" || strings.HasSuffix(host, ".cloudflareclient.com") {
+			return true
+		}
+	}
+	s := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sni), "."))
+	return s == "cloudflareclient.com" || strings.HasSuffix(s, ".cloudflareclient.com") ||
+		s == "cloudflareaccess.com" || strings.HasSuffix(s, ".cloudflareaccess.com")
+}
+
+// connectIPProtocols returns the ordered HTTP/3 extended CONNECT :protocol tokens to try.
+// Cloudflare WARP requires "cf-connect-ip" (rejecting RFC 9484 "connect-ip" with HTTP 403),
+// while standard RFC 9484 MASQUE servers expect "connect-ip".
+func connectIPProtocols(parsedURI *url.URL, sni string) [2]string {
+	if isCloudflareMasque(parsedURI, sni) {
+		return [2]string{"cf-connect-ip", "connect-ip"}
+	}
+	return [2]string{"connect-ip", "cf-connect-ip"}
+}
+
+func shouldRetryConnectIPProto(statusCode int) bool {
+	return statusCode == http.StatusBadRequest ||
+		statusCode == http.StatusForbidden ||
+		statusCode == http.StatusMethodNotAllowed ||
+		statusCode == http.StatusNotImplemented
 }
 
 func (h *Outbound) resolveDest(ctx context.Context, dst M.Socksaddr, t *masqueTunnel) (M.Socksaddr, error) {

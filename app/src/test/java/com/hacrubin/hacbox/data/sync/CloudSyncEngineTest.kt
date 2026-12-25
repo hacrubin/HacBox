@@ -2403,4 +2403,190 @@ class CloudSyncEngineTest {
             ),
         )
     }
+
+    @Test
+    fun webDavPushFallsBackToUnconditionalPutWithoutStrongETag() {
+        val url = "https://dav.example.com/dav/hacbox-sync-v1.json"
+        val cases = listOf(
+            Triple<String?, String?, Int>(null, null, 207),
+            Triple("W/\"weak-v1\"", "W/\"weak-v1\"", 207),
+            Triple("bare-hash-123", "bare-hash-123", 207),
+            Triple(null, null, 405),
+            Triple("W/\"weak-v1\"", "\"strong-v1\"", 501),
+        )
+        for ((getETag, propETag, modeCode) in cases) {
+            var putIfMatchHeader: String? = "UNSET"
+            var putIfNoneMatchHeader: String? = "UNSET"
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val respBuilder = okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                when (req.method) {
+                    "MKCOL" -> respBuilder.code(405).message("Method Not Allowed").body("".toResponseBody()).build()
+                    "PROPFIND" -> {
+                        if (modeCode == 405) {
+                            respBuilder.code(405).message("Method Not Allowed").body("".toResponseBody()).build()
+                        } else {
+                            val xml = if (propETag != null) {
+                                """<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/hacbox-sync-v1.json</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:getetag>$propETag</D:getetag></D:prop></D:propstat></D:response></D:multistatus>"""
+                            } else {
+                                """<D:multistatus xmlns:D="DAV:"></D:multistatus>"""
+                            }
+                            respBuilder.code(207).message("Multi-Status").body(xml.toResponseBody()).build()
+                        }
+                    }
+                    "GET" -> {
+                        if (modeCode == 501 && req.header("If-Match") != null) {
+                            respBuilder.code(501).message("Not Implemented").body("".toResponseBody()).build()
+                        } else {
+                            if (getETag != null) respBuilder.header("ETag", getETag)
+                            respBuilder.code(200).message("OK").body("""{"schemaVersion":2}""".toResponseBody()).build()
+                        }
+                    }
+                    "PUT" -> {
+                        putIfMatchHeader = req.header("If-Match")
+                        putIfNoneMatchHeader = req.header("If-None-Match")
+                        respBuilder.code(204).message("No Content").body("".toResponseBody()).build()
+                    }
+                    else -> respBuilder.code(405).message("Method Not Allowed").body("".toResponseBody()).build()
+                }
+            }.build()
+
+            val cfg = WebDavConfig(url, "", "", "")
+            val dl = CloudSyncTransport.webDavDownloadWithMeta(client, cfg)
+            assertEquals("""{"schemaVersion":2}""", dl.bytes.decodeToString())
+            val expectedETag = CloudSyncTransport.resolveReplaceETag(dl.etag)
+            assertNull("Expected graceful null ETag fallback for ($getETag, $propETag, $modeCode)", expectedETag)
+            CloudSyncTransport.webDavUploadConditional(
+                client = client,
+                cfg = cfg,
+                data = """{"schemaVersion":2,"updated":true}""".toByteArray(),
+                expectedETag = expectedETag,
+                createOnly = false,
+            )
+            assertNull("Must not send If-Match without strong ETag", putIfMatchHeader)
+            assertNull("Replace PUT must not send If-None-Match", putIfNoneMatchHeader)
+        }
+    }
+
+    @Test
+    fun webDavRechecksDigestBeforeRetryAfterConflict() {
+        var reads = 0
+        var writes = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val response = okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                .message("test").body("".toResponseBody())
+            when (req.method) {
+                "GET" -> response.code(200).body((if (++reads == 1) "old" else "changed").toResponseBody())
+                "PUT" -> {
+                    writes++
+                    response.code(409)
+                }
+                "MKCOL" -> response.code(201)
+                else -> response.code(405)
+            }.build()
+        }.build()
+        val failure = runCatching {
+            CloudSyncTransport.webDavUploadConditional(
+                client, WebDavConfig("https://example.test/dav/", "", "", ""), "new".toByteArray(),
+                baseDigest = java.security.MessageDigest.getInstance("SHA-256").digest("old".toByteArray()),
+            )
+        }.exceptionOrNull()
+        assertEquals(CloudSyncErrorCode.CONFLICT, (failure as? CloudSyncException)?.code)
+        assertEquals(1, writes)
+    }
+
+    @Test
+    fun webDavMkcol403And501FallBackToPropfindBeforePut() {
+        val url = "https://dav.example.test/dav/"
+        for (mkcolStatus in listOf(403, 501)) {
+            var propfindHits = 0
+            var putHits = 0
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val respBuilder = okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                when (req.method) {
+                    "MKCOL" -> respBuilder.code(mkcolStatus).message("Denied").body("".toResponseBody()).build()
+                    "PROPFIND" -> {
+                        propfindHits++
+                        respBuilder.code(207).message("Multi-Status").body("<D:multistatus/>".toResponseBody()).build()
+                    }
+                    "PUT" -> {
+                        putHits++
+                        respBuilder.code(201).message("Created").body("".toResponseBody()).build()
+                    }
+                    else -> respBuilder.code(405).message("Method Not Allowed").body("".toResponseBody()).build()
+                }
+            }.build()
+
+            CloudSyncTransport.webDavUploadConditional(
+                client = client,
+                cfg = WebDavConfig(url, "", "", ""),
+                data = """{"schemaVersion":2}""".toByteArray(),
+                expectedETag = null,
+                createOnly = true,
+            )
+            assertTrue("Expected PROPFIND fallback for MKCOL $mkcolStatus", propfindHits > 0)
+            assertEquals("Expected PUT to succeed after PROPFIND 207 for MKCOL $mkcolStatus", 1, putHits)
+        }
+    }
+
+    @Test
+    fun webDavRecursiveMkcol409Then403FallsBackToPropfindAndValidEmptyRuleSetAccepted() {
+        var leafHits = 0
+        var propfindHits = 0
+        var putHits = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val respBuilder = okhttp3.Response.Builder()
+                .request(req)
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+            when (req.method) {
+                "MKCOL" -> {
+                    if (req.url.encodedPath.endsWith("/nested/dav/")) {
+                        leafHits++
+                        if (leafHits == 1) {
+                            respBuilder.code(409).message("Conflict").body("".toResponseBody()).build()
+                        } else {
+                            respBuilder.code(403).message("Forbidden").body("".toResponseBody()).build()
+                        }
+                    } else {
+                        respBuilder.code(201).message("Created").body("".toResponseBody()).build()
+                    }
+                }
+                "PROPFIND" -> {
+                    propfindHits++
+                    respBuilder.code(207).message("Multi-Status").body("<D:multistatus/>".toResponseBody()).build()
+                }
+                "PUT" -> {
+                    putHits++
+                    respBuilder.code(201).message("Created").body("".toResponseBody()).build()
+                }
+                else -> respBuilder.code(405).message("Method Not Allowed").body("".toResponseBody()).build()
+            }
+        }.build()
+
+        CloudSyncTransport.webDavUploadConditional(
+            client = client,
+            cfg = WebDavConfig("https://dav.example.test/nested/dav/", "", "", ""),
+            data = """{"schemaVersion":2}""".toByteArray(),
+            expectedETag = null,
+            createOnly = true,
+        )
+        assertEquals(2, leafHits)
+        assertTrue(propfindHits > 0)
+        assertEquals(1, putHits)
+
+        // P2-01: Android RuleSetManager accepts valid empty sing-box JSON rule-set and rejects {}.
+        assertTrue(
+            com.hacrubin.hacbox.data.repo.RuleSetManager.isValidJsonRuleSetBytes("""{"version":2,"rules":[]}""".toByteArray()),
+        )
+        assertFalse(
+            com.hacrubin.hacbox.data.repo.RuleSetManager.isValidJsonRuleSetBytes("""{}""".toByteArray()),
+        )
+    }
 }

@@ -36,7 +36,7 @@ internal class PhysicalNetworkMonitor(
     private val cm: ConnectivityManager,
     private val dispatch: (() -> Unit) -> Unit,
     private val probeKernelDefaultLocalAddr: (() -> String?)? = null,
-    private val onBestNetworkChanged: (network: Network, knownLinkProperties: LinkProperties?, source: String) -> Unit,
+    private val onBestNetworkChanged: (Network, LinkProperties?, NetworkCapabilities?, String) -> Unit,
     private val onBestNetworkLost: (lostNetwork: Network) -> Unit,
 ) {
     private val lock = Any()
@@ -166,7 +166,7 @@ internal class PhysicalNetworkMonitor(
                         bestTracker.onBestUpdate(network.networkHandle, network, caps?.let(::capabilityRankKey))
                         activeBestNetwork = bestTracker.activeNetwork
                     }
-                    onBestNetworkChanged(network, null, "best-available")
+                    onBestNetworkChanged(network, null, caps, "best-available")
                 }
             }
 
@@ -181,7 +181,7 @@ internal class PhysicalNetworkMonitor(
                         noOp
                     }
                     if (skipNoOp) return@dispatch
-                    onBestNetworkChanged(network, null, "best-capabilities")
+                    onBestNetworkChanged(network, null, networkCapabilities, "best-capabilities")
                 }
             }
 
@@ -194,7 +194,7 @@ internal class PhysicalNetworkMonitor(
                         bestTracker.onBestUpdate(network.networkHandle, network, caps?.let(::capabilityRankKey))
                         activeBestNetwork = bestTracker.activeNetwork
                     }
-                    onBestNetworkChanged(network, linkProperties, "best-link-properties")
+                    onBestNetworkChanged(network, linkProperties, caps, "best-link-properties")
                 }
             }
 
@@ -246,6 +246,7 @@ internal class PhysicalNetworkMonitor(
                     emitWinnerInListenMode(
                         triggerNetwork = network,
                         knownLinkProperties = null,
+                        knownCapabilities = caps,
                         source = "listen-available",
                     )
                 }
@@ -268,6 +269,7 @@ internal class PhysicalNetworkMonitor(
                     emitWinnerInListenMode(
                         triggerNetwork = network,
                         knownLinkProperties = null,
+                        knownCapabilities = networkCapabilities,
                         source = "listen-capabilities",
                     )
                 }
@@ -285,6 +287,7 @@ internal class PhysicalNetworkMonitor(
                     emitWinnerInListenMode(
                         triggerNetwork = network,
                         knownLinkProperties = linkProperties,
+                        knownCapabilities = caps,
                         source = "listen-link-properties",
                     )
                 }
@@ -310,7 +313,7 @@ internal class PhysicalNetworkMonitor(
                     val replacement = resolveBestPhysicalNetwork(excludeHandle = network.networkHandle)
                     if (replacement != null) {
                         activeBestNetwork = replacement
-                        onBestNetworkChanged(replacement, null, "listen-lost-replacement")
+                        onBestNetworkChanged(replacement, null, null, "listen-lost-replacement")
                     } else if (wasBest) {
                         onBestNetworkLost(network)
                     }
@@ -321,6 +324,7 @@ internal class PhysicalNetworkMonitor(
     private fun emitWinnerInListenMode(
         triggerNetwork: Network,
         knownLinkProperties: LinkProperties?,
+        knownCapabilities: NetworkCapabilities?,
         source: String,
     ) {
         val prevBestHandle = activeBestNetwork?.networkHandle
@@ -329,7 +333,8 @@ internal class PhysicalNetworkMonitor(
         // Only emit if the winner changed OR this event belongs to the current winning network.
         if (winner.networkHandle != prevBestHandle || winner.networkHandle == triggerNetwork.networkHandle) {
             val lp = if (winner.networkHandle == triggerNetwork.networkHandle) knownLinkProperties else null
-            onBestNetworkChanged(winner, lp, source)
+            val caps = knownCapabilities.takeIf { winner.networkHandle == triggerNetwork.networkHandle }
+            onBestNetworkChanged(winner, lp, caps, source)
         }
     }
 
@@ -362,6 +367,13 @@ internal class PhysicalNetworkMonitor(
             return isPhysicalInternetCapabilities(caps)
         }
 
+        fun cellularSuspended(caps: NetworkCapabilities?): Boolean? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) != true
+            ) return null
+            return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+        }
+
         fun capabilityRankKey(caps: NetworkCapabilities): Int {
             var key = 0
             if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) key = key or 1
@@ -370,6 +382,7 @@ internal class PhysicalNetworkMonitor(
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) key = key or 8
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) key = key or 16
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) key = key or 32
+            if (cellularSuspended(caps) == true) key = key or 64
             return key
         }
 

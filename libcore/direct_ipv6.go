@@ -158,11 +158,24 @@ func wrapAdaptiveDirectIPv6Transport(
 		mode:         mode,
 		sharedPool:   sharedPool,
 	}
+	// Only the owner manages a shared pool. An unused alias must never
+	// disable keep-alive on a transport still used by another tag.
+	keeper, idle := inner.(adapter.IdleConnectionKeeper)
 	if pref, ok := inner.(adapter.DNSTransportWithPreferredDomain); ok {
-		return &adaptiveDirectIPv6PreferredTransport{
-			adaptiveDirectIPv6Transport: base,
-			preferred:                   pref,
+		preferred := &adaptiveDirectIPv6PreferredTransport{base, pref}
+		if idle && !sharedPool {
+			return &struct {
+				*adaptiveDirectIPv6PreferredTransport
+				adapter.IdleConnectionKeeper
+			}{preferred, keeper}
 		}
+		return preferred
+	}
+	if idle && !sharedPool {
+		return &struct {
+			*adaptiveDirectIPv6Transport
+			adapter.IdleConnectionKeeper
+		}{base, keeper}
 	}
 	return base
 }

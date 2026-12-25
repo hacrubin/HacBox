@@ -262,6 +262,9 @@ object CloudSyncTransport {
     internal fun strongETag(tag: String): Boolean =
         tag.length >= 2 && tag.first() == '"' && tag.last() == '"' &&
             tag.substring(1, tag.lastIndex).all { it.code >= 33 && it != '"' && it.code != 127 }
+
+    internal fun resolveReplaceETag(tag: String?): String? =
+        tag?.trim()?.takeIf(::strongETag)
     private val mediaTypeJson = "application/json; charset=utf-8".toMediaType()
     private val mediaTypeXml = "application/xml; charset=utf-8".toMediaType()
     private val propfindBodyXml =
@@ -388,14 +391,27 @@ object CloudSyncTransport {
             .header("Cache-Control", "no-cache")
             .applyWebDavAuth(cfg)
             .build()
-        return runCatching {
-            client.newCall(req).execute().use { resp ->
-                if (resp.code != 207 && resp.code !in 200..299) return@use null
-                val body = resp.peekBody(65537L).bytes()
-                if (body.size > 65536) return@use null
-                extractPropfindETag(body.decodeToString(), fileUrl)
+        return client.newCall(req).execute().use { resp ->
+            if (resp.code == 401 || resp.code == 403) {
+                throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV ETag probe failed (HTTP ${resp.code})")
             }
-        }.getOrNull()
+            if (resp.code >= 500 && resp.code != 501) {
+                throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV ETag probe failed (HTTP ${resp.code})")
+            }
+            if (resp.code != 207 && resp.code !in 200..299) return@use null
+            val body = resp.peekBody(65537L).bytes()
+            if (body.size > 65536) return@use null
+            extractPropfindETag(body.decodeToString(), fileUrl)
+        }
+    }
+
+    private fun isMkcolDirReady(client: OkHttpClient, cfg: WebDavConfig, dirUrl: String, code: Int): Boolean {
+        if (code in 200..299 || code == 405 || code == 301 || code == 302) return true
+        if (code == 403 || code == 501) {
+            val pfCode = runCatching { doPropfind(client, cfg, "${dirUrl.trimEnd('/')}/") }.getOrDefault(0)
+            if (pfCode in 200..299 || pfCode == 207) return true
+        }
+        return false
     }
 
     private fun ensureWebDavDir(client: OkHttpClient, cfg: WebDavConfig, dirUrl: String, depth: Int = 0) {
@@ -405,8 +421,8 @@ object CloudSyncTransport {
             .applyWebDavAuth(cfg)
             .build()
         val code = client.newCall(mkReq).execute().use { it.code }
+        if (isMkcolDirReady(client, cfg, dirUrl, code)) return
         when {
-            code in 200..299 || code == 405 || code == 301 || code == 302 -> return
             code == 401 || code == 403 ->
                 throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP $code)")
             code == 409 && depth < 8 -> {
@@ -414,7 +430,10 @@ object CloudSyncTransport {
                     ?: throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV MKCOL conflict (HTTP 409)")
                 ensureWebDavDir(client, cfg, parent, depth + 1)
                 val retryCode = client.newCall(mkReq).execute().use { it.code }
-                if (retryCode in 200..299 || retryCode == 405) return
+                if (isMkcolDirReady(client, cfg, dirUrl, retryCode)) return
+                if (retryCode == 401 || retryCode == 403) {
+                    throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed (HTTP $retryCode)")
+                }
                 throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV directory creation failed (HTTP $retryCode)")
             }
             else -> throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "WebDAV directory creation failed (HTTP $code)")
@@ -489,6 +508,7 @@ object CloudSyncTransport {
                     200 -> Unit
                     412, 404 -> throw CloudSyncException(CloudSyncErrorCode.CONFLICT, "WebDAV snapshot changed")
                     401, 403 -> throw CloudSyncException(CloudSyncErrorCode.AUTH_REQUIRED, "WebDAV authentication failed")
+                    501 -> return WebDavDownloadResult(bytes)
                     else -> throw CloudSyncException(CloudSyncErrorCode.NETWORK_ERROR, "Conditional GET failed (HTTP ${fresh.code})")
                 }
                 val data = fresh.body?.bytes() ?: ByteArray(0)
@@ -511,23 +531,39 @@ object CloudSyncTransport {
         data: ByteArray,
         expectedETag: String? = null,
         createOnly: Boolean = false,
+        baseDigest: ByteArray? = null,
     ) {
         val (baseUrl, fileUrl) = webDavUrls(cfg)
         ensureWebDavDir(client, cfg, baseUrl)
 
-        val builder = Request.Builder()
-            .url(fileUrl)
-            .put(data.toRequestBody(mediaTypeJson))
-            .applyWebDavAuth(cfg)
-        when {
-            createOnly -> builder.header("If-None-Match", "*")
-            !expectedETag.isNullOrBlank() -> builder.header("If-Match", expectedETag)
+        // Recheck on every transport attempt, including a retry after MKCOL.
+        fun putOnce(): Int {
+            val tag = if (baseDigest != null && expectedETag == null && !createOnly) {
+                val latest = try {
+                    webDavDownloadWithMeta(client, cfg)
+                } catch (e: CloudSyncException) {
+                    if (e.code != CloudSyncErrorCode.REMOTE_NOT_FOUND) throw e
+                    throw CloudSyncException(CloudSyncErrorCode.CONFLICT, "Cloud backup was removed during push")
+                }
+                if (!java.security.MessageDigest.getInstance("SHA-256").digest(latest.bytes).contentEquals(baseDigest)) {
+                    throw CloudSyncException(CloudSyncErrorCode.CONFLICT, "Cloud backup changed during push")
+                }
+                resolveReplaceETag(latest.etag)
+            } else expectedETag
+            val builder = Request.Builder().url(fileUrl).put(data.toRequestBody(mediaTypeJson)).applyWebDavAuth(cfg)
+            when {
+                createOnly -> builder.header("If-None-Match", "*")
+                tag != null -> builder.header("If-Match", tag)
+            }
+            val writer = if (tag == null && !createOnly) {
+                client.newBuilder().retryOnConnectionFailure(false).build()
+            } else client
+            return writer.newCall(builder.build()).execute().use { it.code }
         }
-        val putReq = builder.build()
-        var code = client.newCall(putReq).execute().use { it.code }
+        var code = putOnce()
         if (code == 409) {
             ensureWebDavDir(client, cfg, baseUrl)
-            code = client.newCall(putReq).execute().use { it.code }
+            code = putOnce()
         }
         when {
             code == 412 ->
@@ -703,27 +739,31 @@ class CloudSyncManager(
         awaitReload: Boolean,
         allowPartial: Boolean = false,
         expected: Map<String, CustomRuleSetEntity> = entries.associateBy { it.tag },
-        beforePublish: suspend () -> Unit = {},
+        beforePublish: suspend (Set<String>) -> Unit = {},
+        recordFailures: Boolean = true,
         authorize: () -> Unit = {},
+        withDownloadProxy: suspend (suspend (Int) -> Unit) -> Unit = { download -> download(0) },
     ): List<CustomRuleSetEntity> {
         val staged = linkedMapOf<String, RuleSetManager.StagedRuleSet>()
         val failed = mutableListOf<CustomRuleSetEntity>()
         try {
-            for (entry in entries) {
-                authorize()
-                val result = RuleSetManager.fetchStagedRuleSet(context, entry, source)
-                val failure = result.exceptionOrNull()
-                if (failure != null) {
-                    if (!allowPartial || failure is kotlinx.coroutines.CancellationException) throw failure
-                    failed += entry.copy(lastError = failure.message.orEmpty())
-                    continue
+            withDownloadProxy { proxyPort ->
+                for (entry in entries) {
+                    authorize()
+                    val result = RuleSetManager.fetchStagedRuleSet(context, entry, source, proxyPort)
+                    val failure = result.exceptionOrNull()
+                    if (failure != null) {
+                        if (!allowPartial || failure is kotlinx.coroutines.CancellationException) throw failure
+                        if (recordFailures) failed += entry.copy(lastError = failure.message.orEmpty())
+                        continue
+                    }
+                    val file = result.getOrThrow()
+                    if (file.entity.tag in staged) {
+                        RuleSetManager.cleanupStagedRuleSet(file)
+                        error("Duplicate rule-set tag")
+                    }
+                    staged[file.entity.tag] = file
                 }
-                val file = result.getOrThrow()
-                if (file.entity.tag in staged) {
-                    RuleSetManager.cleanupStagedRuleSet(file)
-                    error("Duplicate rule-set tag")
-                }
-                staged[file.entity.tag] = file
             }
             check(staged.isNotEmpty()) { "Failed to download rule-sets" }
             return withRuleSetMutation {
@@ -735,7 +775,7 @@ class CloudSyncManager(
                 val ready = staged.filterKeys { it in accepted }
                 if (ready.isEmpty()) return@withRuleSetMutation emptyList()
                 val saved = ready.values.map { it.entity }
-                beforePublish()
+                beforePublish(ready.keys)
                 publishLocalRuleSets(accepted, ready, awaitReload, authorize) {
                     saved.filterNot { RuleSetManager.isBundledTag(it.tag) }
                         .forEach { repository.saveCustomRuleSet(it) }
@@ -774,7 +814,7 @@ class CloudSyncManager(
         require(!RuleSetManager.isBundledTag(tag))
 
         val references = repository.getAllRules().filter { rule ->
-            com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.splitTokens(rule.ruleSets)
+            rule.enabled && com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.splitTokens(rule.ruleSets)
                 .any { it.equals(tag, true) }
         }
         check(references.isEmpty()) {
@@ -948,19 +988,21 @@ class CloudSyncManager(
         withContext(Dispatchers.IO) {
             recoverInterruptedSyncLocked()
             val devName = deviceName()
-            // P1-12 (T29): Optimistic concurrency control with ETag If-Match / If-None-Match: *
-            // and up to 3 automatic merge-retries so simultaneous cross-device pushes never clobber.
+            // Recompose after conflicts, including changes detected with weak validators.
             for (attempt in 1..3) {
                 val s = settingsRepository.current()
                 var prevPayload: SyncPayloadDto? = null
                 var remoteETag: String? = null
+                var baseDigest: ByteArray? = null
                 var remoteExisted = false
 
                 try {
                     val dl = downloadRawWithMeta(s)
                     prevPayload = CloudSyncCrypto.decodeEnvelope(dl.bytes, s.syncEncryptionPassword)
-                    remoteETag = dl.etag?.trim()?.takeIf(CloudSyncTransport::strongETag)
-                        ?: throw CloudSyncException(CloudSyncErrorCode.CONFLICT, "WebDAV requires a strong ETag to safely replace this backup")
+                    remoteETag = CloudSyncTransport.resolveReplaceETag(dl.etag)
+                    if (remoteETag == null) {
+                        baseDigest = java.security.MessageDigest.getInstance("SHA-256").digest(dl.bytes)
+                    }
                     remoteExisted = true
                 } catch (e: CloudSyncException) {
                     if (e.code == CloudSyncErrorCode.CONFLICT && attempt < 3) continue
@@ -992,6 +1034,7 @@ class CloudSyncManager(
                         data = encoded,
                         expectedETag = remoteETag,
                         createOnly = !remoteExisted,
+                        baseDigest = baseDigest,
                     )
                 } catch (e: CloudSyncException) {
                     if (e.code == CloudSyncErrorCode.CONFLICT && attempt < 3) {
@@ -1184,22 +1227,33 @@ class CloudSyncManager(
                                     throw CloudSyncException(CloudSyncErrorCode.INVALID_DATA, err)
                                 }
                             }
+                            val bootstrapDeferredRuleSets = if (
+                                coreController.coreState.value !in setOf(CoreState.RUNNING, CoreState.STARTING) &&
+                                liveSnap.profiles.isEmpty() &&
+                                liveSnap.customRuleSets.isEmpty() &&
+                                failedRuleSets.isNotEmpty()
+                            ) {
+                                failedRuleSets.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+                            } else {
+                                emptySet()
+                            }
                             HacBoxRepository.SyncTransactionPlan(
                                 outcome = liveOutcome,
                                 customRuleSets = finalCustomRuleSets,
                                 candidateAvailableRuleSets = if (
                                     finalCustomRuleSets != null ||
-                                    liveOutcome.rules != null ||
-                                    liveOutcome.routingProfiles != null ||
-                                    liveOutcome.groupsAndProfiles != null ||
-                                    liveOutcome.policyGroups != null ||
-                                    SyncModuleIds.POLICY_GROUPS in liveOutcome.appliedModules ||
-                                    SyncModuleIds.PROXY_NETWORK in liveOutcome.appliedModules
+                                        liveOutcome.rules != null ||
+                                        liveOutcome.routingProfiles != null ||
+                                        liveOutcome.groupsAndProfiles != null ||
+                                        liveOutcome.policyGroups != null ||
+                                        SyncModuleIds.POLICY_GROUPS in liveOutcome.appliedModules ||
+                                        SyncModuleIds.PROXY_NETWORK in liveOutcome.appliedModules
                                 ) {
                                     candidateAvailableRuleSets
                                 } else {
                                     null
                                 },
+                                deferredMissingRuleSets = bootstrapDeferredRuleSets,
                                 liveSettingsBeforeCommit = liveSettings,
                                 finalSettingsBuilder = { insertedGroupIds, insertedProfileByGroup, nodeRec, groupRec ->
                                     CloudSyncPendingCommitStore.applyUnifiedSyncedSettings(
@@ -1306,10 +1360,11 @@ class CloudSyncManager(
         data: ByteArray,
         expectedETag: String?,
         createOnly: Boolean,
+        baseDigest: ByteArray?,
     ) {
         val cfg = requireWebDavConfig(s)
         executeWithFallback(clientsFor(s, proxyFirst = false)) { client ->
-            CloudSyncTransport.webDavUploadConditional(client, cfg, data, expectedETag, createOnly)
+            CloudSyncTransport.webDavUploadConditional(client, cfg, data, expectedETag, createOnly, baseDigest)
         }
     }
 }

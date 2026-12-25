@@ -670,3 +670,28 @@ func TestBuildRunOnceCommandQuoting(t *testing.T) {
 		t.Fatalf("unexpected RunOnce command: %s", cmd)
 	}
 }
+
+func TestEnableSucceedsWhenRunOnceUnavailableOrPathTooLong(t *testing.T) {
+	env := newMockProxyEnv(t)
+	activeOwnDriver.executablePath = func() (string, error) {
+		return `C:\` + strings.Repeat("VeryLongDirectorySegment\\", 14) + `hacbox-core.exe`, nil
+	}
+	if err := Enable("127.0.0.1", 7890, []string{"local.example"}, ""); err != nil {
+		t.Fatalf("Enable must not fail when RunOnce command exceeds 259 UTF-16 units: %v", err)
+	}
+	if env.rec == nil || env.rec.Target != "127.0.0.1:7890" {
+		t.Fatalf("expected ownership record persisted even without RunOnce, got %+v", env.rec)
+	}
+	if env.runOnceCmd != "" {
+		t.Fatalf("expected RunOnce skipped for overlong exe path, got %q", env.runOnceCmd)
+	}
+	// Locked RunOnce GPO error must also not block Enable().
+	activeOwnDriver.executablePath = func() (string, error) { return `C:\HacBox\hacbox-core.exe`, nil }
+	activeOwnDriver.setRunOnce = func(cmd string) error { return errors.New("access denied by GPO") }
+	if err := Enable("127.0.0.1", 7891, []string{"local.example"}, ""); err != nil {
+		t.Fatalf("Enable must not fail when RunOnce registry key is locked: %v", err)
+	}
+	if env.rec == nil || env.rec.Target != "127.0.0.1:7891" {
+		t.Fatalf("expected ownership record updated to 7891, got %+v", env.rec)
+	}
+}

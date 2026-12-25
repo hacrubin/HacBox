@@ -3,6 +3,7 @@ package com.hacrubin.hacbox.service
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.nio.ByteBuffer
 
 internal enum class PhysicalTransport {
     ETHERNET,
@@ -73,6 +74,7 @@ internal data class UnderlyingNetworkSnapshot(
     val hasLinkProperties: Boolean = false,
     val ipv4Addresses: List<String> = emptyList(),
     val globalIpv6Addresses: List<String> = emptyList(),
+    val cellularSuspended: Boolean? = null,
 )
 
 internal data class UnderlyingNetworkDecision(
@@ -81,10 +83,16 @@ internal data class UnderlyingNetworkDecision(
     val shouldWakeNetwork: Boolean = false,
     val shouldPauseNetwork: Boolean = false,
     val shouldResetCore: Boolean = false,
+    val closeIdleConnections: Boolean = false,
     val notifyHostReason: String? = null,
     val syncInterfaceAndDns: Boolean = false,
     val transitionLog: String? = null,
 )
+
+// LinkProperties supplies numeric addresses. Ignore temporary SLAAC suffixes.
+private fun ipv6Prefixes(addresses: List<String>): Set<Long> = addresses.mapTo(mutableSetOf()) {
+    ByteBuffer.wrap(InetAddress.getByName(it).address).long
+}
 
 /** Tracks the physical network by handle across callbacks and wake-up reconciliation. */
 internal class UnderlyingNetworkStateMachine {
@@ -95,39 +103,29 @@ internal class UnderlyingNetworkStateMachine {
     private var lastDnsServers: List<String> = emptyList()
     private var lastIpv4Addresses: List<String> = emptyList()
     private var lastGlobalIpv6Addresses: List<String> = emptyList()
+    private var baselineIpv6Prefixes = emptySet<Long>()
+    private var cellularSuspended = false
 
     fun currentHandle(): Long? = activeHandle
 
     fun currentDnsServers(): List<String> = lastDnsServers
 
     fun reset() {
-        activeHandle = null
-        hasObservedBaseline = false
+        seedInitial(null)
         hasBeenOffline = false
-        lastInterfaceName = ""
-        lastDnsServers = emptyList()
-        lastIpv4Addresses = emptyList()
-        lastGlobalIpv6Addresses = emptyList()
     }
 
     fun seedInitial(snapshot: UnderlyingNetworkSnapshot?) {
-        if (snapshot != null) {
-            activeHandle = snapshot.handle
-            hasObservedBaseline = true
-            hasBeenOffline = false
-            lastInterfaceName = snapshot.interfaceName
-            lastDnsServers = if (snapshot.hasLinkProperties) snapshot.dnsServers else emptyList()
-            lastIpv4Addresses = if (snapshot.hasLinkProperties) snapshot.ipv4Addresses else emptyList()
-            lastGlobalIpv6Addresses = if (snapshot.hasLinkProperties) snapshot.globalIpv6Addresses else emptyList()
-        } else {
-            activeHandle = null
-            hasObservedBaseline = false
-            hasBeenOffline = true
-            lastInterfaceName = ""
-            lastDnsServers = emptyList()
-            lastIpv4Addresses = emptyList()
-            lastGlobalIpv6Addresses = emptyList()
-        }
+        val link = snapshot?.takeIf { it.hasLinkProperties }
+        activeHandle = snapshot?.handle
+        cellularSuspended = snapshot?.cellularSuspended == true
+        hasObservedBaseline = snapshot != null
+        hasBeenOffline = snapshot == null
+        lastInterfaceName = snapshot?.interfaceName.orEmpty()
+        lastDnsServers = link?.dnsServers.orEmpty()
+        lastIpv4Addresses = link?.ipv4Addresses.orEmpty()
+        lastGlobalIpv6Addresses = link?.globalIpv6Addresses.orEmpty()
+        baselineIpv6Prefixes = ipv6Prefixes(lastGlobalIpv6Addresses)
     }
 
     fun onPhysicalNetworkUpdate(
@@ -136,6 +134,8 @@ internal class UnderlyingNetworkStateMachine {
     ): UnderlyingNetworkDecision {
         val prevHandle = activeHandle
         if (prevHandle == snapshot.handle) {
+            val resumed = cellularSuspended && snapshot.cellularSuspended == false
+            snapshot.cellularSuspended?.let { cellularSuspended = it }
             var changedMeta = false
             var addressReplaced = false
             if (snapshot.interfaceName.isNotEmpty() && snapshot.interfaceName != lastInterfaceName) {
@@ -151,31 +151,29 @@ internal class UnderlyingNetworkStateMachine {
                 val prevV6 = lastGlobalIpv6Addresses
                 val curV4 = snapshot.ipv4Addresses
                 val curV6 = snapshot.globalIpv6Addresses
-                // Detect in-place IP replacement/removal on the same Network handle (e.g., DHCP IP
-                // change or cellular PDP re-addressing without changing netId). Ignore additive
-                // secondary IPv4 aliases or SLAAC IPv6 RA additions while existing addresses remain valid.
-                val ipv4Replaced = prevV4.any { it !in curV4 }
-                val ipv6OnlyReplaced = prevV4.isEmpty() && curV4.isEmpty() &&
-                    prevV6.isNotEmpty() && curV6.isNotEmpty() &&
-                    curV6.none { it in prevV6 }
-                if (ipv4Replaced || ipv6OnlyReplaced) {
-                    addressReplaced = true
-                }
-                if (curV4 != prevV4) {
+                if (curV4 != prevV4 || curV6 != prevV6) {
+                    // A -> A+B -> B is a handoff. A -> A+B -> A only drops a
+                    // secondary prefix and must not tear down working sessions.
+                    val prefixes = ipv6Prefixes(curV6)
+                    val remaining = baselineIpv6Prefixes.intersect(prefixes)
+                    addressReplaced = prevV4.any { it !in curV4 } ||
+                        (baselineIpv6Prefixes.isNotEmpty() && remaining.isEmpty())
+                    baselineIpv6Prefixes = if (addressReplaced || remaining.isEmpty()) prefixes else remaining
                     lastIpv4Addresses = curV4
-                }
-                if (curV6 != prevV6) {
                     lastGlobalIpv6Addresses = curV6
+                    changedMeta = true
                 }
             }
             return UnderlyingNetworkDecision(
-                syncInterfaceAndDns = changedMeta || addressReplaced,
+                syncInterfaceAndDns = changedMeta || resumed,
+                closeIdleConnections = resumed && !addressReplaced,
                 shouldResetCore = addressReplaced,
                 notifyHostReason = if (addressReplaced) "vpn-underlying-ip-change" else null,
                 transitionLog = when {
                     addressReplaced ->
                         "network: underlying address changed (handle=${snapshot.handle}, iface=${lastInterfaceName.ifEmpty { "?" }}, " +
                             "v4=${lastIpv4Addresses.size}, v6=${lastGlobalIpv6Addresses.size}, via=$source)"
+                    resumed -> "network: cellular data resumed on the same network (via=$source)"
                     changedMeta ->
                         "network: underlying metadata updated (handle=${snapshot.handle}, iface=${lastInterfaceName.ifEmpty { "?" }}, dns=${lastDnsServers.size}, via=$source)"
                     else -> null
@@ -185,13 +183,7 @@ internal class UnderlyingNetworkStateMachine {
 
         val wasOffline = hasBeenOffline || prevHandle == null
         val shouldReset = hasObservedBaseline || hasBeenOffline
-        activeHandle = snapshot.handle
-        hasObservedBaseline = true
-        hasBeenOffline = false
-        lastInterfaceName = snapshot.interfaceName
-        lastDnsServers = if (snapshot.hasLinkProperties) snapshot.dnsServers else emptyList()
-        lastIpv4Addresses = if (snapshot.hasLinkProperties) snapshot.ipv4Addresses else emptyList()
-        lastGlobalIpv6Addresses = if (snapshot.hasLinkProperties) snapshot.globalIpv6Addresses else emptyList()
+        seedInitial(snapshot)
 
         return UnderlyingNetworkDecision(
             adoptNetwork = true,
@@ -209,12 +201,7 @@ internal class UnderlyingNetworkStateMachine {
         if (activeHandle != lostHandle) {
             return UnderlyingNetworkDecision()
         }
-        activeHandle = null
-        hasBeenOffline = true
-        lastInterfaceName = ""
-        lastDnsServers = emptyList()
-        lastIpv4Addresses = emptyList()
-        lastGlobalIpv6Addresses = emptyList()
+        seedInitial(null)
         return UnderlyingNetworkDecision(
             clearUnderlying = true,
             shouldPauseNetwork = true,

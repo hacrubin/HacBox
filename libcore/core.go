@@ -658,14 +658,25 @@ func DevicePause() {
 	purgeNativeHeap(false)
 }
 
-// DeviceWake notifies sing-box that Android exited Doze / deep idle.
+// DeviceWake discards pools left idle during Doze without interrupting live streams.
 func DeviceWake() {
 	instanceMu.RLock()
-	pm := mainPause
-	if pm != nil {
-		pm.DeviceWake()
+	defer instanceMu.RUnlock()
+	if mainBox != nil {
+		mainBox.CloseIdleConnections()
 	}
-	instanceMu.RUnlock()
+	if mainPause != nil {
+		mainPause.DeviceWake()
+	}
+}
+
+// CloseIdleConnections drops stale pooled sockets after a cellular data suspension.
+func CloseIdleConnections() {
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
+	if mainBox != nil {
+		mainBox.CloseIdleConnections()
+	}
 }
 
 // NetworkPause notifies sing-box that the underlying Android network was lost (e.g. pauses WireGuard retries).
@@ -997,28 +1008,27 @@ func ParseFullSubscriptionJson(rawContent string) (string, error) {
 // ParseFullSubscriptionWithProvidersJson parses a complete Clash/Mihomo YAML or native sing-box JSON
 // document and best-effort fetches/merges any HTTP proxy-providers before returning the bundle JSON.
 func ParseFullSubscriptionWithProvidersJson(rawContent string, proxyPort int32, userAgent string) (string, error) {
+	return ParseFullSubscriptionWithCacheJson(rawContent, proxyPort, userAgent, "")
+}
+
+// ParseFullSubscriptionWithCacheJson uses the same provider and detour resolution as desktop.
+func ParseFullSubscriptionWithCacheJson(rawContent string, proxyPort int32, userAgent, cacheJson string) (string, error) {
+	var cached []topology.ProfileInput
+	if cacheJson != "" {
+		if err := json.Unmarshal([]byte(cacheJson), &cached); err != nil {
+			return "", err
+		}
+	}
 	bundle, err := subscription.ParseFullConfig(rawContent)
 	if err != nil {
 		return "", err
 	}
-	if err := subscription.ValidateBundleFilters(bundle); err != nil {
-		return "", fmt.Errorf("validation failed: %w", err)
-	}
 	if len(bundle.ProxyProviders) > 0 {
 		subscription.FetchAndMergeProxyProviders(context.Background(), bundle, int(proxyPort), userAgent)
 	}
-	valErr := subscription.ValidateBundleDependencies(bundle)
-	if len(bundle.ProviderFetchFailures) == 0 && valErr != nil {
-		return "", fmt.Errorf("validation failed: %w", valErr)
+	if err := subscription.FinalizeFullBundle(bundle, cached); err != nil {
+		return "", fmt.Errorf("validation failed: %w", err)
 	}
-	if valErr != nil {
-		bundle.DependencyError = valErr.Error()
-	}
-	if err := bundle.ValidateCompatibility(); err != nil && len(bundle.ProviderFetchFailures) == 0 {
-		return "", err
-	}
-	subscription.PopulateDynamicGroupMatches(bundle)
-	bundle.ValidatedByCore = true
 	// Ensure JSON arrays serialize as [] rather than null for strict Kotlin non-null DTO lists.
 	if bundle.Proxies == nil {
 		bundle.Proxies = []subscription.ParsedProxy{}
@@ -1120,10 +1130,16 @@ func ApplyConfigOverrideJson(configJson string, overrideJson string, subHostsJso
 
 // ApplyConfigOverrideModeJson applies the same mode restrictions as desktop.
 func ApplyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, mode string) (string, error) {
-	return applyConfigOverrideMode(configJson, overrideJson, subHostsJson, primaryTag, mode, nil)
+	return applyConfigOverrideMode(configJson, overrideJson, subHostsJson, primaryTag, mode, false, nil)
 }
 
-func applyConfigOverrideMode(configJson, overrideJson, subHostsJson, primaryTag, mode string, warnings *[]string) (string, error) {
+// ApplyConfigOverrideModeRuntimeJson applies overrides for runtime startup and external subscription
+// refreshes, degrading rules/MATCH targeting deleted node:<id> profiles fail-closed to reject/block.
+func ApplyConfigOverrideModeRuntimeJson(configJson, overrideJson, subHostsJson, primaryTag, mode string) (string, error) {
+	return applyConfigOverrideMode(configJson, overrideJson, subHostsJson, primaryTag, mode, true, nil)
+}
+
+func applyConfigOverrideMode(configJson, overrideJson, subHostsJson, primaryTag, mode string, allowMissingNodes bool, warnings *[]string) (string, error) {
 	var cfg override.Config
 	if overrideJson != "" {
 		if err := json.Unmarshal([]byte(overrideJson), &cfg); err != nil {
@@ -1157,7 +1173,9 @@ func applyConfigOverrideMode(configJson, overrideJson, subHostsJson, primaryTag,
 			}
 		}
 	}
-	out, notes, err := override.ApplyForMode(configJson, cfg, subHosts, primaryTag, mode)
+	out, notes, err := override.ApplyForModeWithOptions(configJson, cfg, subHosts, primaryTag, mode, override.ApplyOptions{
+		AllowMissingNodeTargets: allowMissingNodes,
+	})
 	if warnings != nil {
 		*warnings = notes
 	}
