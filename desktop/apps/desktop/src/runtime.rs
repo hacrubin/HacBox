@@ -3636,46 +3636,56 @@ impl RuntimeController {
                 let install_dir = self.paths.executable_path.parent();
                 let current_dir = &self.paths.data_dir;
 
-                let op_result: hacbox_platform::PlatformResult<std::path::PathBuf> = (|| match target_dir {
-                    Some(raw) => {
-                        let validated = hacbox_platform::validate_custom_data_dir(
-                            &raw,
-                            install_dir,
-                            current_dir,
-                            migrate,
-                        )?;
-                        if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
-                            // Stop running core ONLY when we will actually restart into the new dir;
-                            // in `--data-dir` preview sessions keep the active proxy untouched.
-                            if !self.isolated_run {
-                                let _ = self.core.core_stop();
+                let op_result: hacbox_platform::PlatformResult<std::path::PathBuf> =
+                    (|| match target_dir {
+                        Some(raw) => {
+                            let validated = hacbox_platform::validate_custom_data_dir(
+                                &raw,
+                                install_dir,
+                                current_dir,
+                                migrate,
+                            )?;
+                            if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
+                                // Stop running core ONLY when we will actually restart into the new dir;
+                                // in `--data-dir` preview sessions keep the active proxy untouched.
+                                if !self.isolated_run {
+                                    let _ = self.core.core_stop();
+                                }
+                                hacbox_platform::migrate_data_dir_contents(
+                                    current_dir,
+                                    &validated,
+                                )?;
                             }
-                            hacbox_platform::migrate_data_dir_contents(current_dir, &validated)?;
+                            if hacbox_platform::paths_equal(&validated, &default_dir) {
+                                hacbox_platform::write_custom_data_dir(&default_dir, None)?;
+                            } else {
+                                hacbox_platform::write_custom_data_dir(
+                                    &default_dir,
+                                    Some(&validated),
+                                )?;
+                            }
+                            Ok(validated)
                         }
-                        if hacbox_platform::paths_equal(&validated, &default_dir) {
+                        None => {
+                            let validated = hacbox_platform::validate_custom_data_dir(
+                                &default_dir,
+                                install_dir,
+                                current_dir,
+                                migrate,
+                            )?;
+                            if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
+                                if !self.isolated_run {
+                                    let _ = self.core.core_stop();
+                                }
+                                hacbox_platform::migrate_data_dir_contents(
+                                    current_dir,
+                                    &validated,
+                                )?;
+                            }
                             hacbox_platform::write_custom_data_dir(&default_dir, None)?;
-                        } else {
-                            hacbox_platform::write_custom_data_dir(&default_dir, Some(&validated))?;
+                            Ok(validated)
                         }
-                        Ok(validated)
-                    }
-                    None => {
-                        let validated = hacbox_platform::validate_custom_data_dir(
-                            &default_dir,
-                            install_dir,
-                            current_dir,
-                            migrate,
-                        )?;
-                        if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
-                            if !self.isolated_run {
-                                let _ = self.core.core_stop();
-                            }
-                            hacbox_platform::migrate_data_dir_contents(current_dir, &validated)?;
-                        }
-                        hacbox_platform::write_custom_data_dir(&default_dir, None)?;
-                        Ok(validated)
-                    }
-                })();
+                    })();
 
                 match op_result {
                     Ok(target) => {

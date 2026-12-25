@@ -1020,7 +1020,9 @@ impl UiStrings {
                 return match self.locale {
                     ResolvedLocale::ZhCn => format!("无法访问或写入目标目录：{io_err}"),
                     ResolvedLocale::ZhTw => format!("無法存取或寫入目標目錄：{io_err}"),
-                    ResolvedLocale::En => format!("Failed to access or write target directory: {io_err}"),
+                    ResolvedLocale::En => {
+                        format!("Failed to access or write target directory: {io_err}")
+                    }
                 };
             }
             other => return other.to_string(),

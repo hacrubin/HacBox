@@ -6,11 +6,16 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
 func iconCachePath(iconDir, key string) string {
-	h := sha1.Sum([]byte(strings.ToLower(strings.TrimSpace(key))))
+	key = strings.TrimSpace(key)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	h := sha1.Sum([]byte(key))
 	return filepath.Join(iconDir, hex.EncodeToString(h[:])+".png")
 }
 

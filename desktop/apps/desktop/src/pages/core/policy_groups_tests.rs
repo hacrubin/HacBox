@@ -654,7 +654,7 @@ fn policy_and_node_modals_render_visible_checkbox_labels_and_group_picker() {
         name: "Backup".into(),
         ..Default::default()
     });
-    state.profiles[0].name = "[新加坡] VLESS".into();
+    state.profiles[0].name = "🇸🇬 [新加坡] VLESS".into();
     state.rules = vec![
         RoutingRule {
             id: 10,
@@ -667,7 +667,7 @@ fn policy_and_node_modals_render_visible_checkbox_labels_and_group_picker() {
             id: 11,
             name: "AI 规则".into(),
             domains: "openai.com".into(),
-            outbound: "pg:AI 服务".into(),
+            outbound: "pg:🇲🇽 AI 服务".into(),
             ..Default::default()
         },
     ];
@@ -699,7 +699,7 @@ fn policy_and_node_modals_render_visible_checkbox_labels_and_group_picker() {
         "expected clean outbound pill 'AI 服务', got {texts:?}"
     );
     assert!(
-        !texts.iter().any(|t| t == "pg:AI 服务" || t == "direct"),
+        !texts.iter().any(|t| t.starts_with("pg:") || t == "direct"),
         "raw outbound tokens leaked into UI: {texts:?}"
     );
     // Clicking the whole row toggles bound_rule_ids
@@ -721,6 +721,12 @@ fn policy_and_node_modals_render_visible_checkbox_labels_and_group_picker() {
         rt.elements()
             .iter()
             .any(|e| e.text.as_deref() == Some("[新加坡] VLESS"))
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("modal-pg-pick-node-1")
+                && e.label.as_deref() == Some("🇸🇬 [新加坡] VLESS"))
     );
     click(&mut rt, "modal-pg-pick-node-1");
     if let crate::app_state::ActiveModal::PolicyGroupEditor(ref d) = rt.state.modal {

@@ -7,10 +7,14 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/hacrubin/hacbox/core-daemon/internal/appbundle"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
 
@@ -121,5 +125,48 @@ func TestBufferBudget(t *testing.T) {
 		b := p.take(2048)
 		b[len(b)-1] = 42
 		p.put(b)
+	}
+}
+
+func TestExpandedBundleScopeOnlyIncludesIntendedDirectory(t *testing.T) {
+	var bundle, dir, exe, other string
+	switch runtime.GOOS {
+	case "windows":
+		bundle, dir, exe, other = "vscode", "Editor", "CODE.EXE", "OpenCode.exe"
+	case "linux":
+		bundle, dir, exe, other = "cursor", "Cursor-2.0", "cursor-bin", "other"
+	default:
+		t.Skip("per-app presets only expand on Windows and Linux")
+	}
+	base := t.TempDir()
+	app := func(folder, file string) model.InstalledAppInfo {
+		d := filepath.Join(base, folder)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return model.InstalledAppInfo{ExecPath: filepath.Join(d, file), InstallDir: d, BundleID: "custom-local"}
+	}
+	ok, unrelated := app(dir, exe), app(dir+"-helper", other)
+	dataDir := filepath.Join(base, ".config", "HacBox")
+	if runtime.GOOS == "windows" {
+		dataDir = filepath.Join(base, "AppData", "Roaming", "HacBox")
+	}
+	entries := appbundle.CombineScopeEntries(dataDir, []string{bundle}, nil, []model.InstalledAppInfo{unrelated, ok})
+	// TUN and the transparent proxy share CompilePerAppEntryRegex. Check both list polarities.
+	for _, bypass := range []bool{false, true} {
+		matcher := newProcessMatcher(bypass, entries)
+		for _, tc := range []struct {
+			path     string
+			selected bool
+		}{
+			{ok.ExecPath, true},
+			{filepath.Join(ok.InstallDir, "bin", "helper"), true},
+			{unrelated.ExecPath, false},
+			{filepath.Join(unrelated.InstallDir, "bin", "helper"), false},
+		} {
+			if got := matcher.shouldIntercept(tc.path); got != (tc.selected != bypass) {
+				t.Errorf("bypass=%t, shouldIntercept(%q)=%t, entries=%+v", bypass, tc.path, got, entries)
+			}
+		}
 	}
 }

@@ -178,7 +178,6 @@ func ScanInstalledApps(dataDir string) ([]model.InstalledAppInfo, error) {
 	iconDir := ""
 	if strings.TrimSpace(dataDir) != "" {
 		iconDir = filepath.Join(dataDir, "app-icons")
-		_ = os.MkdirAll(iconDir, 0o755)
 	}
 	return scanDesktopDirs(defaultDesktopEntryDirs(userHome), userHome, iconDir, true), nil
 }
@@ -497,6 +496,9 @@ func resolveFlatpakAppDir(appID, userHome string) string {
 }
 
 func scanDesktopDirs(dirs []string, userHome, iconDir string, withIcons bool) []model.InstalledAppInfo {
+	if withIcons && iconDir != "" {
+		_ = os.MkdirAll(iconDir, 0o755)
+	}
 	byKey := make(map[string]model.InstalledAppInfo)
 	for _, root := range dirs {
 		entries, err := os.ReadDir(root)
@@ -522,7 +524,7 @@ func scanDesktopDirs(dirs []string, userHome, iconDir string, withIcons bool) []
 			if name == "" {
 				name = filepath.Base(execPath)
 			}
-			key := strings.ToLower(execPath)
+			key := execPath
 			if _, exists := byKey[key]; exists {
 				continue
 			}

@@ -18,8 +18,8 @@ use std::rc::Rc;
 use hacbox_core_client::ProxyProfile;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
-    PrismSelectOption, ResolvedLocale, UiStrings, empty_state, hac_icon, prism_pill_button,
-    prism_popover_menu, prism_ring_spinner_paced, prism_select, prism_toolbar,
+    PrismSelectOption, ResolvedLocale, UiStrings, empty_state, flag_text_inline, hac_icon,
+    prism_pill_button, prism_popover_menu, prism_ring_spinner_paced, prism_select, prism_toolbar,
     prism_top_scroll_fade_for, protocol_short_tag, search_pill, status_dot,
 };
 use rune::{Color, Cursor, Cx, El, ScrollSpec, col, el, memo, row, text};
@@ -181,16 +181,18 @@ fn group_filter_pill<M>(
     if live_dot && !active {
         pill = pill.child(status_dot(t.primary, 6.0));
     }
-    pill.child(
-        text(label_str)
-            .font(if active {
-                theme.ty.caption_medium
-            } else {
-                theme.ty.caption
-            })
-            .color(fg)
-            .single_line(),
-    )
+    pill.child(flag_text_inline(
+        theme,
+        &label_str,
+        if active {
+            theme.ty.caption_medium
+        } else {
+            theme.ty.caption
+        },
+        fg,
+        15.0,
+        10.0,
+    ))
 }
 
 fn node_latency_display(
@@ -257,15 +259,19 @@ fn build_node_card(
         title_left = title_left.child(status_dot(t.primary, 6.0));
     }
     title_left = title_left.child(
-        text(display_name)
-            .font(if selected {
+        flag_text_inline(
+            theme,
+            &display_name,
+            if selected {
                 theme.ty.row_title_medium
             } else {
                 theme.ty.row_title
-            })
-            .color(if selected { t.primary } else { t.text })
-            .truncate()
-            .grow(1.0),
+            },
+            if selected { t.primary } else { t.text },
+            18.0,
+            12.0,
+        )
+        .grow(1.0),
     );
 
     let more_key = format!("node-more-{pid}");

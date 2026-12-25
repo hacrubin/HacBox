@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -247,11 +248,27 @@ func TestPerProcessRoutingPolicyGroupsAndOverridesE2E(t *testing.T) {
 		{ID: 3, Tag: "GroupB", Type: "selector", MemberRefs: []string{"node:2"}, Selected: "node:2", OrderIndex: 2},
 	}
 
+	// Windows uses case-insensitive path regexes. Linux matches exact process names and paths.
+	alphaPath := "/opt/Alpha/AppAlpha.exe"
+	betaPath := "/opt/Beta/AppBeta.exe"
+	specialPath := "/opt/Tools/SpecialApp.exe"
+	directPath := "/opt/Direct/AppDirect.exe"
+	browserPath := "/opt/Browser/browser.exe"
+	specialRule := specialPath
+	if runtime.GOOS == "windows" {
+		alphaPath = `C:\Program Files\Alpha\appalpha.EXE`
+		betaPath = `C:\Users\Dev\APPBETA.EXE`
+		specialPath = `C:\Tools\specialapp.exe`
+		directPath = `C:\Windows\System32\appdirect.exe`
+		browserPath = `C:\Other\browser.exe`
+		specialRule = `C:\Tools\SpecialApp.exe`
+	}
+
 	ovCfg := override.Config{
 		Enabled: true,
 		PrependRules: []string{
 			"PROCESS-NAME,AppBeta.exe,GroupB",
-			`PROCESS-PATH,C:\Tools\SpecialApp.exe,node:2`,
+			"PROCESS-PATH," + specialRule + ",node:2",
 			"PROCESS-NAME,AppDirect.exe,DIRECT",
 			"RULE-SET,override-only-rs,GroupA",
 		},
@@ -348,21 +365,26 @@ func TestPerProcessRoutingPolicyGroupsAndOverridesE2E(t *testing.T) {
 		return string(buf[:n])
 	}
 
-	// 1. TCP per-process routing across 4 distinct processes & rule sources (all mixed-case Windows paths!)
-	if got := sendBridgeTCP(t, `C:\Program Files\Alpha\appalpha.EXE`, "", "hello-alpha"); got != "PROXY-A:hello-alpha" {
+	// 1. TCP per-process routing with native path separators and case rules.
+	if got := sendBridgeTCP(t, alphaPath, "", "hello-alpha"); got != "PROXY-A:hello-alpha" {
 		t.Fatalf("AppAlpha (GUI rule) routed to %q, want PROXY-A:hello-alpha", got)
 	}
-	if got := sendBridgeTCP(t, `C:\Users\Dev\APPBETA.EXE`, "", "hello-beta"); got != "PROXY-B:hello-beta" {
+	if got := sendBridgeTCP(t, betaPath, "", "hello-beta"); got != "PROXY-B:hello-beta" {
 		t.Fatalf("AppBeta (Clash PROCESS-NAME override) routed to %q, want PROXY-B:hello-beta", got)
 	}
-	if got := sendBridgeTCP(t, `C:\Tools\specialapp.exe`, "", "hello-special"); got != "PROXY-B:hello-special" {
+	if got := sendBridgeTCP(t, specialPath, "", "hello-special"); got != "PROXY-B:hello-special" {
 		t.Fatalf("SpecialApp (Clash PROCESS-PATH + node:2 override) routed to %q, want PROXY-B:hello-special", got)
 	}
-	if got := sendBridgeTCP(t, `C:\Windows\System32\appdirect.exe`, "", "hello-direct"); got != "DIRECT-TCP:hello-direct" {
+	if got := sendBridgeTCP(t, directPath, "", "hello-direct"); got != "DIRECT-TCP:hello-direct" {
 		t.Fatalf("AppDirect (Clash PROCESS-NAME DIRECT override) routed to %q, want DIRECT-TCP:hello-direct", got)
 	}
+	if runtime.GOOS == "linux" {
+		if got := sendBridgeTCP(t, "/opt/Beta/APPBETA.EXE", "", "other-case"); got != "PROXY-A:other-case" {
+			t.Fatalf("Linux process name match ignored case: %q", got)
+		}
+	}
 	// 2. Override-only RULE-SET (auto-mounted without any GUI rule referencing it!)
-	if got := sendBridgeTCP(t, `C:\Other\browser.exe`, "api.override-rs.example", "hello-rs"); got != "PROXY-A:hello-rs" {
+	if got := sendBridgeTCP(t, browserPath, "api.override-rs.example", "hello-rs"); got != "PROXY-A:hello-rs" {
 		t.Fatalf("override-only RULE-SET routed to %q, want PROXY-A:hello-rs", got)
 	}
 
@@ -388,13 +410,13 @@ func TestPerProcessRoutingPolicyGroupsAndOverridesE2E(t *testing.T) {
 		return string(buf[:n])
 	}
 
-	if got := sendBridgeUDP(t, `C:\Windows\System32\appdirect.exe`, "udp-direct"); got != "DIRECT-UDP:udp-direct" {
+	if got := sendBridgeUDP(t, directPath, "udp-direct"); got != "DIRECT-UDP:udp-direct" {
 		t.Fatalf("AppDirect UDP routed to %q, want DIRECT-UDP:udp-direct", got)
 	}
-	if got := sendBridgeUDP(t, `C:\Program Files\Alpha\appalpha.EXE`, "udp-alpha"); got != "PROXY-A:udp-alpha" {
+	if got := sendBridgeUDP(t, alphaPath, "udp-alpha"); got != "PROXY-A:udp-alpha" {
 		t.Fatalf("AppAlpha UDP routed to %q, want PROXY-A:udp-alpha", got)
 	}
-	if got := sendBridgeUDP(t, `C:\Users\Dev\APPBETA.EXE`, "udp-beta"); got != "PROXY-B:udp-beta" {
+	if got := sendBridgeUDP(t, betaPath, "udp-beta"); got != "PROXY-B:udp-beta" {
 		t.Fatalf("AppBeta UDP routed to %q, want PROXY-B:udp-beta", got)
 	}
 

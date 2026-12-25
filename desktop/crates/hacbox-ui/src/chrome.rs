@@ -10,6 +10,7 @@ use rune::{
     Color, Cursor, El, IntoPressHandler, ScrollFade, ScrollSpec, Tx, col, el, row, spacer, text,
 };
 
+use crate::flags::flag_text_inline;
 use crate::i18n::UiStrings;
 use crate::icons::{HacGlyph, hac_icon, hacbox_app_icon};
 use crate::theme::HacTheme;
@@ -404,12 +405,14 @@ pub fn prism_sidebar<S: 'static>(
                             .shrink()
                             .min_w(0.0)
                             .gap(2.0)
-                            .child(
-                                text(st.headline.to_owned())
-                                    .font(theme.ty.caption_medium)
-                                    .color(t.text)
-                                    .truncate(),
-                            )
+                            .child(flag_text_inline(
+                                theme,
+                                st.headline,
+                                theme.ty.caption_medium,
+                                t.text,
+                                15.0,
+                                10.0,
+                            ))
                             .child(
                                 row()
                                     .w_full()

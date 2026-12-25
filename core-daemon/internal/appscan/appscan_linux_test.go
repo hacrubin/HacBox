@@ -83,6 +83,12 @@ func TestScanDesktopDirsFiltersHiddenAndReadsIcons(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(appsDir, "demo.desktop"), []byte(visibleDesktop), 0o644)
 	_ = os.WriteFile(filepath.Join(appsDir, "hidden.desktop"), []byte(hiddenDesktop), 0o644)
 
+	if apps := scanDesktopDirs([]string{appsDir}, home, iconDir, false); len(apps) != 1 || apps[0].IconData != "" {
+		t.Fatalf("unexpected path-only scan: %+v", apps)
+	}
+	if _, err := os.Stat(iconDir); !os.IsNotExist(err) {
+		t.Fatalf("path-only scan touched the icon cache: %v", err)
+	}
 	apps := scanDesktopDirs([]string{appsDir}, home, iconDir, true)
 	if len(apps) != 1 {
 		t.Fatalf("expected 1 visible app, got %d: %+v", len(apps), apps)
@@ -115,5 +121,24 @@ func TestScanProcRunningProcesses(t *testing.T) {
 	}
 	if len(procs) != 1 || procs[0].PID != 1234 || procs[0].ExecPath != targetBin {
 		t.Fatalf("unexpected running processes: %+v", procs)
+	}
+}
+
+func TestScanDesktopDirsKeepsCaseDistinctApps(t *testing.T) {
+	home := t.TempDir()
+	icons := filepath.Join(home, "icons")
+	for _, name := range []string{"Editor", "editor"} {
+		bin := filepath.Join(home, name)
+		if err := os.WriteFile(bin, []byte("elf"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entry := "[Desktop Entry]\nType=Application\nName=" + name + "\nExec=" + bin + "\n"
+		if err := os.WriteFile(bin+".desktop", []byte(entry), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apps := scanDesktopDirs([]string{home}, home, icons, true)
+	if len(apps) != 2 || iconCachePath(icons, apps[0].ExecPath) == iconCachePath(icons, apps[1].ExecPath) {
+		t.Fatalf("case-distinct Linux applications must keep separate icons: %+v", apps)
 	}
 }

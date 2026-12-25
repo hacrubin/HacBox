@@ -325,53 +325,8 @@ pub fn infer_country_code_from_node_name(name: &str) -> Option<&'static str> {
         return None;
     }
 
-    // 1. Regional indicator flag emoji pair (U+1F1E6..=U+1F1FF).
-    let chars: Vec<char> = trimmed.chars().collect();
-    for pair in chars.windows(2) {
-        let c1 = pair[0] as u32;
-        let c2 = pair[1] as u32;
-        if (0x1F1E6..=0x1F1FF).contains(&c1) && (0x1F1E6..=0x1F1FF).contains(&c2) {
-            let a = (b'A' + (c1 - 0x1F1E6) as u8) as char;
-            let b = (b'A' + (c2 - 0x1F1E6) as u8) as char;
-            if let Some(code) = match [a, b] {
-                ['H', 'K'] => Some("HK"),
-                ['T', 'W'] => Some("TW"),
-                ['J', 'P'] => Some("JP"),
-                ['S', 'G'] => Some("SG"),
-                ['U', 'S'] => Some("US"),
-                ['G', 'B'] | ['U', 'K'] => Some("GB"),
-                ['F', 'R'] => Some("FR"),
-                ['D', 'E'] => Some("DE"),
-                ['K', 'R'] => Some("KR"),
-                ['N', 'L'] => Some("NL"),
-                ['C', 'A'] => Some("CA"),
-                ['A', 'U'] => Some("AU"),
-                ['R', 'U'] => Some("RU"),
-                ['C', 'H'] => Some("CH"),
-                ['I', 'T'] => Some("IT"),
-                ['T', 'R'] => Some("TR"),
-                ['I', 'N'] => Some("IN"),
-                ['A', 'E'] => Some("AE"),
-                ['M', 'Y'] => Some("MY"),
-                ['B', 'R'] => Some("BR"),
-                ['E', 'S'] => Some("ES"),
-                ['F', 'I'] => Some("FI"),
-                ['N', 'O'] => Some("NO"),
-                ['P', 'L'] => Some("PL"),
-                ['I', 'E'] => Some("IE"),
-                ['A', 'T'] => Some("AT"),
-                ['G', 'R'] => Some("GR"),
-                ['V', 'N'] => Some("VN"),
-                ['P', 'H'] => Some("PH"),
-                ['I', 'D'] => Some("ID"),
-                ['T', 'H'] => Some("TH"),
-                ['S', 'E'] => Some("SE"),
-                ['C', 'N'] => Some("CN"),
-                _ => None,
-            } {
-                return Some(code);
-            }
-        }
+    if let Some(code) = crate::flags::first_supported_flag(trimmed) {
+        return Some(code);
     }
 
     // 2. Multilingual region/city keywords + word-bounded ISO codes.

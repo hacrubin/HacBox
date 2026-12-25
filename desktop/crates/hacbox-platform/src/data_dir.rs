@@ -25,7 +25,9 @@ pub enum DataDirError {
     FilesystemRoot,
     #[error("data directory cannot be the application installation folder or contain it")]
     SameOrContainsInstallDir,
-    #[error("data directory cannot use a reserved application folder inside the installation directory")]
+    #[error(
+        "data directory cannot use a reserved application folder inside the installation directory"
+    )]
     ReservedInstallSubdir,
     #[error("data directory target is an existing file")]
     TargetIsFile,
@@ -507,13 +509,23 @@ mod tests {
         ));
         assert!(matches!(
             validate_custom_data_dir(&install, Some(&install), &current, true),
-            Err(PlatformError::DataDir(DataDirError::SameOrContainsInstallDir))
+            Err(PlatformError::DataDir(
+                DataDirError::SameOrContainsInstallDir
+            ))
         ));
         assert!(matches!(
             validate_custom_data_dir(&base, Some(&install), &current, true),
-            Err(PlatformError::DataDir(DataDirError::SameOrContainsInstallDir))
+            Err(PlatformError::DataDir(
+                DataDirError::SameOrContainsInstallDir
+            ))
         ));
-        for reserved in ["resources", "Resources", "locales", "swiftshader", "version"] {
+        for reserved in [
+            "resources",
+            "Resources",
+            "locales",
+            "swiftshader",
+            "version",
+        ] {
             assert!(matches!(
                 validate_custom_data_dir(&install.join(reserved), Some(&install), &current, true),
                 Err(PlatformError::DataDir(DataDirError::ReservedInstallSubdir))
@@ -626,9 +638,15 @@ mod tests {
         let sneaky_install_root = sibling.join("..").join("install");
         assert!(matches!(
             validate_custom_data_dir(&sneaky_install_root, Some(&install), &current, true),
-            Err(PlatformError::DataDir(DataDirError::SameOrContainsInstallDir))
+            Err(PlatformError::DataDir(
+                DataDirError::SameOrContainsInstallDir
+            ))
         ));
-        let sneaky_resources = sibling.join("..").join("install").join("resources").join("sub");
+        let sneaky_resources = sibling
+            .join("..")
+            .join("install")
+            .join("resources")
+            .join("sub");
         assert!(matches!(
             validate_custom_data_dir(&sneaky_resources, Some(&install), &current, true),
             Err(PlatformError::DataDir(DataDirError::ReservedInstallSubdir))

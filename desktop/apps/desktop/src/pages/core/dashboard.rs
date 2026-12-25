@@ -20,13 +20,13 @@ use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
     ProxyHealthBadge, ResolvedLocale, SegmentOption, StatusTone, ThroughputChartSpec, UiStrings,
-    country_flag_svg, format_bytes, format_duration_ms, format_latency_ms, format_speed, hac_icon,
-    hairline_divider, hairline_divider_inset, hero_connect_orb, hero_power_capsule,
-    infer_country_code_from_node_name, inline_alert_banner, latency_colors, mask_ip,
-    panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_popover_menu,
+    country_flag_svg, flag_text_inline, format_bytes, format_duration_ms, format_latency_ms,
+    format_speed, hac_icon, hairline_divider, hairline_divider_inset, hero_connect_orb,
+    hero_power_capsule, infer_country_code_from_node_name, inline_alert_banner, latency_colors,
+    mask_ip, panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_popover_menu,
     prism_ring_spinner_paced, prism_segmented_control, prism_switch, protocol_color_badge,
     protocol_short_tag, protocol_tag, pulsing_status_dot, section_header_icon,
-    throughput_line_chart_static, tiny_tag_pill,
+    strip_matching_leading_flag, throughput_line_chart_static, tiny_tag_pill,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
@@ -2418,16 +2418,14 @@ fn build_active_node_selector_card(
         sub_row = sub_row.child(protocol_tag(theme, proto));
     }
     if let Some(ref host_text) = target.host_sub {
-        sub_row = sub_row.child(
+        sub_row = sub_row.child(if target.is_policy_group {
+            flag_text_inline(theme, host_text, theme.ty.caption, t.text_muted, 15.0, 10.0)
+        } else {
             text(host_text.clone())
-                .font(if target.is_policy_group {
-                    theme.ty.caption
-                } else {
-                    theme.ty.mono_sm
-                })
+                .font(theme.ty.mono_sm)
                 .color(t.text_muted)
-                .truncate(),
-        );
+                .truncate()
+        });
     }
     let can_switch_pg = dashboard_policy_group_choices(state).len() > 1;
     let mut right_row = row().center_y().gap(4.0);
@@ -2493,12 +2491,14 @@ fn build_active_node_selector_card(
                         .shrink()
                         .min_w(0.0)
                         .gap(3.0)
-                        .child(
-                            text(target.headline.clone())
-                                .font(theme.ty.row_title_medium)
-                                .color(t.text)
-                                .truncate(),
-                        )
+                        .child(flag_text_inline(
+                            theme,
+                            &target.headline,
+                            theme.ty.row_title_medium,
+                            t.text,
+                            18.0,
+                            12.0,
+                        ))
                         .child(sub_row),
                 ),
         )
@@ -2596,12 +2596,14 @@ fn build_landmark_layout(
                         .on_press(|st: &mut HacAppState| {
                             on_dashboard_target_press(st, "dash-landmark-node-btn");
                         })
-                        .child(
-                            text(headline)
-                                .font(theme.ty.hero_title)
-                                .color(t.text)
-                                .truncate(),
-                        )
+                        .child(flag_text_inline(
+                            theme,
+                            &headline,
+                            theme.ty.hero_title,
+                            t.text,
+                            24.0,
+                            16.0,
+                        ))
                         .child(hac_icon(
                             if can_switch_pg {
                                 HacGlyph::ChevronDown
@@ -3213,6 +3215,7 @@ fn build_focus_minimal_layout(
     let node_title = target.headline.clone();
     let can_switch_pg = dashboard_policy_group_choices(state).len() > 1;
 
+    let shown_focus_title = strip_matching_leading_flag(&node_title, &cc);
     let mut focus_node_left = row()
         .key("dash-focus-node-btn")
         .role("button")
@@ -3227,32 +3230,38 @@ fn build_focus_minimal_layout(
         .on_press(|st: &mut HacAppState| {
             on_dashboard_target_press(st, "dash-focus-node-btn");
         })
-        .child(country_flag_svg(theme, &cc, 26.0, 17.0))
-        .child(
-            text(node_title)
-                .font(theme.ty.row_title_medium)
-                .color(t.text)
-                .truncate(),
-        )
-        .child(hac_icon(
-            if can_switch_pg {
-                HacGlyph::ChevronDown
-            } else {
-                HacGlyph::ChevronRight
-            },
-            14.0,
-            t.text_faint,
-            false,
+        .child(country_flag_svg(theme, &cc, 26.0, 17.0));
+    if !shown_focus_title.is_empty() {
+        focus_node_left = focus_node_left.child(flag_text_inline(
+            theme,
+            shown_focus_title,
+            theme.ty.row_title_medium,
+            t.text,
+            18.0,
+            12.0,
         ));
+    }
+    focus_node_left = focus_node_left.child(hac_icon(
+        if can_switch_pg {
+            HacGlyph::ChevronDown
+        } else {
+            HacGlyph::ChevronRight
+        },
+        14.0,
+        t.text_faint,
+        false,
+    ));
 
     if !is_direct_mode(state) {
         if target.is_policy_group {
-            focus_node_left = focus_node_left.child(
-                text(target.secondary.clone())
-                    .font(theme.ty.caption)
-                    .color(t.text_muted)
-                    .truncate(),
-            );
+            focus_node_left = focus_node_left.child(flag_text_inline(
+                theme,
+                &target.secondary,
+                theme.ty.caption,
+                t.text_muted,
+                15.0,
+                10.0,
+            ));
         } else if let Some(ref proto) = target.protocol_badge {
             focus_node_left = focus_node_left.child(protocol_color_badge(theme, proto));
         }
@@ -3395,12 +3404,14 @@ fn build_compact_layout(
                 .on_press(|st: &mut HacAppState| {
                     on_dashboard_target_press(st, "dash-compact-node-btn");
                 })
-                .child(
-                    text(active_name)
-                        .font(theme.ty.card_title)
-                        .color(t.text)
-                        .truncate(),
-                )
+                .child(flag_text_inline(
+                    theme,
+                    &active_name,
+                    theme.ty.card_title,
+                    t.text,
+                    18.0,
+                    12.0,
+                ))
                 .child(hac_icon(
                     if can_switch_pg {
                         HacGlyph::ChevronDown

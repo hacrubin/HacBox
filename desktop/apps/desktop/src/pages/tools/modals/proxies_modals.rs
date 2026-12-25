@@ -10,9 +10,9 @@ use hacbox_core_client::{ProxyConfig, ProxyGroup, ProxyProfile};
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant,
     PrismSelectOption, PrismSettingRowSpec, ResolvedLocale, SegmentOption, TextFieldSpec,
-    ToastTone, UiStrings, chip_row, filter_chip, format_latency_ms, hac_icon, inline_alert_banner,
-    labeled_password_input, labeled_text_input, labeled_textarea, latency_colors,
-    prism_modal_form_group, prism_pill_button, prism_segmented_control,
+    ToastTone, UiStrings, chip_row, filter_chip, flag_text_inline, format_latency_ms, hac_icon,
+    inline_alert_banner, labeled_password_input, labeled_text_input, labeled_textarea,
+    latency_colors, prism_modal_form_group, prism_pill_button, prism_segmented_control,
     prism_segmented_control_inset, prism_select, prism_select_on_block, prism_setting_row_static,
     prism_switch_row, prism_top_icon_button, protocol_short_tag, search_pill, status_dot,
     tiny_tag_pill,
@@ -1999,12 +1999,14 @@ pub(super) fn view_chain_editor_modal(
                                 d.error = None;
                             }
                         })
-                        .child(
-                            text(pg.tag.clone())
-                                .font(theme.ty.body_medium)
-                                .color(if active { t.primary } else { t.text })
-                                .truncate(),
-                        )
+                        .child(flag_text_inline(
+                            theme,
+                            &pg.tag,
+                            theme.ty.body_medium,
+                            if active { t.primary } else { t.text },
+                            18.0,
+                            12.0,
+                        ))
                         .child(tiny_tag_pill(theme, s.pg_member_group, Some(t.primary))),
                 );
             }
@@ -2063,12 +2065,14 @@ pub(super) fn view_chain_editor_modal(
                                 .shrink()
                                 .min_w(0.0)
                                 .gap(2.0)
-                                .child(
-                                    text(p.name.clone())
-                                        .font(theme.ty.body_medium)
-                                        .color(if active { t.primary } else { t.text })
-                                        .truncate(),
-                                )
+                                .child(flag_text_inline(
+                                    theme,
+                                    &p.name,
+                                    theme.ty.body_medium,
+                                    if active { t.primary } else { t.text },
+                                    18.0,
+                                    12.0,
+                                ))
                                 .child(
                                     text(protocol_short_tag(&p.protocol))
                                         .font(theme.ty.micro)
@@ -2259,12 +2263,14 @@ pub(super) fn view_chain_editor_modal(
                             .min_w(0.0)
                             .gap(2.0)
                             .child(text(role_label).font(theme.ty.micro).color(t.text_muted))
-                            .child(
-                                text(display)
-                                    .font(theme.ty.body_medium)
-                                    .color(if is_empty { t.text_faint } else { t.text })
-                                    .truncate(),
-                            ),
+                            .child(flag_text_inline(
+                                theme,
+                                &display,
+                                theme.ty.body_medium,
+                                if is_empty { t.text_faint } else { t.text },
+                                18.0,
+                                12.0,
+                            )),
                     ),
             )
             .child(

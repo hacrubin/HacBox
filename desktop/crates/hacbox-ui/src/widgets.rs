@@ -397,12 +397,14 @@ pub fn tiny_tag_pill(theme: &HacTheme, label: impl Into<String>, accent: Option<
         .radius(t.radii.badge)
         .center_y()
         .fill(bg)
-        .child(
-            text(label.into())
-                .font(theme.ty.badge)
-                .color(fg)
-                .single_line(),
-        )
+        .child(crate::flags::flag_text_inline(
+            theme,
+            &label.into(),
+            theme.ty.badge,
+            fg,
+            15.0,
+            10.0,
+        ))
 }
 
 /// Section heading with muted medium label and optional trailing control.

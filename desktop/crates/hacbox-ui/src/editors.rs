@@ -12,6 +12,7 @@ use rune_kit::{
     scrim,
 };
 
+use crate::flags::flag_text_inline;
 use crate::icons::{HacGlyph, hac_icon};
 use crate::theme::HacTheme;
 use crate::widgets::hairline_divider;
@@ -336,16 +337,18 @@ pub fn filter_chip<M>(
         .fill(bg)
         .hover_fill(if active { t.primary_soft } else { t.hover })
         .on_press(on_press)
-        .child(
-            text(label_str)
-                .font(if active {
-                    theme.ty.caption_medium
-                } else {
-                    theme.ty.caption
-                })
-                .color(fg)
-                .single_line(),
-        );
+        .child(flag_text_inline(
+            theme,
+            &label_str,
+            if active {
+                theme.ty.caption_medium
+            } else {
+                theme.ty.caption
+            },
+            fg,
+            15.0,
+            10.0,
+        ));
 
     if let Some(n) = count {
         chip = chip.child(
@@ -1269,16 +1272,18 @@ pub fn prism_popover_menu<S: 'static>(
         if let Some(g) = item.glyph {
             left = left.child(hac_icon(g, 15.0, icon_fg, item.selected));
         }
-        left = left.child(
-            text(item.label.clone())
-                .font(if item.selected {
-                    theme.ty.caption_medium
-                } else {
-                    theme.ty.caption
-                })
-                .color(fg)
-                .truncate(),
-        );
+        left = left.child(flag_text_inline(
+            theme,
+            &item.label,
+            if item.selected {
+                theme.ty.caption_medium
+            } else {
+                theme.ty.caption
+            },
+            fg,
+            15.0,
+            10.0,
+        ));
 
         let mut row_el = row()
             .key(item.key)
@@ -1497,16 +1502,18 @@ fn build_prism_select<S: 'static>(
         .hover_fill(t.hover)
         .press_fill(t.pressed)
         .on_press(on_toggle)
-        .child(
-            text(current_label.to_owned())
-                .font(if pill {
-                    theme.ty.caption_medium
-                } else {
-                    theme.ty.body
-                })
-                .color(t.text)
-                .truncate(),
-        )
+        .child(flag_text_inline(
+            theme,
+            current_label,
+            if pill {
+                theme.ty.caption_medium
+            } else {
+                theme.ty.body
+            },
+            t.text,
+            15.0,
+            10.0,
+        ))
         .child(hac_icon(HacGlyph::ChevronDown, 13.0, chevron_color, false));
 
     trigger = if pill {

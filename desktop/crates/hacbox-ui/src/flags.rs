@@ -1,15 +1,16 @@
 //! Authentic 36×24 vector SVG country flags (1:1 port of `CountryFlagSvg.tsx`).
 //!
-//! Eliminates Windows monochrome two-letter regional indicator emoji rendering across all
-//! 31 supported countries/regions (`CN`, `HK`, `TW`, `JP`, `KR`, `SG`, `US`, `GB`/`UK`, `DE`,
-//! `FR`, `NL`, `IT`, `RU`, `UA`, `CA`, `AU`, `CH`, `SE`, `FI`, `NO`, `TR`, `IN`, `PL`, `ID`,
-//! `VN`, `TH`, `BR`, `ES`, `MY`, `AE`, `PH`, `IL`), rasterized once via pure-Rust `rune-svg`
-//! into a bounded CPU `Pixels` cache (`CpuFirst::Only`, zero GPU init).
+//! Eliminates Windows monochrome two-letter regional indicator emoji rendering across
+//! 62 supported countries/regions, rasterized once via pure-Rust `rune-svg` into a bounded
+//! CPU `Pixels` cache (`CpuFirst::Only`, zero GPU init).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use rune::{Color, El, Pixels, SurfaceFit, SvgRasterOptions, el, svg_rgba_with_options, text};
+use rune::{
+    Color, El, Pixels, SurfaceFit, SvgRasterOptions, TextStyle, el, row, svg_rgba_with_options,
+    text,
+};
 
 use crate::format::normalize_country_code;
 use crate::theme::HacTheme;
@@ -18,51 +19,44 @@ use crate::theme::HacTheme;
 pub const SUPPORTED_FLAG_CODES: &[&str] = &[
     "CN", "HK", "TW", "JP", "KR", "SG", "US", "GB", "DE", "FR", "NL", "IT", "RU", "UA", "CA", "AU",
     "CH", "SE", "FI", "NO", "TR", "IN", "PL", "ID", "VN", "TH", "BR", "ES", "MY", "AE", "PH", "IL",
+    "AR", "IE", "AT", "BE", "DK", "LU", "PT", "GR", "CZ", "HU", "RO", "BG", "MX", "CL", "CO", "NZ",
+    "ZA", "NG", "EG", "MO", "IS", "EE", "LV", "LT", "PE", "SA", "BD", "PK", "KZ", "QA",
 ];
 
-const MAX_FLAG_CACHE: usize = 96;
+const MAX_FLAG_CACHE: usize = 192;
 
 static FLAG_CACHE: LazyLock<Mutex<HashMap<(&'static str, u32), Pixels>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Resolves a supported canonical ISO-2 code (`"UK"` normalized to `"GB"`).
 fn canonical_flag_code(country_code: &str) -> Option<&'static str> {
-    let chars = normalize_country_code(country_code)?;
-    match chars {
-        ['C', 'N'] => Some("CN"),
-        ['H', 'K'] => Some("HK"),
-        ['T', 'W'] => Some("TW"),
-        ['J', 'P'] => Some("JP"),
-        ['K', 'R'] => Some("KR"),
-        ['S', 'G'] => Some("SG"),
-        ['U', 'S'] => Some("US"),
-        ['G', 'B'] => Some("GB"),
-        ['D', 'E'] => Some("DE"),
-        ['F', 'R'] => Some("FR"),
-        ['N', 'L'] => Some("NL"),
-        ['I', 'T'] => Some("IT"),
-        ['R', 'U'] => Some("RU"),
-        ['U', 'A'] => Some("UA"),
-        ['C', 'A'] => Some("CA"),
-        ['A', 'U'] => Some("AU"),
-        ['C', 'H'] => Some("CH"),
-        ['S', 'E'] => Some("SE"),
-        ['F', 'I'] => Some("FI"),
-        ['N', 'O'] => Some("NO"),
-        ['T', 'R'] => Some("TR"),
-        ['I', 'N'] => Some("IN"),
-        ['P', 'L'] => Some("PL"),
-        ['I', 'D'] => Some("ID"),
-        ['V', 'N'] => Some("VN"),
-        ['T', 'H'] => Some("TH"),
-        ['B', 'R'] => Some("BR"),
-        ['E', 'S'] => Some("ES"),
-        ['M', 'Y'] => Some("MY"),
-        ['A', 'E'] => Some("AE"),
-        ['P', 'H'] => Some("PH"),
-        ['I', 'L'] => Some("IL"),
-        _ => None,
+    supported_flag_pair(normalize_country_code(country_code)?)
+}
+
+fn supported_flag_pair([a, b]: [char; 2]) -> Option<&'static str> {
+    let pair = match [a, b] {
+        ['U', 'K'] => *b"GB",
+        _ => [a as u8, b as u8],
+    };
+    SUPPORTED_FLAG_CODES
+        .iter()
+        .copied()
+        .find(|code| code.as_bytes() == pair)
+}
+
+pub(crate) fn first_supported_flag(name: &str) -> Option<&'static str> {
+    if !name
+        .chars()
+        .any(|ch| regional_indicator_letter(ch).is_some())
+    {
+        return None;
     }
+    parse_flag_text_segments(name)
+        .into_iter()
+        .find_map(|part| match part {
+            FlagTextSegment::Flag(pair) => supported_flag_pair(pair),
+            FlagTextSegment::Text(_) => None,
+        })
 }
 
 /// Returns whether `country_code` has dedicated vector flag artwork.
@@ -170,6 +164,96 @@ pub fn flag_svg_markup(country_code: &str) -> Option<&'static str> {
         "IL" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#FFFFFF"/><rect y="2.5" width="36" height="3" fill="#0038B8"/><rect y="18.5" width="36" height="3" fill="#0038B8"/><polygon points="18,7 22,14.5 14,14.5" fill="none" stroke="#0038B8" stroke-width="1.2"/><polygon points="18,17 22,9.5 14,9.5" fill="none" stroke="#0038B8" stroke-width="1.2"/></svg>"##
         }
+        "AR" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="8" fill="#74ACDF"/><rect y="8" width="36" height="8" fill="#FFFFFF"/><rect y="16" width="36" height="8" fill="#74ACDF"/><circle cx="18" cy="12" r="2.5" fill="#F6B40E"/></svg>"##
+        }
+        "IE" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="12" height="24" fill="#169B62"/><rect x="12" width="12" height="24" fill="#FFFFFF"/><rect x="24" width="12" height="24" fill="#FF883E"/></svg>"##
+        }
+        "AT" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="8" fill="#ED2939"/><rect y="8" width="36" height="8" fill="#FFFFFF"/><rect y="16" width="36" height="8" fill="#ED2939"/></svg>"##
+        }
+        "BE" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="12" height="24" fill="#111111"/><rect x="12" width="12" height="24" fill="#FDDA24"/><rect x="24" width="12" height="24" fill="#EF3340"/></svg>"##
+        }
+        "DK" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#C8102E"/><rect x="11" width="4" height="24" fill="#FFFFFF"/><rect y="10" width="36" height="4" fill="#FFFFFF"/></svg>"##
+        }
+        "LU" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="8" fill="#ED2939"/><rect y="8" width="36" height="8" fill="#FFFFFF"/><rect y="16" width="36" height="8" fill="#00A1DE"/></svg>"##
+        }
+        "PT" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="14.4" height="24" fill="#006600"/><rect x="14.4" width="21.6" height="24" fill="#FF0000"/><circle cx="14.4" cy="12" r="4.2" fill="#FFCC00"/><circle cx="14.4" cy="12" r="2.4" fill="#FFFFFF"/></svg>"##
+        }
+        "GR" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#0D5EAF"/><rect y="2.67" width="36" height="2.67" fill="#FFFFFF"/><rect y="8" width="36" height="2.67" fill="#FFFFFF"/><rect y="13.33" width="36" height="2.67" fill="#FFFFFF"/><rect y="18.67" width="36" height="2.67" fill="#FFFFFF"/><rect width="13.33" height="13.33" fill="#0D5EAF"/><rect x="5.33" width="2.67" height="13.33" fill="#FFFFFF"/><rect y="5.33" width="13.33" height="2.67" fill="#FFFFFF"/></svg>"##
+        }
+        "CZ" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="12" fill="#FFFFFF"/><rect y="12" width="36" height="12" fill="#D7141A"/><polygon points="0,0 18,12 0,24" fill="#11457E"/></svg>"##
+        }
+        "HU" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="8" fill="#CE2939"/><rect y="8" width="36" height="8" fill="#FFFFFF"/><rect y="16" width="36" height="8" fill="#477050"/></svg>"##
+        }
+        "RO" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="12" height="24" fill="#002B7F"/><rect x="12" width="12" height="24" fill="#FCD116"/><rect x="24" width="12" height="24" fill="#CE1126"/></svg>"##
+        }
+        "BG" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="8" fill="#FFFFFF"/><rect y="8" width="36" height="8" fill="#00966E"/><rect y="16" width="36" height="8" fill="#D62612"/></svg>"##
+        }
+        "MX" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="12" height="24" fill="#006847"/><rect x="12" width="12" height="24" fill="#FFFFFF"/><rect x="24" width="12" height="24" fill="#CE1126"/><circle cx="18" cy="12" r="2.3" fill="#8B5A2B"/></svg>"##
+        }
+        "CL" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="12" fill="#FFFFFF"/><rect y="12" width="36" height="12" fill="#D52B1E"/><rect width="12" height="12" fill="#0039A6"/><polygon points="6,3 6.8,5.3 9.2,5.3 7.2,6.7 8,9 6,7.6 4,9 4.8,6.7 2.8,5.3 5.2,5.3" fill="#FFFFFF"/></svg>"##
+        }
+        "CO" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="12" fill="#FCD116"/><rect y="12" width="36" height="6" fill="#003893"/><rect y="18" width="36" height="6" fill="#CE1126"/></svg>"##
+        }
+        "NZ" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#012169"/><rect width="16" height="11" fill="#012169"/><path d="M0,0 L16,11 M16,0 L0,11" fill="none" stroke="#FFFFFF" stroke-width="2"/><path d="M8,0 V11 M0,5.5 H16" fill="none" stroke="#FFFFFF" stroke-width="3.2"/><path d="M8,0 V11 M0,5.5 H16" fill="none" stroke="#C8102E" stroke-width="1.8"/><circle cx="26.5" cy="6.5" r="1.4" fill="#C8102E" stroke="#FFFFFF" stroke-width="0.6"/><circle cx="23.5" cy="11.5" r="1.4" fill="#C8102E" stroke="#FFFFFF" stroke-width="0.6"/><circle cx="30" cy="10.5" r="1.3" fill="#C8102E" stroke="#FFFFFF" stroke-width="0.6"/><circle cx="26.5" cy="18" r="1.6" fill="#C8102E" stroke="#FFFFFF" stroke-width="0.6"/></svg>"##
+        }
+        "ZA" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="12" fill="#E03C31"/><rect y="12" width="36" height="12" fill="#001489"/><polygon points="0,0 16,12 0,24" fill="#FFFFFF"/><rect y="8.5" width="36" height="7" fill="#FFFFFF"/><polygon points="0,2 14,12 0,22" fill="#007749"/><rect y="9.8" width="36" height="4.4" fill="#007749"/><polygon points="0,4.2 10.5,12 0,19.8" fill="#FFB81C"/><polygon points="0,6 8.2,12 0,18" fill="#111111"/></svg>"##
+        }
+        "NG" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="12" height="24" fill="#008751"/><rect x="12" width="12" height="24" fill="#FFFFFF"/><rect x="24" width="12" height="24" fill="#008751"/></svg>"##
+        }
+        "EG" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="8" fill="#CE1126"/><rect y="8" width="36" height="8" fill="#FFFFFF"/><rect y="16" width="36" height="8" fill="#111111"/><circle cx="18" cy="12" r="2.1" fill="#C09300"/></svg>"##
+        }
+        "MO" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#00785E"/><circle cx="18" cy="13.5" r="4.2" fill="#FFFFFF"/><circle cx="14.5" cy="14" r="2.5" fill="#FFFFFF"/><circle cx="21.5" cy="14" r="2.5" fill="#FFFFFF"/><rect x="11" y="17.5" width="14" height="1.4" fill="#FFFFFF"/><circle cx="18" cy="6.5" r="1.2" fill="#FFDE00"/><circle cx="14" cy="8" r="0.8" fill="#FFDE00"/><circle cx="22" cy="8" r="0.8" fill="#FFDE00"/></svg>"##
+        }
+        "IS" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#02529C"/><rect x="10" width="6" height="24" fill="#FFFFFF"/><rect y="9" width="36" height="6" fill="#FFFFFF"/><rect x="11.5" width="3" height="24" fill="#DC1E35"/><rect y="10.5" width="36" height="3" fill="#DC1E35"/></svg>"##
+        }
+        "EE" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="8" fill="#0072CE"/><rect y="8" width="36" height="8" fill="#111111"/><rect y="16" width="36" height="8" fill="#FFFFFF"/></svg>"##
+        }
+        "LV" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#9E3039"/><rect y="9.6" width="36" height="4.8" fill="#FFFFFF"/></svg>"##
+        }
+        "LT" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="8" fill="#FDB913"/><rect y="8" width="36" height="8" fill="#006A44"/><rect y="16" width="36" height="8" fill="#C1272D"/></svg>"##
+        }
+        "PE" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="12" height="24" fill="#D91023"/><rect x="12" width="12" height="24" fill="#FFFFFF"/><rect x="24" width="12" height="24" fill="#D91023"/></svg>"##
+        }
+        "SA" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#006C35"/><rect x="8" y="8" width="20" height="3" rx="1" fill="#FFFFFF"/><rect x="10" y="14.5" width="16" height="1.6" rx="0.8" fill="#FFFFFF"/></svg>"##
+        }
+        "BD" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#006A4E"/><circle cx="16" cy="12" r="5.5" fill="#F42A41"/></svg>"##
+        }
+        "PK" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#01411C"/><rect width="9" height="24" fill="#FFFFFF"/><circle cx="22" cy="12" r="5" fill="#FFFFFF"/><circle cx="23.8" cy="10.8" r="4.2" fill="#01411C"/><circle cx="25.5" cy="9.5" r="1.2" fill="#FFFFFF"/></svg>"##
+        }
+        "KZ" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#00AFCA"/><rect x="2.5" y="2" width="2.4" height="20" fill="#FEC50C"/><circle cx="19" cy="11.5" r="4" fill="#FEC50C"/><path d="M12,16.5 Q19,19.5 26,16.5" fill="none" stroke="#FEC50C" stroke-width="1.6"/></svg>"##
+        }
+        "QA" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#8A1538"/><polygon points="0,0 10,0 13,2 10,4 13,6 10,8 13,10 10,12 13,14 10,16 13,18 10,20 13,22 10,24 0,24" fill="#FFFFFF"/></svg>"##
+        }
         _ => return None,
     })
 }
@@ -258,4 +342,135 @@ pub fn country_flag_svg(theme: &HacTheme, country_code: &str, width: f32, height
                 .single_line(),
         )
         .a11y_hidden()
+}
+
+/// Segment produced by splitting a node/group title around Unicode Regional Indicator flag pairs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlagTextSegment<'a> {
+    Flag([char; 2]),
+    Text(&'a str),
+}
+
+fn regional_indicator_letter(ch: char) -> Option<char> {
+    let cp = ch as u32;
+    (0x1F1E6..=0x1F1FF)
+        .contains(&cp)
+        .then(|| (b'A' + (cp - 0x1F1E6) as u8) as char)
+}
+
+/// Splits `input` into text runs and Unicode Regional Indicator flag pairs (`🇭🇰`, `🇺🇸`, …).
+///
+/// Separator whitespace directly touching a flag pair is trimmed so flex `gap` renders crisp,
+/// uniform spacing between SVG flag icons and neighboring text. When `input` contains no valid
+/// regional indicator pairs, returns `[FlagTextSegment::Text(input)]`.
+pub fn parse_flag_text_segments(input: &str) -> Vec<FlagTextSegment<'_>> {
+    let mut out = Vec::new();
+    let mut iter = input.char_indices().peekable();
+    let mut text_start = 0usize;
+    let mut after_flag = false;
+
+    while let Some((idx, ch)) = iter.next() {
+        if let Some(a) = regional_indicator_letter(ch)
+            && let Some(&(next_idx, next_ch)) = iter.peek()
+            && let Some(b) = regional_indicator_letter(next_ch)
+        {
+            if idx > text_start {
+                let raw_seg = &input[text_start..idx];
+                let trimmed = if after_flag {
+                    raw_seg.trim()
+                } else {
+                    raw_seg.trim_end()
+                };
+                if !trimmed.is_empty() {
+                    out.push(FlagTextSegment::Text(trimmed));
+                }
+            }
+            iter.next();
+            out.push(FlagTextSegment::Flag([a, b]));
+            text_start = next_idx + next_ch.len_utf8();
+            after_flag = true;
+        }
+    }
+
+    if out.is_empty() {
+        out.push(FlagTextSegment::Text(input));
+    } else if text_start < input.len() {
+        let tail = input[text_start..].trim_start();
+        if !tail.is_empty() {
+            out.push(FlagTextSegment::Text(tail));
+        }
+    }
+    out
+}
+
+/// Strips a leading Regional Indicator flag emoji when it matches `country_code` (for layouts
+/// like Focus Dashboard that already place a larger [`country_flag_svg`] beside the title).
+pub fn strip_matching_leading_flag<'a>(input: &'a str, country_code: &str) -> &'a str {
+    let Some(target) = normalize_country_code(country_code) else {
+        return input;
+    };
+    let trimmed = input.trim_start();
+    let mut chars = trimmed.char_indices();
+    let Some((_, c1)) = chars.next() else {
+        return input;
+    };
+    let Some((i2, c2)) = chars.next() else {
+        return input;
+    };
+    let (Some(a), Some(b)) = (regional_indicator_letter(c1), regional_indicator_letter(c2)) else {
+        return input;
+    };
+    let normalized = if [a, b] == ['U', 'K'] {
+        ['G', 'B']
+    } else {
+        [a, b]
+    };
+    if normalized != target {
+        return input;
+    }
+    trimmed[i2 + c2.len_utf8()..].trim_start()
+}
+
+/// Renders an inline single-line title replacing any Unicode Regional Indicator flag emoji pairs
+/// (`🇨🇦`, `🇭🇰`, `🇯🇵`, `🇸🇬`, `🇺🇸`, …) with crisp multi-color [`country_flag_svg`] icons.
+///
+/// Plain titles use one truncated text element without an extra layout container.
+pub fn flag_text_inline(
+    theme: &HacTheme,
+    raw: &str,
+    font: TextStyle,
+    color: Color,
+    flag_w: f32,
+    flag_h: f32,
+) -> El {
+    if !raw
+        .chars()
+        .any(|ch| regional_indicator_letter(ch).is_some())
+    {
+        return text(raw.to_owned()).font(font).color(color).truncate();
+    }
+    let gap = if flag_w <= 16.0 { 5.0 } else { 6.0 };
+    let mut line = row()
+        .center_y()
+        .gap(gap)
+        .max_w_full()
+        .min_w(0.0)
+        .shrink()
+        .clip_rounded(0.0);
+    for seg in parse_flag_text_segments(raw) {
+        match seg {
+            FlagTextSegment::Flag([a, b]) => {
+                let mut code = [0u8; 2];
+                code[0] = a as u8;
+                code[1] = b as u8;
+                let code_str = std::str::from_utf8(&code).unwrap_or("IP");
+                line = line.child(country_flag_svg(theme, code_str, flag_w, flag_h));
+            }
+            FlagTextSegment::Text(slice) => {
+                // A flag may occur anywhere, so every text run must share the available width.
+                line = line.child(text(slice.to_owned()).font(font).color(color).truncate());
+            }
+        }
+    }
+    line
 }

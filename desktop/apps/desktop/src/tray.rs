@@ -731,7 +731,28 @@ mod tests {
 
         // Copy proxy command and unauthorized tags stay concise.
         assert!(titles.iter().any(|t| t == "复制代理命令"));
-        assert!(titles.iter().any(|t| t == "透明代理 (未授权)"));
+        // Linux eBPF can be available independently of TUN authorization.
+        let expected = if cfg!(windows) {
+            "透明代理 (未授权)"
+        } else {
+            "透明代理"
+        };
+        assert!(titles.iter().any(|t| t == expected));
+        let unavailable = TraySnapshot {
+            win_bridge_available: false,
+            tun_ready: true,
+            ..snap
+        };
+        let expected = if cfg!(windows) {
+            "透明代理 (后端不可用)"
+        } else {
+            "透明代理 (未授权)"
+        };
+        assert!(
+            build_tray_menu(&unavailable)
+                .iter()
+                .any(|item| { matches!(item, TrayItem::Check { label, .. } if label == expected) })
+        );
         assert!(titles.iter().any(|t| t == "TUN 模式 (未授权)"));
 
         // Long node names inside submenu are truncated to <= 22 chars with '…' + latency.

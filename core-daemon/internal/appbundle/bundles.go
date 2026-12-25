@@ -4,7 +4,9 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -34,7 +36,7 @@ var catalog = []bundleSpec{
 		Name:           "Antigravity",
 		Category:       "ai_ide",
 		WinProcesses:   []string{"Antigravity.exe", "language_server.exe", "language_server_windows_x64.exe", "language_server_windows_arm64.exe", "agy.exe", "antigravity-cli.exe"},
-		WinDirKeywords: []string{"antigravity"},
+		WinDirKeywords: []string{`\antigravity\`},
 		WinRelHomeDirs: []string{
 			`AppData\Local\Programs\Antigravity`,
 			`.antigravity`,
@@ -42,7 +44,7 @@ var catalog = []bundleSpec{
 		},
 		LinuxProcesses:   []string{"antigravity", "language_server", "language_server_linux_x64", "language_server_linux_arm64", "agy", "antigravity-cli"},
 		LinuxDesktopIDs:  []string{"antigravity"},
-		LinuxDirKeywords: []string{"antigravity"},
+		LinuxDirKeywords: []string{`/antigravity/`},
 		LinuxRelHomeDirs: []string{".antigravity", ".gemini/antigravity"},
 	},
 	{
@@ -50,11 +52,11 @@ var catalog = []bundleSpec{
 		Name:             "Cursor",
 		Category:         "ai_ide",
 		WinProcesses:     []string{"Cursor.exe", "cursor-tunnel.exe"},
-		WinDirKeywords:   []string{`\cursor\`, `cursor.exe`},
+		WinDirKeywords:   []string{`\cursor\`},
 		WinRelHomeDirs:   []string{`AppData\Local\Programs\cursor`},
 		LinuxProcesses:   []string{"cursor", "cursor-tunnel"},
 		LinuxDesktopIDs:  []string{"cursor"},
-		LinuxDirKeywords: []string{"/cursor"},
+		LinuxDirKeywords: []string{"/cursor/"},
 		LinuxRelHomeDirs: []string{".cursor"},
 	},
 	{
@@ -62,7 +64,7 @@ var catalog = []bundleSpec{
 		Name:             "VS Code",
 		Category:         "ai_ide",
 		WinProcesses:     []string{"Code.exe", "code-tunnel.exe", "cloudcode_cli.exe"},
-		WinDirKeywords:   []string{"microsoft vs code", `code.exe`, `cloud-code`},
+		WinDirKeywords:   []string{`\microsoft vs code\`, `\microsoft vs code insiders\`, `\cloud-code\`},
 		WinRelHomeDirs:   []string{`AppData\Local\Programs\Microsoft VS Code`, `AppData\Local\cloud-code`},
 		LinuxProcesses:   []string{"code", "code-insiders", "code-tunnel", "cloudcode_cli"},
 		LinuxDesktopIDs:  []string{"code", "code-insiders", "com.visualstudio.code"},
@@ -74,11 +76,11 @@ var catalog = []bundleSpec{
 		Name:             "Windsurf",
 		Category:         "ai_ide",
 		WinProcesses:     []string{"Windsurf.exe"},
-		WinDirKeywords:   []string{"windsurf"},
+		WinDirKeywords:   []string{`\windsurf\`},
 		WinRelHomeDirs:   []string{`AppData\Local\Programs\Windsurf`, `.codeium`},
 		LinuxProcesses:   []string{"windsurf"},
 		LinuxDesktopIDs:  []string{"windsurf"},
-		LinuxDirKeywords: []string{"windsurf"},
+		LinuxDirKeywords: []string{`/windsurf/`},
 		LinuxRelHomeDirs: []string{".codeium", ".windsurf"},
 	},
 	{
@@ -86,22 +88,22 @@ var catalog = []bundleSpec{
 		Name:             "Trae",
 		Category:         "ai_ide",
 		WinProcesses:     []string{"Trae.exe"},
-		WinDirKeywords:   []string{`\trae\`, `trae.exe`},
+		WinDirKeywords:   []string{`\trae\`},
 		WinRelHomeDirs:   []string{`AppData\Local\Programs\Trae`},
 		LinuxProcesses:   []string{"trae"},
 		LinuxDesktopIDs:  []string{"trae"},
-		LinuxDirKeywords: []string{"/trae"},
+		LinuxDirKeywords: []string{"/trae/"},
 	},
 	{
 		ID:               "codex_claude",
 		Name:             "Codex / Claude / Gemini CLI",
 		Category:         "ai_ide",
 		WinProcesses:     []string{"codex.exe", "claude.exe", "gemini.exe", "opencode.exe"},
-		WinDirKeywords:   []string{"codex", "claude"},
+		WinDirKeywords:   []string{`\claude\`, `\claude-desktop\`, `\anthropicclaude\`, `\codex\`},
 		WinRelHomeDirs:   []string{`AppData\Local\Programs\claude-desktop`, `AppData\Local\AnthropicClaude`},
 		LinuxProcesses:   []string{"codex", "claude", "gemini", "opencode"},
 		LinuxDesktopIDs:  []string{"claude-desktop", "opencode"},
-		LinuxDirKeywords: []string{"claude-desktop", "opencode"},
+		LinuxDirKeywords: []string{"/claude-desktop/", "/opencode/"},
 		CLIProbeNames:    []string{"codex", "claude", "gemini", "opencode"},
 	},
 	{
@@ -173,18 +175,18 @@ var catalog = []bundleSpec{
 		Name:             "Telegram",
 		Category:         "chat_media",
 		WinProcesses:     []string{"Telegram.exe"},
-		WinDirKeywords:   []string{"telegram"},
+		WinDirKeywords:   []string{`\telegram desktop\`, `\telegram\`},
 		WinRelHomeDirs:   []string{`AppData\Roaming\Telegram Desktop`},
 		LinuxProcesses:   []string{"telegram-desktop", "Telegram"},
 		LinuxDesktopIDs:  []string{"org.telegram.desktop", "telegramdesktop"},
-		LinuxDirKeywords: []string{"telegram"},
+		LinuxDirKeywords: []string{`/telegram/`, `/telegram-desktop/`},
 	},
 	{
 		ID:               "discord",
 		Name:             "Discord",
 		Category:         "chat_media",
 		WinProcesses:     []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"},
-		WinDirKeywords:   []string{`\discord`},
+		WinDirKeywords:   []string{`\discord\`, `\discordptb\`, `\discordcanary\`},
 		WinRelHomeDirs:   []string{`AppData\Local\Discord`},
 		LinuxProcesses:   []string{"Discord", "DiscordPTB", "DiscordCanary", "discord"},
 		LinuxDesktopIDs:  []string{"discord", "com.discordapp.Discord"},
@@ -395,7 +397,10 @@ func ExpandBundlesToEntries(dataDir string, bundleIDs []string, installed []mode
 		if pat == "" {
 			return
 		}
-		key := string(mode) + ":" + strings.ToLower(pat)
+		key := string(mode) + ":" + pat
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
 		if seen[key] {
 			return
 		}
@@ -464,43 +469,130 @@ func CombineScopeEntries(dataDir string, bundleIDs []string, manualEntries []mod
 	return combined
 }
 
+// Process names belong to the exact basename matcher. Directory keywords
+// with separators describe path segments, never executable name fragments.
+func winAppMatchesKeyword(app model.InstalledAppInfo, kw string) bool {
+	kw = strings.ToLower(strings.TrimSpace(kw))
+	if kw == "" {
+		return false
+	}
+	if strings.Contains(kw, `\`) {
+		dir := app.InstallDir
+		if dir == "" {
+			dir = path.Dir(strings.ReplaceAll(app.ExecPath, `\`, "/"))
+		}
+		segment := strings.Trim(strings.ReplaceAll(kw, `\`, "/"), "/")
+		return strings.Contains("/"+bundlePathKey("windows", dir)+"/", "/"+segment+"/")
+	}
+	return strings.Contains(strings.ToLower(app.Name+" "+app.InstallDir+" "+app.ExecPath), kw)
+}
+
+var linuxVersionSuffix = regexp.MustCompile(`^-v?[0-9]+(\.[0-9]+)*$`)
+
+func linuxAppMatchesKeyword(app model.InstalledAppInfo, kw string) bool {
+	kw = strings.ToLower(strings.TrimSpace(kw))
+	if kw == "" {
+		return false
+	}
+	if strings.HasPrefix(kw, "/") {
+		parent, name := path.Split(strings.TrimSuffix(kw, "/"))
+		dir := app.InstallDir
+		if dir == "" {
+			dir = path.Dir(app.ExecPath)
+		}
+		dir = strings.ToLower(dir)
+		// A full path hint such as /usr/share/code must not pick up /usr/share/codex.
+		if parent != "/" {
+			rest, ok := strings.CutPrefix(dir, parent)
+			if !ok {
+				return false
+			}
+			dir, _, _ = strings.Cut(rest, "/")
+		}
+		// Match Cursor or Cursor-2.0, but not CursorHelper or Cursor-2.0-tools.
+		for part := range strings.SplitSeq(dir, "/") {
+			if suffix, ok := strings.CutPrefix(part, name); ok && (suffix == "" || linuxVersionSuffix.MatchString(suffix)) {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(strings.ToLower(app.ExecPath+" "+app.InstallDir+" "+app.Name+" "+app.BundleID), kw)
+}
+
+func winExecBase(execPath string) string {
+	return path.Base(bundlePathKey("windows", strings.TrimSpace(execPath)))
+}
+
+// The comparison key follows the target OS even in cross-platform tests.
+// Retain the original paths for display and for routing.
+func bundlePathKey(goos, p string) string {
+	if goos == "windows" {
+		p = strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+	}
+	return path.Clean(p)
+}
+
 func detectBundle(spec bundleSpec, userHome string, installed []model.InstalledAppInfo) (paths []string, cliFound bool, icon string) {
+	return detectBundleForOS(runtime.GOOS, spec, userHome, installed)
+}
+
+func detectBundleForOS(goos string, spec bundleSpec, userHome string, installed []model.InstalledAppInfo) (paths []string, cliFound bool, icon string) {
 	seen := make(map[string]bool)
 	addPath := func(p string) {
-		p = filepath.Clean(strings.TrimSpace(p))
+		p = strings.TrimSpace(p)
+		if goos == "linux" {
+			p = path.Clean(p)
+		} else {
+			p = filepath.Clean(p)
+		}
 		if p == "" || p == "." || isBroadSystemDir(p, userHome) {
 			return
 		}
-		low := strings.ToLower(p)
-		if seen[low] {
+		key := bundlePathKey(goos, p)
+		if seen[key] {
 			return
 		}
-		seen[low] = true
+		seen[key] = true
 		paths = append(paths, p)
 	}
+	iconRank := 0
+	considerIcon := func(rank int, candidate string) {
+		if candidate == "" || rank <= iconRank {
+			return
+		}
+		icon = candidate
+		iconRank = rank
+	}
 
-	if runtime.GOOS == "windows" {
+	if goos == "windows" {
+		primaryProc := ""
 		procSet := make(map[string]bool, len(spec.WinProcesses))
-		for _, p := range spec.WinProcesses {
-			procSet[strings.ToLower(p)] = true
+		for i, p := range spec.WinProcesses {
+			low := strings.ToLower(p)
+			if i == 0 {
+				primaryProc = low
+			}
+			procSet[low] = true
 		}
 		for _, app := range installed {
-			base := strings.ToLower(filepath.Base(app.ExecPath))
-			fullLow := strings.ToLower(app.ExecPath + " " + app.InstallDir + " " + app.Name)
-			matched := procSet[base]
-			if !matched {
+			base := winExecBase(app.ExecPath)
+			matchRank := 0
+			if base != "" && base == primaryProc {
+				matchRank = 3
+			} else if base != "" && procSet[base] {
+				matchRank = 2
+			} else {
 				for _, kw := range spec.WinDirKeywords {
-					if strings.Contains(fullLow, strings.ToLower(kw)) {
-						matched = true
+					if winAppMatchesKeyword(app, kw) {
+						matchRank = 1
 						break
 					}
 				}
 			}
-			if matched {
+			if matchRank > 0 {
 				addPath(app.InstallDir)
-				if icon == "" && app.IconData != "" {
-					icon = app.IconData
-				}
+				considerIcon(matchRank, app.IconData)
 			}
 		}
 		if userHome != "" {
@@ -511,37 +603,48 @@ func detectBundle(spec bundleSpec, userHome string, installed []model.InstalledA
 				}
 			}
 		}
-	} else if runtime.GOOS == "linux" {
+	} else if goos == "linux" {
+		primaryProc := ""
 		procSet := make(map[string]bool, len(spec.LinuxProcesses))
-		for _, p := range spec.LinuxProcesses {
-			procSet[strings.ToLower(p)] = true
+		for i, p := range spec.LinuxProcesses {
+			low := strings.ToLower(p)
+			if i == 0 {
+				primaryProc = low
+			}
+			procSet[low] = true
 		}
+		primaryDesktop := ""
 		desktopSet := make(map[string]bool, len(spec.LinuxDesktopIDs))
-		for _, id := range spec.LinuxDesktopIDs {
-			desktopSet[strings.ToLower(id)] = true
+		for i, id := range spec.LinuxDesktopIDs {
+			low := strings.ToLower(id)
+			if i == 0 {
+				primaryDesktop = low
+			}
+			desktopSet[low] = true
 		}
 		for _, app := range installed {
-			base := strings.ToLower(filepath.Base(app.ExecPath))
+			base := strings.ToLower(path.Base(app.ExecPath))
 			bundleLow := strings.ToLower(strings.TrimSuffix(app.BundleID, ".desktop"))
-			fullLow := strings.ToLower(app.ExecPath + " " + app.InstallDir + " " + app.Name + " " + app.BundleID)
-			matched := procSet[base] || desktopSet[bundleLow]
-			if !matched {
+			matchRank := 0
+			if (primaryProc != "" && base == primaryProc) || (primaryDesktop != "" && bundleLow == primaryDesktop) {
+				matchRank = 3
+			} else if procSet[base] || desktopSet[bundleLow] {
+				matchRank = 2
+			} else {
 				for _, kw := range spec.LinuxDirKeywords {
-					if strings.Contains(fullLow, strings.ToLower(kw)) {
-						matched = true
+					if linuxAppMatchesKeyword(app, kw) {
+						matchRank = 1
 						break
 					}
 				}
 			}
-			if matched {
+			if matchRank > 0 {
 				if app.InstallDir != "" && !isBroadSystemDir(app.InstallDir, userHome) {
 					addPath(app.InstallDir)
 				} else if app.ExecPath != "" {
 					addPath(app.ExecPath)
 				}
-				if icon == "" && app.IconData != "" {
-					icon = app.IconData
-				}
+				considerIcon(matchRank, app.IconData)
 			}
 		}
 		if userHome != "" {
@@ -560,27 +663,27 @@ func detectBundle(spec bundleSpec, userHome string, installed []model.InstalledA
 			break
 		}
 	}
-	return pruneRedundantSubdirs(paths), cliFound, icon
+	return pruneRedundantSubdirs(goos, paths), cliFound, icon
 }
 
 // pruneRedundantSubdirs drops subdirectories already covered by a parent entry in the same bundle
 // (for example, individual Steam games inside C:\Program Files\Steam\steamapps\common\ when C:\Program Files\Steam is present).
-func pruneRedundantSubdirs(paths []string) []string {
+func pruneRedundantSubdirs(goos string, paths []string) []string {
 	if len(paths) <= 1 {
 		return paths
 	}
-	lows := make([]string, len(paths))
+	keys := make([]string, len(paths))
 	for i, p := range paths {
-		lows[i] = strings.ToLower(strings.TrimRight(filepath.Clean(p), `\/`))
+		keys[i] = bundlePathKey(goos, p)
 	}
 	out := make([]string, 0, len(paths))
 	for i, p := range paths {
 		covered := false
-		for j, other := range lows {
-			if i == j || len(other) >= len(lows[i]) {
+		for j, other := range keys {
+			if i == j || len(other) >= len(keys[i]) {
 				continue
 			}
-			if strings.HasPrefix(lows[i], other+string(filepath.Separator)) {
+			if strings.HasPrefix(keys[i], other+"/") {
 				covered = true
 				break
 			}

@@ -12,11 +12,11 @@ use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant,
     PrismSelectOption, PrismSettingRowSpec, ResolvedLocale, SegmentOption, TextFieldSpec,
-    ToastTone, UiStrings, chip_row, empty_state, filter_chip, format_bytes, hac_icon,
-    inline_alert_banner, labeled_text_input, labeled_textarea, prism_checkbox, prism_group_label,
-    prism_modal_form_group, prism_pill_button, prism_ring_spinner_paced, prism_segmented_control,
-    prism_segmented_control_inset, prism_select, prism_setting_row, prism_switch_row,
-    prism_top_icon_button, protocol_short_tag, search_pill, tiny_tag_pill,
+    ToastTone, UiStrings, chip_row, empty_state, filter_chip, flag_text_inline, format_bytes,
+    hac_icon, inline_alert_banner, labeled_text_input, labeled_textarea, prism_checkbox,
+    prism_group_label, prism_modal_form_group, prism_pill_button, prism_ring_spinner_paced,
+    prism_segmented_control, prism_segmented_control_inset, prism_select, prism_setting_row,
+    prism_switch_row, prism_top_icon_button, protocol_short_tag, search_pill, tiny_tag_pill,
 };
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
@@ -40,9 +40,9 @@ fn is_valid_ruleset_tag(tag: &str) -> bool {
     if !first.is_ascii_alphanumeric() {
         return false;
     }
-    bytes.iter().all(|&b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'!' | b'@')
-    })
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'!' | b'@'))
 }
 
 fn split_non_empty_lines(raw: &str) -> Vec<String> {
@@ -592,12 +592,14 @@ pub(super) fn view_overrides_modal(
                                     .shrink()
                                     .min_w(0.0)
                                     .gap(2.0)
-                                    .child(
-                                        text(item.target_group_tag.clone())
-                                            .font(theme.ty.row_title_medium)
-                                            .color(t.text)
-                                            .truncate(),
-                                    )
+                                    .child(flag_text_inline(
+                                        theme,
+                                        &item.target_group_tag,
+                                        theme.ty.row_title_medium,
+                                        t.text,
+                                        18.0,
+                                        12.0,
+                                    ))
                                     .child(
                                         text(count_str).font(theme.ty.caption).color(t.text_muted),
                                     ),
@@ -1025,16 +1027,23 @@ where
 {
     let t = &theme.tokens;
     let chk_key = format!("{key}-chk");
-    let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
-        text(title.clone())
-            .font(if checked {
+    let mut text_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(flag_text_inline(
+            theme,
+            &title,
+            if checked {
                 theme.ty.row_title_medium
             } else {
                 theme.ty.row_title
-            })
-            .color(if checked { t.primary } else { t.text })
-            .truncate(),
-    );
+            },
+            if checked { t.primary } else { t.text },
+            18.0,
+            12.0,
+        ));
     if let Some(sub) = subtitle
         && !sub.trim().is_empty()
     {

@@ -40,7 +40,10 @@ pub use editors::{
     prism_select, prism_select_on_block, prism_toolbar, search_bar, search_pill, segmented_control,
     table_data_row, table_data_row_static, table_header_row,
 };
-pub use flags::{SUPPORTED_FLAG_CODES, country_flag_svg, flag_svg_markup, is_supported_flag};
+pub use flags::{
+    FlagTextSegment, SUPPORTED_FLAG_CODES, country_flag_svg, flag_svg_markup, flag_text_inline,
+    is_supported_flag, parse_flag_text_segments, strip_matching_leading_flag,
+};
 pub use format::{
     LatencyLevel, country_code_to_flag_emoji, format_bytes, format_bytes_f64, format_country_code,
     format_duration_ms, format_latency_ms, format_speed, format_speed_f64, format_timestamp_date,
@@ -1016,10 +1019,48 @@ mod tests {
             assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         }
 
-        // 4. All 32 country vector flags + UK->GB alias.
-        assert_eq!(SUPPORTED_FLAG_CODES.len(), 32);
+        // 4. All 62 country vector flags + UK->GB alias + inline flag text parsing.
+        assert_eq!(SUPPORTED_FLAG_CODES.len(), 62);
         assert!(is_supported_flag("UK"));
+        assert!(is_supported_flag("AR"));
         assert!(!is_supported_flag("ZZ"));
+        assert_eq!(
+            parse_flag_text_segments("🇭🇰 香港 01 [S]"),
+            vec![
+                FlagTextSegment::Flag(['H', 'K']),
+                FlagTextSegment::Text("香港 01 [S]"),
+            ]
+        );
+        assert_eq!(
+            parse_flag_text_segments("[专线] 🇯🇵 东京 01"),
+            vec![
+                FlagTextSegment::Text("[专线]"),
+                FlagTextSegment::Flag(['J', 'P']),
+                FlagTextSegment::Text("东京 01"),
+            ]
+        );
+        assert_eq!(
+            parse_flag_text_segments("🇨🇳→🇭🇰 广港"),
+            vec![
+                FlagTextSegment::Flag(['C', 'N']),
+                FlagTextSegment::Text("→"),
+                FlagTextSegment::Flag(['H', 'K']),
+                FlagTextSegment::Text("广港"),
+            ]
+        );
+        assert_eq!(
+            parse_flag_text_segments("[Node] Direct 01"),
+            vec![FlagTextSegment::Text("[Node] Direct 01")]
+        );
+        assert_eq!(
+            strip_matching_leading_flag("🇭🇰 香港 01 [S]", "HK"),
+            "香港 01 [S]"
+        );
+        assert_eq!(
+            strip_matching_leading_flag("🇭🇰 香港 01 [S]", "SG"),
+            "🇭🇰 香港 01 [S]"
+        );
+        assert_eq!(strip_matching_leading_flag("🇭🇰", "HK"), "");
         for code in SUPPORTED_FLAG_CODES.iter().copied().chain(["UK"]) {
             let svg = flag_svg_markup(code).expect("supported flag markup");
             let (w, h, rgba) = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(36))
@@ -1030,6 +1071,79 @@ mod tests {
             );
             assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         }
+
+        // Inline flag + truncated long title must stay inside constrained col & row containers
+        // without squishing the flag or overflowing trailing controls, under pure CPU.
+        let flag_view = |_s: &(), _cx: &mut Cx<()>| {
+            let th = HacTheme::from_resolved(ResolvedAppearance::Dark, PaletteId::Blue);
+            col()
+                .key("flag-inline-stage")
+                .w_full()
+                .h_full()
+                .gap(8.0)
+                .child(
+                    col().key("flag-inline-col-box").w(140.0).child(
+                        flag_text_inline(
+                            &th,
+                            "🇺🇸 美国洛杉矶超高速专线节点-01-SuperLongName",
+                            th.ty.row_title,
+                            th.tokens.text,
+                            18.0,
+                            12.0,
+                        )
+                        .key("flag-inline-col-row"),
+                    ),
+                )
+                .child(
+                    rune::row()
+                        .key("flag-inline-row-box")
+                        .w(140.0)
+                        .center_y()
+                        .justify_between()
+                        .gap(6.0)
+                        .child(
+                            flag_text_inline(
+                                &th,
+                                "🇺🇸 美国洛杉矶超高速专线节点-01-SuperLongName",
+                                th.ty.row_title,
+                                th.tokens.text,
+                                18.0,
+                                12.0,
+                            )
+                            .key("flag-inline-row-item")
+                            .grow(1.0),
+                        )
+                        .child(rune::el().key("flag-inline-trailing").size(24.0, 24.0)),
+                )
+        };
+        let mut flag_rt = Runtime::new((), flag_view, (240.0, 120.0), Env::new(false, 1.0));
+        flag_rt.frame(0.0);
+        let elems = flag_rt.elements();
+        let col_row_rect = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("flag-inline-col-row"))
+            .expect("flag-inline-col-row")
+            .rect;
+        assert!(
+            col_row_rect[2] <= 140.5,
+            "flag_text_inline inside col(140) must truncate within 140pt, got width {}",
+            col_row_rect[2]
+        );
+        let trailing_rect = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("flag-inline-trailing"))
+            .expect("flag-inline-trailing")
+            .rect;
+        assert!(
+            trailing_rect[0] + trailing_rect[2] <= 140.5,
+            "trailing 24pt button must stay within 140pt row, got {trailing_rect:?}"
+        );
+        let flag_png = flag_rt
+            .capture_subtree_pixels("flag-inline-stage")
+            .expect("flag_text_inline must render under CpuFirst::Only")
+            .to_png()
+            .expect("PNG encode");
+        assert!(flag_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // 5. All 25 panoramic landmark scenes in Light & Dark.
         assert_eq!(SUPPORTED_LANDMARK_CODES.len(), 25);
@@ -1464,6 +1578,74 @@ mod tests {
     }
 
     #[test]
+    fn inline_flag_runs_fit_before_the_next_control() {
+        let view = |name: &String, _: &mut Cx<String>| {
+            let theme = HacTheme::from_resolved(ResolvedAppearance::Dark, PaletteId::Blue);
+            rune::row()
+                .w(180.0)
+                .center_y()
+                .gap(6.0)
+                .child(
+                    flag_text_inline(
+                        &theme,
+                        name,
+                        theme.ty.row_title,
+                        theme.tokens.text,
+                        18.0,
+                        12.0,
+                    )
+                    .grow(1.0),
+                )
+                .child(rune::el().key("next-control").size(24.0, 24.0))
+        };
+        let long = "Very-long-node-name".repeat(4);
+        for name in [
+            format!("{long} 🇲🇽 Tokyo"),
+            format!("{long} 🇭🇰 {long} 🇸🇬 end"),
+            format!("{long} 🇲🇽"),
+            format!("🇦🇷 {long} 🇩🇪 {long}"),
+        ] {
+            let mut rt = Runtime::new(name, view, (180.0, 60.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let control = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("next-control"))
+                .unwrap()
+                .rect;
+            assert!(control[0] + control[2] <= 180.5 && control[2] >= 23.5);
+            let mut runs = 0;
+            for el in elements.iter().filter(|e| e.text.is_some()) {
+                let [x, _, w, _] = el.rect;
+                assert!(
+                    x + w <= control[0] + 0.5,
+                    "text overlaps control: {:?} {control:?}",
+                    el.rect
+                );
+                runs += 1;
+            }
+            assert!(runs > 0);
+        }
+    }
+
+    #[test]
+    fn inline_flag_artwork_and_country_inference_agree() {
+        for &code in SUPPORTED_FLAG_CODES {
+            let flag = country_code_to_flag_emoji(code);
+            assert_eq!(
+                infer_country_code_from_node_name(&format!("route {flag} Tokyo")),
+                Some(code)
+            );
+            assert_eq!(strip_matching_leading_flag(&flag, code), "");
+        }
+        assert_eq!(infer_country_code_from_node_name("🇺🇰 01"), Some("GB"));
+        assert_eq!(infer_country_code_from_node_name("🇿🇿 🇲🇽 01"), Some("MX"));
+        assert_eq!(strip_matching_leading_flag(" 🇬🇧 01", "UK"), "01");
+        assert_eq!(strip_matching_leading_flag("🇺🇰", "GB"), "");
+        assert_eq!(strip_matching_leading_flag("🇯🇵", "GB"), "🇯🇵");
+    }
+
+    #[test]
     fn prism_help_look_popover_menu_and_select_pass_cpu_first_only_gate() {
         #[derive(Default)]
         struct PopoverDemo {
@@ -1479,7 +1661,7 @@ mod tests {
             let opts = [
                 PrismSelectOption::new("default", "默认排序"),
                 PrismSelectOption::new("latency", "按延迟排序"),
-                PrismSelectOption::new("name", "按名称排序"),
+                PrismSelectOption::new("name", "🇲🇽 按名称排序"),
             ];
             let select = prism_select(
                 &theme,
@@ -1568,11 +1750,26 @@ mod tests {
             .expect("PNG encode");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
+        let menu = rt.elements();
+        assert!(
+            menu.iter()
+                .any(|el| el.key.as_deref() == Some("demo-sort-opt-2")
+                    && el.label.as_deref() == Some("🇲🇽 按名称排序"))
+        );
+        assert!(
+            menu.iter()
+                .any(|el| el.text.as_deref() == Some("按名称排序"))
+        );
         let (ox, oy) = rt.find("demo-sort-opt-2").expect("sort option 2");
         rt.pointer_down(ox, oy);
         rt.pointer_up(ox, oy);
         rt.frame(0.05);
         assert_eq!(rt.state.sort, "name");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("按名称排序"))
+        );
         assert!(rt.state.open.is_none());
 
         let (mx, my) = rt.find("demo-more").expect("more button");

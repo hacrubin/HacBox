@@ -562,18 +562,23 @@ mod tests {
 
     #[test]
     fn resolves_windows_paths() {
+        // Forward slashes are valid on Windows and preserve path components on Unix hosts.
         let paths = resolve_windows_paths(
-            Some(Path::new(r"C:\Users\alice\AppData\Roaming")),
-            PathBuf::from(r"C:\Program Files\HacBox\HacBox.exe"),
+            Some(Path::new("C:/Users/alice/AppData/Roaming")),
+            PathBuf::from("C:/Program Files/HacBox/HacBox.exe"),
             true,
         );
         assert_eq!(
             paths.data_dir,
-            PathBuf::from(r"C:\Users\alice\AppData\Roaming\HacBox")
+            Path::new("C:/Users/alice/AppData/Roaming/HacBox")
         );
         assert_eq!(
             paths.updates_dir,
-            PathBuf::from(r"C:\Users\alice\AppData\Roaming\HacBox\updates")
+            Path::new("C:/Users/alice/AppData/Roaming/HacBox/updates")
+        );
+        assert_eq!(
+            paths.ruleset_dir,
+            Path::new("C:/Program Files/HacBox/resources/rulesets")
         );
     }
 

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use hacbox_core_client::{OutboundGroupSnapshot, PolicyGroup, ProxyProfile};
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem, UiStrings,
-    empty_state, format_latency_ms, hac_icon, latency_colors, prism_pill_button,
+    empty_state, flag_text_inline, format_latency_ms, hac_icon, latency_colors, prism_pill_button,
     prism_popover_menu, prism_ring_spinner_paced, prism_sticky_page_for, protocol_short_tag,
     status_dot,
 };
@@ -271,16 +271,20 @@ fn build_candidate_card(
             .child(status_dot(t.primary, 6.0).key(format!("pg-selected-{group_tag}-{member_tag}")));
     }
     title_left = title_left.child(
-        text(title_text)
-            .key(format!("pg-title-{group_tag}-{member_tag}"))
-            .font(if active && !is_direct_mode {
+        flag_text_inline(
+            theme,
+            &title_text,
+            if active && !is_direct_mode {
                 theme.ty.row_title_medium
             } else {
                 theme.ty.row_title
-            })
-            .color(fg)
-            .truncate()
-            .grow(1.0),
+            },
+            fg,
+            18.0,
+            12.0,
+        )
+        .key(format!("pg-title-{group_tag}-{member_tag}"))
+        .grow(1.0),
     );
 
     let mut row_top = row()
@@ -494,6 +498,7 @@ fn build_header(
         _ => t.primary,
     };
 
+    let group_label = display_group_name(tag, strip_emojis);
     let mut header_left = row()
         .grow(1.0)
         .shrink()
@@ -502,21 +507,29 @@ fn build_header(
         .gap(8.0)
         .child(status_dot(dot_color, 7.0).key(format!("pg-status-{tag}")))
         .child(
-            text(display_group_name(tag, strip_emojis))
-                .key(format!("pg-name-{tag}"))
-                .font(theme.ty.row_title_medium)
-                .color(t.text)
-                .single_line(),
+            flag_text_inline(
+                theme,
+                &group_label,
+                theme.ty.row_title_medium,
+                t.text,
+                18.0,
+                12.0,
+            )
+            .key(format!("pg-name-{tag}")),
         );
 
     if !chain_text.is_empty() {
         header_left = header_left.child(
-            text(chain_text)
-                .key(format!("pg-chain-{tag}"))
-                .font(theme.ty.caption)
-                .color(t.text_muted)
-                .truncate()
-                .shrink(),
+            flag_text_inline(
+                theme,
+                &chain_text,
+                theme.ty.caption,
+                t.text_muted,
+                15.0,
+                10.0,
+            )
+            .key(format!("pg-chain-{tag}"))
+            .shrink(),
         );
     }
 

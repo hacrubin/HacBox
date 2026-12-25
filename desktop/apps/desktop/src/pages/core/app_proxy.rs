@@ -626,20 +626,26 @@ fn mount_bundle_hover_card(
 
     // 2. Matched process hints as wrapped mono pills
     if !b.process_hints.is_empty() {
-        let mut chips = row().w_full().flex_wrap().gap(4.0);
+        let mut chips = row().w_full().min_w(0.0).flex_wrap().gap(4.0);
         for proc_name in &b.process_hints {
             chips = chips.child(
-                el().px(6.0).py(2.0).radius(6.0).fill(t.block).child(
-                    text(proc_name.clone())
-                        .font(theme.ty.mono_sm)
-                        .color(t.text)
-                        .single_line(),
-                ),
+                el().px(6.0)
+                    .py(2.0)
+                    .max_w(292.0)
+                    .radius(6.0)
+                    .fill(t.block)
+                    .child(
+                        text(proc_name.clone())
+                            .font(theme.ty.mono_sm)
+                            .color(t.text)
+                            .truncate(),
+                    ),
             );
         }
         sections.push(
             col()
                 .w_full()
+                .min_w(0.0)
                 .gap(4.0)
                 .child(
                     text(s.bundle_processes_label)
@@ -651,7 +657,7 @@ fn mount_bundle_hover_card(
         );
     }
 
-    // 3. Detected installation directories
+    // 3. Detected installation directories (break long unspaced Windows paths inside popover bounds)
     let paths: Vec<&str> = b
         .detected_paths
         .iter()
@@ -660,13 +666,14 @@ fn mount_bundle_hover_card(
         .filter(|p| !p.is_empty())
         .collect();
     if !paths.is_empty() {
-        let mut path_list = col().w_full().gap(2.0);
-        for p in paths {
+        let mut path_list = col().w_full().min_w(0.0).gap(2.0);
+        for (idx, p) in paths.into_iter().enumerate() {
             path_list = path_list.child(
                 text(p.to_owned())
+                    .key(format!("bundle-hover-path-{}-{idx}", b.id))
                     .font(theme.ty.mono_sm)
                     .color(t.text_muted)
-                    .wrap()
+                    .wrap_anywhere()
                     .w_full()
                     .min_w(0.0),
             );
@@ -674,6 +681,7 @@ fn mount_bundle_hover_card(
         sections.push(
             col()
                 .w_full()
+                .min_w(0.0)
                 .gap(2.0)
                 .child(
                     text(s.bundle_install_dir_label)
@@ -692,11 +700,13 @@ fn mount_bundle_hover_card(
         sections.push(
             col()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .child(hairline_divider(theme))
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .center_y()
                         .justify_between()
                         .gap(8.0)
@@ -2108,7 +2118,10 @@ mod tests {
             ],
             installed: true,
             enabled: false,
-            detected_paths: vec![r"C:\Program Files\Git".to_string()],
+            detected_paths: vec![
+                r"C:\Program Files\Git".to_string(),
+                r"C:\Users\developer\AppData\Local\Programs\Antigravity\resources\extra-long-unspaced-segment".to_string(),
+            ],
             icon_data: Some(icon_uri.clone()),
             supports_sync: true,
             sync_active: true,
@@ -2168,11 +2181,24 @@ mod tests {
         rt.frame(0.32);
         rt.frame(0.35);
         assert_eq!(rt.state.hovered_bundle_id.as_deref(), Some("git"));
+        let hover_elems = rt.elements();
+        let tip_rect = hover_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("bundle-hover-card-git"))
+            .expect("rich bundle hover card must mount in overlay layer")
+            .rect;
+        let long_path_rect = hover_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("bundle-hover-path-git-1"))
+            .expect("bundle-hover-path-git-1")
+            .rect;
         assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some("bundle-hover-card-git")),
-            "rich bundle hover card must mount in overlay layer"
+            long_path_rect[0] + long_path_rect[2] <= tip_rect[0] + tip_rect[2] + 0.5,
+            "long unspaced path must wrap within popover bounds: path={long_path_rect:?} tip={tip_rect:?}"
+        );
+        assert!(
+            long_path_rect[3] > 20.0,
+            "long unspaced path must wrap onto multiple lines: path={long_path_rect:?}"
         );
         let hover_png = rt
             .capture_subtree_pixels("app-proxy-test-root")
