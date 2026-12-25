@@ -370,8 +370,8 @@ export const ANDROID_FEATURES = [
     tagEn: 'Remote MCP',
     titleZh: '手机端原生远程 MCP 服务（Tailnet HTTPS）',
     titleEn: 'Mobile Remote MCP over Tailnet HTTPS',
-    descZh: '开启本机回环（Termux）或 Tailnet HTTPS 后，可直接通过 Claude Code、Codex 或 OpenClaw 远程排查手机 DNS / 路由问题、测速切节点与回滚快照，默认只读并支持 15 分钟 / 1 小时临时写租约。',
-    descEn: 'Expose local loopback or private Tailnet HTTPS so Claude Code, Codex, or OpenClaw can inspect routes, run DNS diagnostics, and roll back changes with read-only defaults and timed write leases.',
+    descZh: '开启本机回环（Termux）或 Tailnet HTTPS 后，可直接通过 Claude Code、Codex 或 Muse 远程排查手机 DNS / 路由问题、测速切节点与回滚快照，默认只读并支持 15 分钟 / 1 小时临时写租约。',
+    descEn: 'Expose local loopback or private Tailnet HTTPS so Claude Code, Codex, or Muse can inspect routes, run DNS diagnostics, and roll back changes with read-only defaults and timed write leases.',
     doc: './docs/#agent-mcp'
   },
   {

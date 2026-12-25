@@ -46,27 +46,13 @@
 - **Flexible Subscription & QR Import**: Import single or batch share links, QR codes (camera, gallery, drag-and-drop, or clipboard screenshot), Base64 subscriptions, Clash / Mihomo YAML, sing-box JSON, TrustTunnel official QR/subscriptions, and OpenVPN `.ovpn` profiles — supporting node-only and full-config modes, usage/expiry display, and scheduled auto-updates.
 - **Global Config Overrides**: Customize injected nodes, prepended/appended routing rules, static hosts, and DNS overrides that persist across subscription updates.
 
-### Policy Groups, Transparent Proxy & Per-App Routing
-- **Node Mode & Policy Group Mode**: Switch freely between single-exit **Nodes** mode and multi-exit **Policy Groups** mode (`Manual Select`, `Auto Fastest`, `Fallback`) with subscription-scoped private policy group isolation.
+### Node Mode, Policy Groups & Per-App Traffic Control
+- **Node Mode & Policy Group Mode**: Built around native sing-box single-exit **Nodes** mode by default, with optional multi-exit **Policy Groups** mode (`Manual Select`, `Auto Fastest`, `Fallback`) and subscription-scoped private policy group isolation.
 - **Routing Profiles & Rule-Set Management**: Create and switch multiple routing profiles (with optional per-subscription binding), manage built-in and custom rule sets (add, update, delete), and define custom domain, IP, port, and app/process rules.
 - **Multi-Platform Traffic Intake**:
   - **Windows**: System Proxy, **Transparent Per-App Proxy (WinDivert)** without a virtual network adapter (with curated app bundles, flexible process/path matching, 1-click proxy sync for dev CLI tools, and automatic sleep/network recovery), plus **TUN Mode** with per-app filtering.
   - **Linux**: System Proxy, **Transparent Per-App Proxy**, and **TUN Mode**.
   - **Android**: **VPN (TUN)** with seamless Wi-Fi / cellular switching and adaptive IPv6, **Per-App Proxy** (Bypass / Allowlist lists persisted independently), Local Mixed Proxy, Home Screen Shortcut toggle, and a Quick Settings Tile.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="site/shots/policy-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="site/shots/policy-light.webp" />
-    <img src="site/shots/policy-light.webp" alt="HacBox Desktop Policy Groups Preview" width="74%" />
-  </picture>
-  &nbsp;
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="site/shots/android-policy-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="site/shots/android-policy-light.webp" />
-    <img src="site/shots/android-policy-light.webp" alt="HacBox Android Policy Groups Preview" width="22%" />
-  </picture>
-</p>
 
 ### Embedded Tailscale, AI Agent Integration (CLI / MCP) & Modular Cloud Sync
 - **Embedded Tailscale**: Built directly into the proxy core with live peer inspection, Exit Node switching, MagicDNS, and peer latency probing — no extra daemon required.

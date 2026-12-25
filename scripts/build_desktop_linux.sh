@@ -265,7 +265,7 @@ install -m 0755 "${CLI_BIN}" "${TAR_STAGE}/hacbox-cli"
 stage_resources "${TAR_STAGE}/resources"
 write_desktop_entry "${TAR_STAGE}/hacbox.desktop" "hacbox-desktop %U"
 TAR_OUT="${OUT_DIR}/${BASE_NAME}.tar.gz"
-tar -C "${WORK_DIR}/tar" -czf "${TAR_OUT}" "${BASE_NAME}"
+GZIP=-9 tar -C "${WORK_DIR}/tar" -czf "${TAR_OUT}" "${BASE_NAME}"
 PRODUCED+=("${BASE_NAME}.tar.gz")
 echo "[HacBox] Packaged ${TAR_OUT}"
 
@@ -301,9 +301,9 @@ EOF
 
   DEB_OUT="${OUT_DIR}/${BASE_NAME}.deb"
   if dpkg-deb --help 2>&1 | grep -q -- '--root-owner-group'; then
-    dpkg-deb --root-owner-group --build "${DEB_STAGE}" "${DEB_OUT}"
+    dpkg-deb -Zxz -z9 --root-owner-group --build "${DEB_STAGE}" "${DEB_OUT}"
   else
-    dpkg-deb --build "${DEB_STAGE}" "${DEB_OUT}"
+    dpkg-deb -Zxz -z9 --build "${DEB_STAGE}" "${DEB_OUT}"
   fi
   PRODUCED+=("${BASE_NAME}.deb")
   echo "[HacBox] Packaged ${DEB_OUT}"
@@ -351,7 +351,10 @@ EOF
   chmod 0755 "${APPDIR}/AppRun"
 
   APPIMAGE_OUT="${OUT_DIR}/${BASE_NAME}.AppImage"
-  APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "${APPIMAGETOOL_BIN}" --no-appstream "${APPDIR}" "${APPIMAGE_OUT}"
+  if ! APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "${APPIMAGETOOL_BIN}" --comp xz --no-appstream "${APPDIR}" "${APPIMAGE_OUT}"; then
+    rm -f "${APPIMAGE_OUT}"
+    APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "${APPIMAGETOOL_BIN}" --no-appstream "${APPDIR}" "${APPIMAGE_OUT}"
+  fi
   chmod 0755 "${APPIMAGE_OUT}"
   PRODUCED+=("${BASE_NAME}.AppImage")
   echo "[HacBox] Packaged ${APPIMAGE_OUT}"

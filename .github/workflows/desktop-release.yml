@@ -152,6 +152,11 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Set up .NET 8 (WiX v5 MSI packaging)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
       - name: Sync patched Rune checkout
         shell: bash
         run: |
@@ -191,7 +196,7 @@ jobs:
         with:
           dest: desktop/resources/sb-dashboard
 
-      - name: Build Go core-daemon, Rust Rune desktop & package Windows ZIP
+      - name: Build Go core-daemon, Rust Rune desktop & package Windows ZIP + MSI
         shell: bash
         env:
           SING_BOX_VER: ${{ steps.ver.outputs.sing_box_version }}
@@ -254,11 +259,33 @@ jobs:
           test -s "${STAGE_DIR}/resources/bin/WinDivert-LICENSE.txt"
 
           # Keep `-win-x64.zip` suffix for full in-app upgrade compatibility with v0.2.x clients.
+          # Use 7-Zip standard Deflate (-mm=Deflate -mx=9) when available for smaller downloads
+          # while remaining 100% compatible with Go archive/zip, Windows Explorer, and tar.exe.
           ZIP_OUT="${REPO_WIN}/desktop/dist/HacBox-v${RELEASE_VERSION}-win-x64.zip"
           rm -f "${ZIP_OUT}"
-          powershell.exe -NoProfile -NonInteractive -Command "Compress-Archive -Path '${STAGE_DIR}/*' -DestinationPath '${ZIP_OUT}' -CompressionLevel Optimal"
+          SEVEN_ZIP=""
+          if command -v 7z >/dev/null 2>&1; then
+            SEVEN_ZIP="7z"
+          elif [[ -x "/c/Program Files/7-Zip/7z.exe" ]]; then
+            SEVEN_ZIP="/c/Program Files/7-Zip/7z.exe"
+          fi
+          if [[ -n "${SEVEN_ZIP}" ]]; then
+            (cd "${STAGE_DIR}" && "${SEVEN_ZIP}" a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=15 "${ZIP_OUT}" .)
+            "${SEVEN_ZIP}" t "${ZIP_OUT}"
+          else
+            powershell.exe -NoProfile -NonInteractive -Command "Compress-Archive -Path '${STAGE_DIR}/*' -DestinationPath '${ZIP_OUT}' -CompressionLevel Optimal"
+          fi
           test -s "${ZIP_OUT}"
-          ls -lh "${ZIP_OUT}"
+
+          # Build WiX v5 per-machine MSI (LZX high cabinet compression, matching v0.2.x UpgradeCode).
+          MSI_OUT="${REPO_WIN}/desktop/dist/HacBox-v${RELEASE_VERSION}-win-x64.msi"
+          rm -f "${MSI_OUT}"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_msi.ps1 \
+            -StageDir "${STAGE_DIR}" \
+            -Version "${RELEASE_VERSION}" \
+            -OutFile "${MSI_OUT}"
+          test -s "${MSI_OUT}"
+          ls -lh "${ZIP_OUT}" "${MSI_OUT}"
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
@@ -266,6 +293,7 @@ jobs:
           name: hacbox-desktop-windows
           path: |
             desktop/dist/HacBox-v*-win-x64.zip
+            desktop/dist/HacBox-v*-win-x64.msi
           if-no-files-found: error
 
   publish-windows:

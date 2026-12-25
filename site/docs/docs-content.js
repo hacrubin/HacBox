@@ -28,12 +28,12 @@ export const DOC_PAGES = [
             headZh: ['平台', '推荐格式', '说明'],
             headEn: ['Platform', 'Package', 'Notes'],
             rowsZh: [
-              ['Windows 10 / 11 (x64)', '<code>HacBox-v*-win-x64.zip</code>', '解压即用；首次开启透明代理或 TUN 时按需安装后台服务'],
+              ['Windows 10 / 11 (x64)', '<span class="nowrap"><code>.msi</code> / <code>.zip</code></span>', 'MSI 安装版（自动创建快捷方式并将 <code>hacbox-cli</code> 加入 PATH）或便携 ZIP；首次开启透明代理或 TUN 时按需安装后台服务'],
               ['Linux (x64)', '<span class="nowrap"><code>.AppImage</code> / <code>.deb</code> / <code>.tar.gz</code></span>', 'AppImage 赋予可执行权限即可直接运行；DEB 自动将 <code>hacbox-cli</code> 加入 PATH'],
               ['Android 8.0+ (arm64-v8a)', '<code>HacBox-v*-arm64-v8a.apk</code>', '支持 VPN (TUN)、分应用代理、快捷磁贴与远程 MCP']
             ],
             rowsEn: [
-              ['Windows 10 / 11 (x64)', '<code>HacBox-v*-win-x64.zip</code>', 'Portable ZIP; installs elevated core service only when App Bridge or TUN is enabled'],
+              ['Windows 10 / 11 (x64)', '<span class="nowrap"><code>.msi</code> / <code>.zip</code></span>', 'MSI installer (shortcuts + <code>hacbox-cli</code> in PATH) or portable ZIP; installs elevated core service only when App Bridge or TUN is enabled'],
               ['Linux (x64)', '<span class="nowrap"><code>.AppImage</code> / <code>.deb</code> / <code>.tar.gz</code></span>', 'Run AppImage directly after chmod +x; DEB adds <code>hacbox-cli</code> to PATH'],
               ['Android 8.0+ (arm64-v8a)', '<code>HacBox-v*-arm64-v8a.apk</code>', 'Supports VPN (TUN), per-app proxy, Quick Settings tile, and Remote MCP']
             ]
@@ -409,8 +409,8 @@ export const DOC_PAGES = [
     navEn: 'AI Agent & MCP',
     titleZh: 'AI Agent 原生接入（CLI / MCP）',
     titleEn: 'AI Agent Access (CLI & MCP)',
-    leadZh: 'HacBox 原生内置面向 AI Agent 的 CLI 与 MCP 接口，支持 Claude Code、Codex、Cursor、OpenClaw、Cherry Studio 等客户端安全诊断网络、推演路由、测速切节点并支持一键回滚。',
-    leadEn: 'HacBox includes native CLI and MCP servers so Claude Code, Codex, Cursor, OpenClaw, or Cherry Studio can diagnose DNS/routes, test nodes, and modify rules safely with undo snapshots.',
+    leadZh: 'HacBox 原生内置面向 AI Agent 的 CLI 与 MCP 接口，支持 Claude Code、Codex、Cursor、Muse 等客户端安全诊断网络、推演路由、测速切节点并支持一键回滚。',
+    leadEn: 'HacBox includes native CLI and MCP servers so Claude Code, Codex, Cursor, or Muse can diagnose DNS/routes, test nodes, and modify rules safely with undo snapshots.',
     sections: [
       {
         id: 'permissions',
@@ -480,12 +480,12 @@ export const DOC_PAGES = [
             itemsZh: [
               '<strong>Android</strong>：先启动 VPN，进入 <code>工具 → MCP 服务</code>；<strong>桌面端</strong>：进入 <code>设置 → AI Agent 接入 → 远程 MCP</code>。',
               '按需开启三种监听通道之一：<strong>本机回环</strong>（如手机 Termux 访问 <code>http://127.0.0.1:19890/mcp</code>）、<strong>Tailnet HTTPS</strong>（推荐，同 Tailnet 设备私密访问 <code>https://&lt;device&gt;.&lt;tailnet&gt;.ts.net/mcp</code>）或 <strong>Funnel HTTPS</strong>（仅确有公网需求时开启）。',
-              '待状态显示就绪后点击 <strong>复制配置</strong>，导入 Claude Code、Codex、OpenClaw、Cherry Studio 或 Chatbox；导入后请及时清理剪贴板中的令牌。'
+              '待状态显示就绪后点击 <strong>复制配置</strong>，导入 Claude Code、Codex、Cursor 或 Muse 等客户端；导入后请及时清理剪贴板中的令牌。'
             ],
             itemsEn: [
               '<strong>Android</strong>: start VPN and open <code>Tools → MCP Service</code>; <strong>Desktop</strong>: open <code>Settings → AI Agent Access → Remote MCP</code>.',
               'Enable only the listener you need: <strong>Local Loopback</strong> (e.g. Termux on phone), <strong>Tailnet HTTPS</strong> (recommended for private peer access), or <strong>Funnel HTTPS</strong> (public only when strictly required).',
-              'Once ready, click <strong>Copy configuration</strong> to import into Claude Code, Codex, OpenClaw, Cherry Studio, or Chatbox, then clear your clipboard.'
+              'Once ready, click <strong>Copy configuration</strong> to import into Claude Code, Codex, Cursor, or Muse, then clear your clipboard.'
             ]
           },
           {

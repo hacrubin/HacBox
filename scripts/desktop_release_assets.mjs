@@ -9,7 +9,7 @@ import { classifyDesktopAssetKey as classify } from './generate_update_feed.mjs'
 const metaName = 'desktop-release-meta.json'
 const sumsName = 'SHA256SUMS-desktop.txt'
 const packages = {
-  windows: ['win-x64.zip'],
+  windows: ['win-x64.zip', 'win-x64.msi'],
   linux: ['linux-x64.AppImage', 'linux-x64.deb', 'linux-x64.tar.gz']
 }
 
@@ -64,8 +64,11 @@ export function prepare({tag, platform, singBoxVersion, sourceCommit, requireWin
     const key = classify(asset.name)
     // An older release may already contain an ambiguous checksum attachment.
     // Omitting it from a rerun would not remove it from the GitHub release.
-    check(!asset.name.toLowerCase().includes('-win-x64.zip') || key === 'win32-x64-zip',
+    const lowerName = asset.name.toLowerCase()
+    check(!lowerName.includes('-win-x64.zip') || key === 'win32-x64-zip',
       'Existing asset conflicts with legacy Windows ZIP detection')
+    check(!lowerName.includes('-win-x64.msi') || key === 'win32-x64-msi',
+      'Existing asset conflicts with legacy Windows MSI detection')
     if (!key) continue
     check(!seen.has(key), 'Duplicate platform asset ' + key)
     seen.add(key)
@@ -79,7 +82,10 @@ export function prepare({tag, platform, singBoxVersion, sourceCommit, requireWin
       'Missing or mismatched existing asset ' + key)
   }
   for (const key of Object.keys(assets)) check(seen.has(key), 'Inventory missing ' + key)
-  if (requireWindows) check(assets['win32-x64-zip'], 'Expected an existing Windows ZIP')
+  if (requireWindows) {
+    check(assets['win32-x64-zip'] && assets['win32-x64-msi'],
+      'Expected existing Windows ZIP and MSI')
+  }
   const output = new Map()
   for (const [name, bytes] of local) {
     check(bytes.length > 0, 'Empty artifact ' + name)

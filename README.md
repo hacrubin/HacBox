@@ -46,27 +46,13 @@
 - **多格式订阅与扫码导入**：支持单条/批量分享链接、扫码导入（相机、相册、拖拽图片或粘贴截图）、Base64 订阅、Clash / Mihomo YAML、sing-box JSON、TrustTunnel 官方二维码/订阅及 OpenVPN `.ovpn` 配置；提供「仅导入节点」与「完整配置导入」双模式，支持流量/到期展示与定时自动更新。
 - **全局配置覆写**：支持自定义注入节点、前后置分流规则、静态 Hosts 与 DNS 覆写，订阅更新后自动保留个人配置。
 
-### 策略组、透明代理与分应用路由
-- **节点模式与策略组模式**：支持单出口「节点模式」与多出口「策略组模式」（手动选择 / 自动优选 / 故障转移）自由切换，支持订阅级私有策略组隔离与全局组联动。
+### 节点模式、策略组与多平台流量接管
+- **节点模式与策略组模式**：默认提供原生 sing-box 单出口「节点模式」，并支持按需切换多出口「策略组模式」（手动选择 / 自动优选 / 故障转移），支持订阅级私有策略组隔离与全局组联动。
 - **多方案路由与规则集管理**：支持创建与切换多套路由方案并按订阅独立绑定；支持管理内置与自定义规则集（添加、更新、删除），以及按域名、IP、端口与应用/进程自定义分流规则。
 - **多平台流量接管**：
   - **Windows**：支持系统代理、无需虚拟网卡的 **按应用透明代理（WinDivert）**（内置常用应用包、进程/路径多方式选择与开发工具一键代理同步，休眠唤醒与切网自动恢复），以及支持分应用过滤的 **TUN 模式**。
   - **Linux**：支持系统代理、**按应用透明代理** 与 **TUN 模式**。
   - **Android**：支持 **VPN (TUN)**（Wi-Fi 与移动网络无感切换、自适应 IPv6）、**分应用代理**（绕过 / 仅代理双模式独立持久化）、本地混合代理、主屏快捷开关与系统快捷设置磁贴。
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="site/shots/policy-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="site/shots/policy-light.webp" />
-    <img src="site/shots/policy-light.webp" alt="HacBox 桌面端策略组管理预览" width="74%" />
-  </picture>
-  &nbsp;
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="site/shots/android-policy-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="site/shots/android-policy-light.webp" />
-    <img src="site/shots/android-policy-light.webp" alt="HacBox Android 端策略组管理预览" width="22%" />
-  </picture>
-</p>
 
 ### 内嵌 Tailscale、AI Agent 原生接入（CLI / MCP）与模块化云同步
 - **内嵌 Tailscale 组网**：在代理内核中直接集成 Tailscale，支持一键查看在线设备、切换 Exit Node、MagicDNS 解析与节点延迟探测，无需额外常驻客户端。

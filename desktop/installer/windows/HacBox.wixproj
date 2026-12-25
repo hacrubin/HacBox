@@ -1,0 +1,18 @@
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <PropertyGroup>
+    <OutputType>Package</OutputType>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <OutputName>HacBox</OutputName>
+    <!-- ICE61 warns on AllowSameVersionUpgrades="yes", which is required for 4-part hotfix versions (e.g. 0.3.0.1 -> 0.3.0.2). -->
+    <SuppressIces>ICE61</SuppressIces>
+    <StageDir Condition="'$(StageDir)' == ''">$(MSBuildThisFileDirectory)..\..\dist\stage-win32-x64</StageDir>
+    <AppVersion Condition="'$(AppVersion)' == ''">0.3.0</AppVersion>
+    <MsiVersion Condition="'$(MsiVersion)' == ''">$(AppVersion)</MsiVersion>
+    <IconPath Condition="'$(IconPath)' == ''">$(MSBuildThisFileDirectory)..\..\build\icon.ico</IconPath>
+    <DefineConstants>StageDir=$(StageDir);AppVersion=$(AppVersion);MsiVersion=$(MsiVersion);IconPath=$(IconPath)</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WixToolset.UI.wixext" Version="5.0.2" />
+    <PackageReference Include="WixToolset.Util.wixext" Version="5.0.2" />
+  </ItemGroup>
+</Project>

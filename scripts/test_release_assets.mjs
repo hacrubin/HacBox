@@ -9,7 +9,7 @@ const options = {tag, platform: 'windows', sourceCommit: 'abc', singBoxVersion: 
 const linux = {...options, platform: 'linux'}
 const file = suffix => 'HacBox-' + tag + '-' + suffix
 const local = names => new Map(names.map(suffix => [file(suffix), Buffer.from(suffix)]))
-const zip = local(['win-x64.zip'])
+const winPkgs = local(['win-x64.zip', 'win-x64.msi'])
 const bundles = local(['linux-x64.AppImage', 'linux-x64.deb', 'linux-x64.tar.gz'])
 const empty = {remote: [], previous: null}
 const manifest = 'desktop-release-meta.json'
@@ -22,34 +22,37 @@ function published(output) {
 }
 
 test('first Windows publication omits sidecars and the actual files resolve in the feed', async () => {
-  const out = prepare(options, zip, empty)
+  const out = prepare(options, winPkgs, empty)
   assert.deepEqual([...out.keys()].sort(), [sums, manifest].sort())
-  const files = new Map([...zip, ...out])
+  const files = new Map([...winPkgs, ...out])
   const assets = [...files].reverse().map(([name, bytes], id) => ({
     id: id + 1, name, size: bytes.length, state: 'uploaded',
     browser_download_url: 'https://github.com/hacrubin/HacBox/releases/download/' + tag + '/' + name
   }))
-  assert.deepEqual(assets.filter(a => a.name.includes('-win-x64.zip')).map(a => a.name), [...zip.keys()])
+  assert.deepEqual(assets.filter(a => a.name.includes('-win-x64.zip')).map(a => a.name), [file('win-x64.zip')])
+  assert.deepEqual(assets.filter(a => a.name.includes('-win-x64.msi')).map(a => a.name), [file('win-x64.msi')])
   const feed = await buildUpdateFeed([{tag_name: tag, assets}], {
     fetchText: async url => files.get(url.split('/').at(-1)).toString()
   })
   assert.equal(feed.desktop['win32-x64'].assets['win32-x64-zip'].sha256,
     published(out).previous.assets['win32-x64-zip'].sha256)
+  assert.equal(feed.desktop['win32-x64'].assets['win32-x64-msi'].sha256,
+    published(out).previous.assets['win32-x64-msi'].sha256)
 })
 
 test('Linux-only follow-up and then Windows-only rerun preserve all checksums', () => {
-  const windows = published(prepare(options, zip, empty))
+  const windows = published(prepare(options, winPkgs, empty))
   const merged = prepare({...linux, requireWindows: true}, bundles, windows)
-  const rerun = prepare(options, zip, published(merged))
+  const rerun = prepare(options, winPkgs, published(merged))
   assert.equal(merged.get(sums), rerun.get(sums))
-  assert.equal(merged.get(sums).trim().split('\n').length, 4)
+  assert.equal(merged.get(sums).trim().split('\n').length, 5)
   assert.equal([...merged.keys()].filter(n => n.endsWith('.sha256')).length, 3)
-  assert.throws(() => prepare({...linux, requireWindows: true}, bundles, empty), /Windows ZIP/)
+  assert.throws(() => prepare({...linux, requireWindows: true}, bundles, empty), /Windows ZIP and MSI/)
   assert.doesNotThrow(() => prepare(linux, bundles, empty))
 })
 
 test('reject absent, wrong-tag, incomplete or corrupt metadata when a peer is published', () => {
-  const {remote, previous} = published(prepare(options, zip, empty))
+  const {remote, previous} = published(prepare(options, winPkgs, empty))
   for (const bad of [null, {...previous, tag:'v0.2.9'}, {tag,assets:{}}, {tag,assets:[]},
     {tag,assets:{'linux-x64-deb':previous.assets['win32-x64-zip']}}]) {
     assert.throws(() => prepare(linux, bundles, {remote, previous:bad}))
@@ -61,14 +64,17 @@ test('reject absent, wrong-tag, incomplete or corrupt metadata when a peer is pu
   }
   assert.throws(() => prepare(linux, bundles, {remote:[],previous}))
   assert.throws(() => prepare(linux, bundles, {remote:[...remote,...remote],previous}))
-  assert.throws(() => prepare(options,local(['win-x64.zip','win-x64.zip.sha256']),empty))
+  assert.throws(() => prepare(options,local(['win-x64.zip','win-x64.msi','win-x64.zip.sha256']),empty))
+  assert.throws(() => prepare(options,local(['win-x64.zip']),empty))
 })
 
-test('a rerun cannot silently keep a legacy ZIP sidecar on GitHub', () => {
-  const old = published(prepare(options, zip, empty))
-  old.remote.unshift({name: file('win-x64.zip.sha256'), state: 'uploaded'})
-  assert.throws(() => prepare(options, zip, old), /legacy Windows ZIP/)
-  assert.throws(() => prepare(linux, bundles, old), /legacy Windows ZIP/)
+test('a rerun cannot silently keep a legacy ZIP or MSI sidecar on GitHub', () => {
+  for (const sidecar of ['win-x64.zip.sha256', 'win-x64.msi.sha256']) {
+    const old = published(prepare(options, winPkgs, empty))
+    old.remote.unshift({name: file(sidecar), state: 'uploaded'})
+    assert.throws(() => prepare(options, winPkgs, old), /legacy Windows (?:ZIP|MSI)/)
+    assert.throws(() => prepare(linux, bundles, old), /legacy Windows (?:ZIP|MSI)/)
+  }
 })
 
 test('inventory paginates, rejects failed HTTP requests, malformed JSON and wrong tags', async () => {

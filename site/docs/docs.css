@@ -54,12 +54,13 @@
 }
 
 .docs-header-inner {
-  max-width: 1460px;
+  width: 100%;
+  max-width: none;
   height: 100%;
-  margin: 0 auto;
+  margin: 0;
   padding-inline: 24px;
   display: grid;
-  grid-template-columns: 276px minmax(220px, 420px) 1fr;
+  grid-template-columns: 264px minmax(220px, 440px) 1fr;
   align-items: center;
   gap: 24px;
 }
@@ -192,12 +193,13 @@
   color: var(--hb-text-muted);
 }
 
-/* 3-Column Full-Height Shell */
+/* 3-Column Full-Height Full-Bleed Shell (sidebar sits flush at viewport left edge) */
 .docs-shell {
-  max-width: 1460px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: none;
+  margin: 0;
   display: grid;
-  grid-template-columns: 288px minmax(0, 1fr) 232px;
+  grid-template-columns: 288px minmax(0, 1fr) 244px;
   min-height: calc(100vh - 60px);
 }
 
@@ -213,8 +215,6 @@
   padding: 24px 16px 20px 24px;
   background: var(--doc-sidebar);
   border-right: 1px solid var(--hb-divider);
-  scrollbar-width: thin;
-  scrollbar-color: var(--hb-inset) transparent;
 }
 
 .docs-nav-group + .docs-nav-group {

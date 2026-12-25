@@ -324,7 +324,10 @@ function renderDownload() {
     ? 'android'
     : (state.platform === 'windows' || state.platform === 'linux' ? state.platform : null)
   const suffix = installerFor(targetPlatform)
-  const link = suffix && $(`#download [data-package="${suffix}"]`)
+  const preferredLink = suffix && $(`#download [data-package="${suffix}"]`)
+  const fallbackLink = targetPlatform && Array.from($$(`#download [data-dl-row="${targetPlatform}"] [data-package]`))
+    .find((el) => isAvailableReleaseLink(el))
+  const link = (preferredLink && isAvailableReleaseLink(preferredLink)) ? preferredLink : fallbackLink
   const hasAvailableDownload = Boolean(link && isAvailableReleaseLink(link))
   const hasDirectDownload = Boolean(link && isDirectReleaseLink(link))
 
