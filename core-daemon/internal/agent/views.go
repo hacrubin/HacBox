@@ -98,8 +98,10 @@ func RedactStatus(state model.StateSnapshot) map[string]any {
 
 func RedactNodes(state model.StateSnapshot, group, search string) []map[string]any {
 	group, search = strings.TrimSpace(group), strings.ToLower(strings.TrimSpace(search))
+	names := map[int64]string{}
 	groups := map[int64]bool{}
 	for _, g := range state.Groups {
+		names[g.ID] = label(g.Name)
 		if strings.EqualFold(label(g.Name), group) || strconv.FormatInt(g.ID, 10) == group {
 			groups[g.ID] = true
 		}
@@ -116,7 +118,7 @@ func RedactNodes(state model.StateSnapshot, group, search string) []map[string]a
 		}
 		out = append(out, map[string]any{
 			"id": n.ID, "groupId": n.GroupID, "name": name, "protocol": label(string(protocol)),
-			"serverHostMasked": maskedHost(n.Config.Server), "serverPort": n.Config.ServerPort,
+			"groupName": names[n.GroupID], "isChain": protocol == model.ProtocolChain, "hasDetour": n.Config.DetourRef != "",
 			"latencyMs": n.LatencyMs, "selected": n.ID == state.Settings.SelectedProfileId,
 		})
 	}
@@ -152,8 +154,8 @@ func RedactGroups(groups []model.ProxyGroup) []map[string]any {
 	for _, g := range groups {
 		out = append(out, map[string]any{
 			"id": g.ID, "name": label(g.Name), "type": g.Type, "lastUpdatedMs": g.LastUpdatedMs,
-			"subscriptionUrl": subscriptionURL(g.SubscriptionUrl), "routingProfileId": g.RoutingProfileID,
-			"uploadBytes": g.UploadBytes, "downloadBytes": g.DownloadBytes, "totalBytes": g.TotalBytes, "expireMs": g.ExpireMs,
+			"routingProfileId": label(g.RoutingProfileID),
+			"uploadBytes":      g.UploadBytes, "downloadBytes": g.DownloadBytes, "totalBytes": g.TotalBytes, "expireMs": g.ExpireMs,
 		})
 	}
 	return out
@@ -169,6 +171,7 @@ func RedactSettings(s model.AppSettings) map[string]any {
 		"winBridgeEnabled": s.WinBridgeEnabled, "mixedPort": s.MixedPort, "allowLan": s.AllowLan, "strictRoute": s.StrictRoute,
 		"ipv6Mode": s.Ipv6Mode, "tunMtu": s.TunMtu, "tunStack": s.TunStack, "ruleSetSource": s.RuleSetSource,
 		"sniffEnabled": s.SniffEnabled, "resolveDestination": s.ResolveDestination, "bypassLan": s.BypassLan, "bypassLanInCore": s.BypassLanInCore,
+		"localDnsDomainSuffixes": agentmcp.DomainListLabel(s.LocalDnsDomainSuffixes), "bypassLanCidrs": agentmcp.CIDRListLabel(s.BypassLanCidrs),
 		"remoteDns": agentmcp.RedactDNS(s.RemoteDns), "directDns": agentmcp.RedactDNS(s.DirectDns),
 		"remoteDnsStrategy": s.RemoteDnsStrategy, "directDnsStrategy": s.DirectDnsStrategy, "serverDomainStrategy": s.ServerDomainStrategy,
 		"enableDnsRouting": s.EnableDnsRouting, "enableFakeDns": s.EnableFakeDns, "perAppEnabled": s.PerAppEnabled,
@@ -258,16 +261,13 @@ func RedactPolicy(state model.StateSnapshot) []map[string]any {
 	}
 	out := make([]map[string]any, 0)
 	for _, g := range state.PolicyGroups {
-		if g.OriginGroupId != owner {
-			continue
-		}
 		members := g.MemberRefs
-		if len(offlineMembers[g.Tag]) > 0 {
+		if g.OriginGroupId == owner && len(offlineMembers[g.Tag]) > 0 {
 			members = offlineMembers[g.Tag]
 		}
-		row := map[string]any{"id": g.ID, "tag": label(g.Tag), "hidden": g.Hidden, "type": g.Type, "selected": label(g.Selected), "members": labels(members)}
-		if runtime, ok := live[g.Tag]; ok {
-			row["selected"], row["members"] = label(runtime.Selected), labels(runtime.All)
+		row := map[string]any{"id": g.ID, "originGroupId": g.OriginGroupId, "tag": label(g.Tag), "hidden": g.Hidden, "type": g.Type, "selected": label(g.Selected), "members": labels(members[:min(200, len(members))])}
+		if runtime, ok := live[g.Tag]; ok && g.OriginGroupId == owner {
+			row["selected"], row["members"] = label(runtime.Selected), labels(runtime.All[:min(200, len(runtime.All))])
 			row["resolved"], row["chain"], row["delayMs"] = label(runtime.Resolved), labels(runtime.Chain), runtime.DelayMs
 			delete(live, g.Tag)
 		}
@@ -275,7 +275,7 @@ func RedactPolicy(state model.StateSnapshot) []map[string]any {
 	}
 	for _, g := range state.RuntimeGroups {
 		if _, ok := live[g.Tag]; ok {
-			out = append(out, map[string]any{"tag": label(g.Tag), "hidden": false, "type": g.Type, "selected": label(g.Selected), "members": labels(g.All),
+			out = append(out, map[string]any{"tag": label(g.Tag), "hidden": false, "type": g.Type, "selected": label(g.Selected), "members": labels(g.All[:min(200, len(g.All))]),
 				"resolved": label(g.Resolved), "chain": labels(g.Chain), "delayMs": g.DelayMs})
 		}
 	}

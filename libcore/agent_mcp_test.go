@@ -301,3 +301,28 @@ func TestMobilePhysicalDNSFallbackProbe(t *testing.T) {
 		t.Fatalf("expected BindPhysicalSocket handle 4242, got %d", plat.boundHandle.Load())
 	}
 }
+func TestAgentOverrideWarningsDoNotEchoConfig(t *testing.T) {
+	candidate, err := AgentApplyOverride(`{"route":{},"outbounds":[{"type":"direct","tag":"direct"}]}`, `{"enabled":true,"prependRules":["INVALID,example.test,direct"]}`, "", "direct", "RULE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if candidate.WarningsJson == "[]" || strings.Contains(candidate.WarningsJson, "example.test") {
+		t.Fatal("unsafe or missing warning")
+	}
+}
+
+func TestOverridePolicyTargets(t *testing.T) {
+	for raw, want := range map[string]bool{
+		`{"enabled":true,"prependRules":null,"appendNodeGroups":null,"appendRules":["# demo,AI","DOMAIN-KEYWORD,AI,DIRECT"]}`: false,
+		`{"enabled":true,"appendRules":["MATCH,AI"]}`:                                         true,
+		`{"enabled":true,"prependRules":["DOMAIN-REGEX,^[a-z]{2,4}$,pg:AI,no-resolve"]}`:      true,
+		`{"enabled":true,"prependRules":["{\"outbound\":\"AI\"}"]}`:                           true,
+		`{"enabled":false,"appendRules":["MATCH,AI"]}`:                                        false,
+		`{"enabled":true,"appendNodeGroups":[{"targetGroupTag":"*","memberRefs":["pg:AI"]}]}`: true,
+	} {
+		got, err := AgentOverrideReferencesPolicy(raw, "AI")
+		if err != nil || got != want {
+			t.Fatal(raw, err)
+		}
+	}
+}

@@ -241,7 +241,7 @@ fn typed_cli_arguments_and_data_dir_precedence() {
     server.join().unwrap();
 
     let server = custom.endpoint(vec![(
-        "agent/status",
+        "agent/mode/get",
         json!({}),
         json!({"outboundMode":"RULE"}),
     )]);
@@ -378,7 +378,7 @@ fn stdio_mcp_exposes_only_intents_and_readonly_resources() {
     }
     assert_eq!(replies[0]["result"], json!({}));
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
     for tool in tools {
         let schema = &tool["inputSchema"];
         assert_eq!(schema["type"], "object");
@@ -415,6 +415,20 @@ fn stdio_mcp_exposes_only_intents_and_readonly_resources() {
 fn cli_and_mcp_route_profile_and_admin_commands_through_typed_methods() {
     let temp = TempDir::new();
     let cases = [
+        (
+            "policy save demo --include-regex --prefix --exclude-regex=--dry-run",
+            "hacbox_nodes",
+            "policy-save",
+            "agent/policy/save",
+            json!({"tag":"demo","includeRegex":"--prefix","excludeRegex":"--dry-run"}),
+        ),
+        (
+            "override set --replace true",
+            "hacbox_override",
+            "set",
+            "agent/override/set",
+            json!({"replace":true}),
+        ),
         (
             "diag recent --limit 5 --failures-only true",
             "hacbox_diagnostics",
@@ -640,6 +654,29 @@ fn cli_and_mcp_route_profile_and_admin_commands_through_typed_methods() {
 fn every_remote_verb_parses_before_discovery() {
     let temp = TempDir::new();
     let examples = [
+        "subscription add --name demo --url https://example.test --import-mode NODES_ONLY",
+        "node import-text --text demo --group-id 1",
+        "group create demo",
+        "group delete 2",
+        "node delete 1",
+        "node remove-failed 1",
+        "node deduplicate 1",
+        "node chain-save --name demo --group-id 1 --hops [\"node:1\",\"node:2\"]",
+        "node detour-set --id 2 --detour node:1",
+        "policy save demo --member-refs [\"node:1\"]",
+        "policy delete 1",
+        "override get",
+        "override preview",
+        "override set --enabled true",
+        "rule edit 1 --enabled false",
+        "routing profile-create demo",
+        "routing profile-delete demo",
+        "routing profile-bind --group-id 1 --profile demo",
+        "ruleset add --tag demo --name demo --url https://example.test --format binary",
+        "ruleset delete demo",
+        "diag http-probe https://example.test --method HEAD",
+        "diag traffic-stats day --tab nodes --limit 50",
+        "diag close-all-conns",
         "status",
         "core start --headless --dry-run",
         "core stop",

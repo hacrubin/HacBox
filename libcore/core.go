@@ -1120,6 +1120,10 @@ func ApplyConfigOverrideJson(configJson string, overrideJson string, subHostsJso
 
 // ApplyConfigOverrideModeJson applies the same mode restrictions as desktop.
 func ApplyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, mode string) (string, error) {
+	return applyConfigOverrideMode(configJson, overrideJson, subHostsJson, primaryTag, mode, nil)
+}
+
+func applyConfigOverrideMode(configJson, overrideJson, subHostsJson, primaryTag, mode string, warnings *[]string) (string, error) {
 	var cfg override.Config
 	if overrideJson != "" {
 		if err := json.Unmarshal([]byte(overrideJson), &cfg); err != nil {
@@ -1153,7 +1157,10 @@ func ApplyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primary
 			}
 		}
 	}
-	out, _, err := override.ApplyForMode(configJson, cfg, subHosts, primaryTag, mode)
+	out, notes, err := override.ApplyForMode(configJson, cfg, subHosts, primaryTag, mode)
+	if warnings != nil {
+		*warnings = notes
+	}
 	if err != nil {
 		return "", err
 	}

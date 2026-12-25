@@ -59,10 +59,15 @@ internal data class AgentSnapshot(
     val tags: List<String> = emptyList(),
     val entries: List<CustomRuleSetEntity> = emptyList(),
     val adminOnly: Boolean = false,
+    val graph: Boolean = false,
+    val overrideEdit: Boolean = false,
+    val profiles: List<com.hacrubin.hacbox.data.db.RoutingProfileEntity>? = null,
 ) {
     init {
-        require(adminOnly || (policies == null && nodes == null && groups == null &&
-            entries.isEmpty() && tags.isEmpty() && "override" !in settings && (rules == null || ruleId != null)))
+        require(adminOnly || entries.isEmpty() && tags.isEmpty())
+        require(adminOnly || graph || (profiles == null && policies == null && nodes == null && groups == null &&
+            (rules == null || ruleId != null)))
+        require(adminOnly || overrideEdit || "override" !in settings)
         require(ruleId == null || rules != null && rules.all { it.id == ruleId })
     }
 }

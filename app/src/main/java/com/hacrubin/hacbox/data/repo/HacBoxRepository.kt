@@ -58,6 +58,22 @@ internal fun ProxyProfileEntity.sameProbeTarget(other: ProxyProfileEntity): Bool
     id == other.id && groupId == other.groupId && protocol == other.protocol &&
         server == other.server && serverPort == other.serverPort && configJson == other.configJson
 
+internal fun renamePolicyRef(ref: String, oldTag: String, newTag: String): String {
+    val value = ref.trim()
+    val bare = value == oldTag && value != "proxy" && !value.startsWith("node:") && !value.startsWith("pg:")
+    return if (bare || value == "pg:$oldTag") "pg:$newTag" else ref
+}
+
+internal fun ProxyConfig.renamePolicyTarget(
+    groupId: Long, owned: Set<Long>, origin: Long, oldTag: String, newTag: String,
+): ProxyConfig {
+    val owner = if (groupId in owned) groupId else 0L
+    if (owner != origin) return this
+    val detour = renamePolicyRef(detourRef, oldTag, newTag)
+    val hops = chainHops.map { renamePolicyRef(it, oldTag, newTag) }
+    return if (detour == detourRef && hops == chainHops) this else copy(detourRef = detour, chainHops = hops)
+}
+
 class HacBoxRepository(
     private val appContext: Context,
     private val db: HacBoxDatabase,
@@ -157,7 +173,7 @@ class HacBoxRepository(
             }
         }
 
-    suspend fun getAllRoutingProfiles(): List<com.hacrubin.hacbox.data.db.RoutingProfileEntity> =
+    suspend fun getAllRoutingProfiles(seedDefault: Boolean = true): List<com.hacrubin.hacbox.data.db.RoutingProfileEntity> =
         withContext(Dispatchers.IO) {
             val list = db.routingProfileDao().getAll()
             if (list.none { it.id == com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID }) {
@@ -167,7 +183,7 @@ class HacBoxRepository(
                     defaultOutbound = "proxy",
                     orderIndex = 0,
                 )
-                db.routingProfileDao().upsert(def)
+                if (seedDefault) db.routingProfileDao().upsert(def)
                 return@withContext listOf(def) + list
             }
             list
@@ -230,16 +246,18 @@ class HacBoxRepository(
         created
     }
 
+    internal suspend fun deleteRoutingProfileRows(targetId: String) {
+        db.routingRuleDao().deleteByProfileId(targetId)
+        db.routingProfileDao().deleteById(targetId)
+        db.groupDao().getAll().filter { it.routingProfileId == targetId }.forEach { grp ->
+            db.groupDao().update(grp.copy(routingProfileId = ""))
+        }
+    }
+
     suspend fun deleteRoutingProfile(profileId: String) = withContext(Dispatchers.IO) {
         val targetId = profileId.trim()
         if (targetId.isEmpty() || targetId == com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID) return@withContext
-        db.withTransaction {
-            db.routingRuleDao().deleteByProfileId(targetId)
-            db.routingProfileDao().deleteById(targetId)
-            db.groupDao().getAll().filter { it.routingProfileId == targetId }.forEach { grp ->
-                db.groupDao().update(grp.copy(routingProfileId = ""))
-            }
-        }
+        db.withTransaction { deleteRoutingProfileRows(targetId) }
         val cur = settings.current()
         if (cur.activeRoutingProfileId == targetId) {
             settings.update { it.copy(activeRoutingProfileId = com.hacrubin.hacbox.data.db.RoutingProfileEntity.DEFAULT_ID) }
@@ -314,10 +332,15 @@ class HacBoxRepository(
 
     // Every destructive entry point checks the rows actually removed (including
     // cascading group deletes) before committing the transaction.
-    private suspend fun removeNodes(delete: suspend () -> Unit): Boolean = withContext(Dispatchers.IO) {
+    internal suspend fun removeNodes(
+        beforeChange: suspend (AppSettings) -> Unit = {},
+        checkChange: suspend (AppSettings, Int) -> Unit = { _, _ -> },
+        delete: suspend () -> Unit,
+    ): Boolean = withContext(Dispatchers.IO) {
         configurationMutex.withLock {
             settings.withWriteLock { cur, publish ->
                 val (next, needsReload) = db.withTransaction {
+                    beforeChange(cur)
                     val beforeProfiles = getAllProfiles()
                     val before = beforeProfiles.mapTo(HashSet()) { it.id }
                     val activeBefore = beforeProfiles.firstOrNull { it.id == cur.selectedProfileId }
@@ -374,6 +397,7 @@ class HacBoxRepository(
                     if (affectsRuntime && CoreBridge.isRunning()) {
                         validateCandidateConfig(appContext, nextSettings, verifyPolicy = true).getOrThrow()
                     }
+                    checkChange(nextSettings, before.size)
                     nextSettings to affectsRuntime
                 }
                 if (next != cur) publish(next)
@@ -465,7 +489,7 @@ class HacBoxRepository(
         return ids.size
     }
 
-    private suspend fun appendNodes(
+    internal suspend fun appendNodes(
         parsed: List<ParsedProxy>,
         groupId: Long,
         structured: List<ParsedFullProxyDto> = emptyList(),
@@ -595,10 +619,12 @@ class HacBoxRepository(
         prevSelectedEntity: ProxyProfileEntity? = null,
         prevSelectedWasInThisGroup: Boolean = false,
         isRefresh: Boolean = false,
-        verifyBeforeWrite: (suspend () -> Unit)? = null,
+        verifyBeforeWrite: (suspend (Long, Int) -> Unit)? = null,
+        prepared: Result<com.hacrubin.hacbox.data.model.FullSubscriptionBundleDto>? = null,
+        beforeChange: suspend () -> Unit = {},
     ): FullImportSummary? {
         var groupId = group.id
-        require(groupId > 0 || (groupId == 0L && !isRefresh && group.groupType == GroupType.MANUAL))
+        require(groupId > 0 || (groupId == 0L && !isRefresh))
 
         // A different User-Agent may receive just a node list. Preserve the old
         // policy document when a refresh unexpectedly changes format.
@@ -607,14 +633,14 @@ class HacBoxRepository(
             check(!hasSubscriptionPolicies(groupId)) { "Subscription returned nodes without policies. Existing configuration preserved." }
         }
 
-        val bundle = CoreBridge.parseFullSubscription(rawBody, proxyPort, userAgent).getOrElse { err ->
+        val bundle = (prepared ?: CoreBridge.parseFullSubscription(rawBody, proxyPort, userAgent)).getOrElse { err ->
             if (isNonFullConfigFormatError(err)) {
                 checkPolicyFallback()
                 return null
             }
             throw IllegalStateException(err.message ?: "Full subscription validation failed", err)
         }
-        verifyBeforeWrite?.invoke()
+        if (isRefresh) verifyBeforeWrite?.invoke(groupId, 0)
         if (!bundle.hasFullConfig) checkPolicyFallback()
         val existingProfiles = if (isRefresh) db.profileDao().getByGroup(groupId) else emptyList()
         if (bundle.providerFetchFailures.isNotEmpty()) {
@@ -665,6 +691,7 @@ class HacBoxRepository(
         var insertedRules = 0
         var finalProfileIdMap: Map<Long, Long> = emptyMap()
         replaceSubscriptionProfiles {
+            beforeChange()
             // Keep the new group invisible until its profiles, policies and rules commit together.
             if (groupId == 0L) {
                 groupId = db.groupDao().insert(group.copy(importMode = "FULL_CONFIG"))
@@ -877,8 +904,10 @@ class HacBoxRepository(
             val finalOutbound = normalizeImportedTargetRef(bundle.finalOutbound, groupTags, nameToId, isFinal = true)
             val latest = checkNotNull(db.groupDao().getById(groupId))
             db.groupDao().update(latest.copy(importMode = "FULL_CONFIG", hostsJson = hostsJson, finalOutbound = finalOutbound))
-            if (isRefresh) validateSubscriptionCandidate(groupId, finalProfileIdMap, activeChainOrDetourAffected)
-            verifyBeforeWrite?.invoke()
+            if (isRefresh || group.groupType == GroupType.SUBSCRIPTION && verifyBeforeWrite != null) {
+                validateSubscriptionCandidate(groupId, finalProfileIdMap, activeChainOrDetourAffected)
+            }
+            verifyBeforeWrite?.invoke(groupId, insertedNodes)
             finalProfileIdMap
         }
         publishOverrideRemap(finalProfileIdMap)
@@ -1101,6 +1130,8 @@ class HacBoxRepository(
         autoUpdate: Boolean = false,
         autoUpdateIntervalHours: Int = 24,
         userAgent: String = "",
+        beforeChange: suspend () -> Unit = {},
+        beforeCommit: (Long, Int) -> Unit = { _, _ -> },
     ): Result<Pair<String, Int>> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -1140,44 +1171,32 @@ class HacBoxRepository(
                     autoUpdateIntervalHours = clampedHours,
                     importMode = mode,
                 )
-                val groupId = db.groupDao().insert(group)
-                val imported = try {
-                    if (mode == "FULL_CONFIG") {
-                        val cur = settings.current()
-                        val proxyPort = if (CoreBridge.isRunning()) cur.mixedPort.coerceIn(1024, 65535) else 0
-                        val summary = applyFullSubscriptionBody(
-                            group = group.copy(id = groupId),
-                            rawBody = fetched.body,
-                            proxyPort = proxyPort,
-                            userAgent = cleanUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
-                            isRefresh = false,
-                        )
-                        if (summary != null) {
-                            val inserted = db.profileDao().getByGroup(groupId)
-                            if (cur.selectedProfileId <= 0L && inserted.isNotEmpty()) {
-                                val chosen = pickDefaultProfile(inserted, null) ?: inserted.first()
-                                settings.update {
-                                    it.copy(
-                                        selectedProfileId = chosen.id,
-                                        selectedGroupId = groupId,
-                                        lastProfileByGroup = it.lastProfileByGroup + (groupId to chosen.id),
-                                    )
-                                }
-                            }
-                            summary.nodeCount
-                        } else if (fetched.parsed.isNotEmpty()) {
-                            insertParsedProxies(fetched.parsed, groupId)
-                        } else {
-                            error("No supported proxy nodes or policy groups found")
-                        }
+                val prepared = if (mode == "FULL_CONFIG") CoreBridge.parseFullSubscription(
+                    fetched.body, if (CoreBridge.isRunning()) settings.current().mixedPort else 0,
+                    cleanUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
+                ) else null
+                configurationMutex.withLock {
+                    val summary = if (prepared == null) null else applyFullSubscriptionBody(
+                        group = group, rawBody = fetched.body, prepared = prepared,
+                        beforeChange = beforeChange, verifyBeforeWrite = { id, count -> beforeCommit(id, count) },
+                    )
+                    if (summary != null) {
+                        selectFirstIfNeeded(summary.groupId)
+                        resolvedName to summary.nodeCount
                     } else {
-                        insertParsedProxies(fetched.parsed, groupId)
+                        require(fetched.parsed.isNotEmpty())
+                        val id = db.withTransaction {
+                            beforeChange()
+                            val newId = db.groupDao().insert(group)
+                            appendNodes(fetched.parsed, newId)
+                            validateSubscriptionCandidate(newId, emptyMap(), false)
+                            beforeCommit(newId, fetched.parsed.size)
+                            newId
+                        }
+                        selectFirstIfNeeded(id)
+                        resolvedName to fetched.parsed.size
                     }
-                } catch (t: Throwable) {
-                    db.groupDao().getById(groupId)?.let { db.groupDao().delete(it) }
-                    throw t
                 }
-                resolvedName to imported
             }
         }
 
@@ -1195,6 +1214,7 @@ class HacBoxRepository(
     suspend fun refreshSubscriptionDetailed(
         group: ProxyGroupEntity,
         beforeCommit: () -> Unit = {},
+        beforeChange: suspend () -> Unit = {},
     ): Result<RefreshOutcome> =
         withContext(Dispatchers.IO) {
             if (!inFlightRefreshIds.add(group.id)) {
@@ -1217,6 +1237,11 @@ class HacBoxRepository(
                         allowFullConfig = isFullMode,
                         requirePolicies = isFullMode && hasSubscriptionPolicies(currentGroup.id),
                     )
+                    // Remote providers may perform further network requests. Resolve them before taking configurationMutex.
+                    val prepared = if (isFullMode) CoreBridge.parseFullSubscription(
+                        fetched.body, if (CoreBridge.isRunning()) settings.current().mixedPort else 0,
+                        reqUa.ifBlank { DEFAULT_SUBSCRIPTION_UA },
+                    ) else null
                     suspend fun assertGroupUnchanged(): ProxyGroupEntity {
                         val latest = db.groupDao().getById(currentGroup.id)
                             ?: error("Subscription group was deleted during refresh")
@@ -1258,7 +1283,8 @@ class HacBoxRepository(
                                 prevSelectedEntity = prevSelectedEntity,
                                 prevSelectedWasInThisGroup = prevSelectedWasInThisGroup,
                                 isRefresh = true,
-                                verifyBeforeWrite = { beforeCommit(); assertGroupUnchanged() },
+                                prepared = prepared, beforeChange = beforeChange,
+                                verifyBeforeWrite = { _, _ -> beforeCommit(); assertGroupUnchanged() },
                             )
                             if (fullRes != null) {
                                 appliedFullConfig = true
@@ -1273,6 +1299,7 @@ class HacBoxRepository(
                             replaceSubscriptionProfiles {
                                 beforeCommit()
                                 assertGroupUnchanged()
+                                beforeChange()
                                 val oldGroupProfiles = db.profileDao().getByGroup(currentGroup.id)
                                 val oldGroupIdSet = oldGroupProfiles.mapTo(HashSet()) { it.id }
                                 db.profileDao().deleteByGroup(currentGroup.id)
@@ -1418,14 +1445,15 @@ class HacBoxRepository(
 
     suspend fun deleteGroup(group: ProxyGroupEntity): Boolean = deleteGroups(listOf(group))
 
+    internal suspend fun deleteGroupRows(current: ProxyGroupEntity) {
+        db.policyGroupDao().deleteByOriginGroup(current.id)
+        db.routingRuleDao().deleteByOriginGroup(current.id)
+        db.groupDao().delete(current)
+    }
+
     suspend fun deleteGroups(groupsToDelete: List<ProxyGroupEntity>): Boolean {
         val needsReload = removeNodes {
-            groupsToDelete.forEach { target ->
-                val current = db.groupDao().getById(target.id) ?: return@forEach
-                db.policyGroupDao().deleteByOriginGroup(current.id)
-                db.routingRuleDao().deleteByOriginGroup(current.id)
-                db.groupDao().delete(current)
-            }
+            groupsToDelete.forEach { target -> db.groupDao().getById(target.id)?.let { deleteGroupRows(it) } }
         }
         groupsToDelete.forEach { lastAutoUpdateAttemptMs.remove(it.id) }
         return needsReload
@@ -1529,7 +1557,10 @@ class HacBoxRepository(
         db.profileDao().clearLatencyByGroup(groupId)
 
     suspend fun removeFailedInGroup(groupId: Long, testing: () -> Set<Long>): Boolean = removeNodes {
-        val active = testing()
+        deleteFailedRows(groupId, testing())
+    }
+
+    internal suspend fun deleteFailedRows(groupId: Long, active: Set<Long>) {
         if (active.isNotEmpty()) {
             if (db.profileDao().getByGroup(groupId).any { it.latencyMs == 0 && it.id in active }) {
                 throw NodeRemovalBlocked.Retesting()
@@ -1825,10 +1856,14 @@ class HacBoxRepository(
             result.copy(skipped = result.skipped + skipped)
         }
 
-    suspend fun deduplicateGroupProfiles(groupId: Long): DeduplicateResult = withContext(Dispatchers.IO) {
+    suspend fun deduplicateGroupProfiles(
+        groupId: Long,
+        beforeChange: suspend (AppSettings) -> Unit = {},
+        checkChange: suspend (AppSettings, Int) -> Unit = { _, _ -> },
+    ): DeduplicateResult = withContext(Dispatchers.IO) {
         configurationMutex.withLock {
             settings.withWriteLock { cur, publish ->
-                deduplicateLocked(groupId, cur, publish)
+                deduplicateLocked(groupId, cur, publish, beforeChange, checkChange)
             }
         }
     }
@@ -1837,6 +1872,8 @@ class HacBoxRepository(
         groupId: Long,
         cur: AppSettings,
         publish: suspend (AppSettings) -> Unit,
+        beforeChange: suspend (AppSettings) -> Unit,
+        checkChange: suspend (AppSettings, Int) -> Unit,
     ): DeduplicateResult =
         nodeTrafficMutex.withLock {
             var removed = 0
@@ -1846,6 +1883,7 @@ class HacBoxRepository(
             var nextGroupId = cur.selectedGroupId
 
             db.withTransaction {
+                beforeChange(cur)
                 val targetProfiles = if (groupId > 0L) {
                     db.profileDao().getByGroup(groupId)
                 } else {
@@ -1910,7 +1948,10 @@ class HacBoxRepository(
                     }
                 }
 
-                if (map.isEmpty()) return@withTransaction
+                if (map.isEmpty()) {
+                    checkChange(cur, 0)
+                    return@withTransaction
+                }
 
                 remapped = map
                 removed = toDelete.size
@@ -1989,19 +2030,15 @@ class HacBoxRepository(
                 if (overrideChanged) {
                     needsReload = true
                 }
-                if (nextSelectedId != cur.selectedProfileId ||
-                    nextGroupId != cur.selectedGroupId ||
-                    updatedLastByGroup != cur.lastProfileByGroup ||
-                    overrideChanged
-                ) {
-                    publish(cur.copy(
-                        selectedProfileId = nextSelectedId,
-                        selectedGroupId = nextGroupId,
-                        lastProfileByGroup = updatedLastByGroup,
-                        overrideJson = updatedOverrideJson,
-                    ))
-                }
+                val next = cur.copy(
+                    selectedProfileId = nextSelectedId,
+                    selectedGroupId = nextGroupId,
+                    lastProfileByGroup = updatedLastByGroup,
+                    overrideJson = updatedOverrideJson,
+                )
                 repairDanglingNodePolicySelections(nextSelectedId, nextGroupId)
+                checkChange(next, removed)
+                if (next != cur) publish(next)
             }
 
             if (remapped.isNotEmpty()) {
@@ -2276,7 +2313,7 @@ class HacBoxRepository(
                 return scoped to scopedFinal
             }
         }
-        val profiles = getAllRoutingProfiles()
+        val profiles = getAllRoutingProfiles(seedDefault = false)
         val targetId = resolveRoutingProfileId(profiles, grp?.routingProfileId, globalProfileId)
         val targetProfile = profiles.first { it.id == targetId }
         val scopedRules = db.routingRuleDao().getByOriginGroup(0L)
@@ -2366,39 +2403,30 @@ class HacBoxRepository(
                 savedId = if (previous == null) {
                     db.policyGroupDao().insert(entity.copy(id = 0L))
                 } else {
+                    require(previous.originGroupId == originId) { "Cannot change policy group origin" }
                     db.policyGroupDao().update(entity)
                     if (previous.tag != tag) {
-                        val oldRef = "pg:${previous.tag}"
-                        val newRef = "pg:$tag"
+                        fun rename(ref: String) = renamePolicyRef(ref, previous.tag, tag)
                         if (originId > 0L) {
                             val owner = db.groupDao().getById(originId)
-                            if (owner?.finalOutbound == oldRef) {
-                                db.groupDao().update(owner.copy(finalOutbound = newRef))
+                            if (owner != null && rename(owner.finalOutbound) != owner.finalOutbound) {
+                                db.groupDao().update(owner.copy(finalOutbound = rename(owner.finalOutbound)))
                             }
                         }
                         db.policyGroupDao().getByOriginGroup(originId).forEach { other ->
                             val decoded = decodePolicyGroup(other)
-                            var changed = false
-                            val nextSel = if (decoded.selected == oldRef || decoded.selected == previous.tag) {
-                                changed = true; newRef
-                            } else {
-                                decoded.selected
-                            }
-                            val nextMembers = decoded.memberRefs.map { r ->
-                                if (r == oldRef || r == previous.tag) {
-                                    changed = true; newRef
-                                } else {
-                                    r
-                                }
-                            }
-                            if (changed) {
-                                db.policyGroupDao().update(encodePolicyGroup(decoded.copy(selected = nextSel, memberRefs = nextMembers)))
-                            }
+                            val next = decoded.copy(selected = rename(decoded.selected), memberRefs = decoded.memberRefs.map(::rename))
+                            if (next != decoded) db.policyGroupDao().update(encodePolicyGroup(next))
                         }
                         db.routingRuleDao().getByOriginGroup(originId).forEach { rule ->
-                            if (rule.outbound == oldRef || rule.outbound == previous.tag) {
-                                db.routingRuleDao().update(rule.copy(outbound = newRef))
-                            }
+                            val next = rename(rule.outbound)
+                            if (next != rule.outbound) db.routingRuleDao().update(rule.copy(outbound = next))
+                        }
+                        val owned = ownedPolicyScopes(db.groupDao().getAll())
+                        db.profileDao().getAll().forEach { row ->
+                            val cfg = decodeConfigOrNull(row) ?: return@forEach
+                            val next = cfg.renamePolicyTarget(row.groupId, owned, originId, previous.tag, tag)
+                            if (next !== cfg) db.profileDao().update(row.copy(configJson = encodeConfig(next)))
                         }
                     }
                     previous.id

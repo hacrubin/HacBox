@@ -13,11 +13,16 @@ const TAILSCALE: &str = "hacbox_tailscale";
 const SETTINGS: &str = "hacbox_settings";
 const ROLLBACK: &str = "hacbox_rollback";
 
-pub const TOOLS: [(&str, &str); 9] = [
+const OVERRIDE: &str = "hacbox_override";
+pub const TOOLS: [(&str, &str); 10] = [
+    (
+        OVERRIDE,
+        "Read, preview or patch the policy override. Use jsonMergePatch only with admin access.",
+    ),
     (STATUS, "Inspect local proxy status and active mode."),
     (
         NODES,
-        "List, select or latency-test nodes and policy groups. Select a node by ID or name. Node tests accept at most one of group and id. Use group-list to find subscription IDs. Refreshing subscriptions requires admin access.",
+        "Manage nodes, chains, groups, policies and subscriptions. Imports, group changes and refresh require Admin. Use node:<id> or pg:<tag> for hops.",
     ),
     (
         ROUTING,
@@ -25,7 +30,7 @@ pub const TOOLS: [(&str, &str); 9] = [
     ),
     (
         PROXY,
-        "Control the running proxy or change its outbound mode.",
+        "Control the running proxy or change its outbound mode. Stopping the core requires Admin.",
     ),
     (
         APP,
@@ -33,7 +38,7 @@ pub const TOOLS: [(&str, &str); 9] = [
     ),
     (
         DIAG,
-        "Read sanitized diagnostics, test DNS (with optional server: auto/direct/remote/local/physical/tailscale) or UDP, or close one connection by id or all with id 'all'. Recent history holds up to 200 entries.",
+        "Test DNS, UDP or public HTTP. Egress and HTTP accept direct, node:<id> or pg:<tag>. Traffic history returns up to 50 rows.",
     ),
     (
         TAILSCALE,
@@ -116,6 +121,26 @@ impl Operation {
 
     fn flag(name: &str) -> &str {
         match name {
+            "groupId" => "group-id",
+            "groupName" => "group-name",
+            "originGroupId" => "origin-group-id",
+            "urlTestIntervalSec" => "url-test-interval-sec",
+            "intervalHours" => "interval-hours",
+            "importMode" => "import-mode",
+            "userAgent" => "user-agent",
+            "autoUpdate" => "auto-update",
+            "includeAllNodes" => "include-all-nodes",
+            "includeRegex" => "include-regex",
+            "excludeRegex" => "exclude-regex",
+            "memberRefs" => "member-refs",
+            "sourceGroupIds" => "source-group-ids",
+            "prependRules" => "prepend-rules",
+            "appendRules" => "append-rules",
+            "appendNodeGroups" => "append-node-groups",
+            "jsonMergePatch" => "json-merge-patch",
+            "directDns" => "direct-dns",
+            "remoteDns" => "remote-dns",
+            "defaultOutbound" => "default-outbound",
             "matchType" => "match-type",
             "failuresOnly" => "failures-only",
             "protocol" => "proto",
@@ -173,6 +198,10 @@ impl Operation {
         let mut words = words.iter();
         while let Some(word) = words.next() {
             let (key, value) = if let Some(flag) = word.strip_prefix("--") {
+                let (flag, inline) = match flag.split_once('=') {
+                    Some((key, value)) => (key, Some(value)),
+                    None => (flag, None),
+                };
                 let key = self
                     .flags
                     .iter()
@@ -180,13 +209,35 @@ impl Operation {
                     .copied()
                     .find(|k| Self::flag(k) == flag)
                     .ok_or(Error::Args)?;
-                (
-                    key,
-                    words
+                let value = match inline {
+                    Some(value) => value,
+                    None => words
                         .next()
-                        .filter(|v| !v.starts_with("--"))
-                        .ok_or(Error::Args)?,
-                )
+                        .filter(|v| {
+                            let Some(next) = v.strip_prefix("--") else {
+                                return true;
+                            };
+                            let name = next.split_once('=').map_or(next, |(key, _)| key);
+                            matches!(key, "includeRegex" | "excludeRegex")
+                                && !matches!(
+                                    name,
+                                    "" | "dry-run"
+                                        | "help"
+                                        | "json"
+                                        | "data-dir"
+                                        | "version"
+                                        | "quiet"
+                                )
+                                && !self
+                                    .flags
+                                    .iter()
+                                    .chain(self.optional)
+                                    .any(|k| Self::flag(k) == name)
+                        })
+                        .ok_or(Error::Args)?
+                        .as_str(),
+                };
+                (key, value)
             } else if self.command == "settings set" {
                 let (key, raw) = word.split_once('=').ok_or(Error::Args)?;
                 let value = match setting_type(key)? {
@@ -200,19 +251,26 @@ impl Operation {
                 data["settings"][key] = value;
                 continue;
             } else {
-                (*positional.next().ok_or(Error::Args)?, word)
+                (*positional.next().ok_or(Error::Args)?, word.as_str())
             };
             if data.get(key).is_some() {
                 return Err(Error::Args);
             }
             data[key] = match key {
-                "failuresOnly" => json!(value.parse::<bool>().map_err(|_| Error::Args)?),
-                "enabled" => json!(match value.as_str() {
-                    "on" => true,
-                    "off" => false,
+                "hops" | "sourceGroupIds" | "memberRefs" | "prependRules" | "appendRules"
+                | "appendNodeGroups" | "hosts" => {
+                    serde_json::from_str(value).map_err(|_| Error::Args)?
+                }
+                "autoUpdate" | "includeAllNodes" | "hidden" | "replace" | "failuresOnly" => {
+                    json!(value.parse::<bool>().map_err(|_| Error::Args)?)
+                }
+                "enabled" => json!(match value {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
                     _ => return Err(Error::Args),
                 }),
-                "offset" | "limit" | "port" | "groupId" | "position" => {
+                "originGroupId" | "intervalHours" | "urlTestIntervalSec" | "offset" | "limit"
+                | "port" | "groupId" | "position" => {
                     json!(value.parse::<u64>().map_err(|_| Error::Args)?)
                 }
                 _ => json!(value),
@@ -255,13 +313,39 @@ impl Operation {
                     }
                     !values.is_empty()
                 }
-                "dryRun" | "enabled" | "failuresOnly" => v.is_boolean(),
+                "autoUpdate" | "includeAllNodes" | "hidden" | "replace" | "dryRun" | "enabled"
+                | "failuresOnly" => v.is_boolean(),
+                "intervalHours" => v.as_u64().is_some_and(|n| (1..=720).contains(&n)),
+                "urlTestIntervalSec" => v
+                    .as_u64()
+                    .is_some_and(|n| (1..=i32::MAX as u64).contains(&n)),
+                "originGroupId" => v
+                    .as_i64()
+                    .is_some_and(|n| (0..=MAX_SAFE_INTEGER).contains(&n)),
+                "hops" | "sourceGroupIds" | "memberRefs" | "prependRules" | "appendRules"
+                | "appendNodeGroups" => v.as_array().is_some_and(|a| {
+                    a.len() <= 256
+                        && a.iter().all(|x| match k.as_str() {
+                            "sourceGroupIds" => x.as_i64().is_some_and(|n| n == -1 || n > 0),
+                            "appendNodeGroups" => {
+                                x["targetGroupTag"].is_string() && x["memberRefs"].is_array()
+                            }
+                            _ => x.as_str().is_some_and(|s| !s.trim().is_empty()),
+                        })
+                }),
+                "hosts" => v.is_object(),
+                "detour" | "includeRegex" | "excludeRegex" | "directDns" | "remoteDns"
+                | "jsonMergePatch" => v.is_string(),
+                "profile" if self.action == "profile-bind" => v.is_string(),
+                "limit" if self.action == "traffic-stats" => {
+                    v.as_u64().is_some_and(|n| (1..=50).contains(&n))
+                }
                 "port" => v.as_u64().is_some_and(|p| (1..=65535).contains(&p)),
                 "groupId" => v
                     .as_i64()
                     .is_some_and(|id| (1..=MAX_SAFE_INTEGER).contains(&id)),
                 "offset" | "position" => v.as_u64().is_some_and(|n| n <= i32::MAX as u64),
-                "limit" => v.as_u64().is_some_and(|n| n > 0 && n <= i32::MAX as u64),
+                "limit" => v.as_u64().is_some_and(|n| (1..=200).contains(&n)),
                 "ip" => v
                     .as_str()
                     .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok()),
@@ -290,6 +374,172 @@ impl Operation {
 }
 
 pub const OPERATIONS: &[Operation] = &[
+    Operation::new(
+        "subscription add",
+        NODES,
+        "subscription-add",
+        "agent/subscription/add",
+    )
+    .flags(&["name", "url", "importMode"])
+    .optional(&["userAgent", "autoUpdate", "intervalHours"])
+    .modifies(),
+    Operation::new(
+        "node import-text",
+        NODES,
+        "import-text",
+        "agent/subscription/importText",
+    )
+    .flags(&["text"])
+    .optional(&["groupId", "groupName"])
+    .modifies(),
+    Operation::new("group create", NODES, "group-create", "agent/groups/create")
+        .args(&["name"])
+        .modifies(),
+    Operation::new("group delete", NODES, "group-delete", "agent/groups/delete")
+        .args(&["groupId"])
+        .modifies(),
+    Operation::new("node delete", NODES, "node-delete", "agent/nodes/delete")
+        .args(&["id"])
+        .modifies(),
+    Operation::new(
+        "node remove-failed",
+        NODES,
+        "remove-failed",
+        "agent/nodes/removeFailed",
+    )
+    .args(&["groupId"])
+    .modifies(),
+    Operation::new(
+        "node deduplicate",
+        NODES,
+        "deduplicate",
+        "agent/nodes/deduplicate",
+    )
+    .args(&["groupId"])
+    .modifies(),
+    Operation::new(
+        "node chain-save",
+        NODES,
+        "chain-save",
+        "agent/nodes/chainSave",
+    )
+    .flags(&["name", "groupId", "hops"])
+    .optional(&["id"])
+    .modifies(),
+    Operation::new(
+        "node detour-set",
+        NODES,
+        "detour-set",
+        "agent/nodes/detourSet",
+    )
+    .flags(&["id", "detour"])
+    .modifies(),
+    Operation::new("policy save", NODES, "policy-save", "agent/policy/save")
+        .args(&["tag"])
+        .optional(&[
+            "id",
+            "type",
+            "includeAllNodes",
+            "sourceGroupIds",
+            "memberRefs",
+            "includeRegex",
+            "excludeRegex",
+            "urlTestIntervalSec",
+            "hidden",
+            "originGroupId",
+        ])
+        .modifies(),
+    Operation::new(
+        "policy delete",
+        NODES,
+        "policy-delete",
+        "agent/policy/delete",
+    )
+    .args(&["id"])
+    .modifies(),
+    Operation::new("override get", OVERRIDE, "get", "agent/override/get"),
+    Operation::new(
+        "override preview",
+        OVERRIDE,
+        "preview",
+        "agent/override/preview",
+    ),
+    Operation::new("override set", OVERRIDE, "set", "agent/override/set")
+        .optional(&[
+            "enabled",
+            "prependRules",
+            "appendRules",
+            "hosts",
+            "appendNodeGroups",
+            "directDns",
+            "remoteDns",
+            "jsonMergePatch",
+            "replace",
+        ])
+        .modifies(),
+    Operation::new("rule edit", ROUTING, "rule-edit", "agent/routing/ruleEdit")
+        .args(&["id"])
+        .optional(&["name", "matchType", "value", "outbound", "enabled"])
+        .modifies(),
+    Operation::new(
+        "routing profile-create",
+        ROUTING,
+        "profile-create",
+        "agent/routing/profileCreate",
+    )
+    .args(&["name"])
+    .optional(&["defaultOutbound"])
+    .modifies(),
+    Operation::new(
+        "routing profile-delete",
+        ROUTING,
+        "profile-delete",
+        "agent/routing/profileDelete",
+    )
+    .args(&["profile"])
+    .modifies(),
+    Operation::new(
+        "routing profile-bind",
+        ROUTING,
+        "profile-bind",
+        "agent/routing/profileBind",
+    )
+    .flags(&["groupId", "profile"])
+    .modifies(),
+    Operation::new("ruleset add", ROUTING, "ruleset-add", "agent/ruleset/add")
+        .flags(&["tag", "name", "url", "format"])
+        .modifies(),
+    Operation::new(
+        "ruleset delete",
+        ROUTING,
+        "ruleset-delete",
+        "agent/ruleset/delete",
+    )
+    .args(&["tag"])
+    .modifies(),
+    Operation::new(
+        "diag http-probe",
+        DIAG,
+        "http-probe",
+        "agent/diag/httpProbe",
+    )
+    .args(&["url"])
+    .optional(&["outbound", "method"]),
+    Operation::new(
+        "diag traffic-stats",
+        DIAG,
+        "traffic-stats",
+        "agent/diag/trafficStats",
+    )
+    .args(&["period"])
+    .optional(&["tab", "limit"]),
+    Operation::new(
+        "diag close-all-conns",
+        DIAG,
+        "close-all-conns",
+        "agent/diag/closeAll",
+    )
+    .modifies(),
     Operation::new("status", STATUS, "status", "agent/status"),
     Operation::new("core start", PROXY, "start", "agent/core/start").modifies(),
     Operation::new("core stop", PROXY, "stop", "agent/core/stop").modifies(),
@@ -301,18 +551,20 @@ pub const OPERATIONS: &[Operation] = &[
         "agent/core/resetNetwork",
     )
     .modifies(),
-    Operation::new("mode get", PROXY, "mode-get", "agent/status"),
+    Operation::new("mode get", PROXY, "mode-get", "agent/mode/get"),
     Operation::new("mode set", PROXY, "mode-set", "agent/mode/set")
         .args(&["mode"])
         .modifies(),
-    Operation::new("node list", NODES, "list", "agent/nodes/list").optional(&["group", "search"]),
+    Operation::new("node list", NODES, "list", "agent/nodes/list")
+        .optional(&["group", "search", "offset", "limit"]),
     Operation::new("node select", NODES, "select", "agent/nodes/select")
         .args(&["id"])
         .modifies(),
     Operation::new("node test", NODES, "test", "agent/nodes/test")
         .optional(&["group", "id"])
         .modifies(),
-    Operation::new("group list", NODES, "group-list", "agent/groups/list"),
+    Operation::new("group list", NODES, "group-list", "agent/groups/list")
+        .optional(&["offset", "limit"]),
     Operation::new(
         "subscription refresh",
         NODES,
@@ -328,7 +580,8 @@ pub const OPERATIONS: &[Operation] = &[
         "agent/subscription/refreshAll",
     )
     .modifies(),
-    Operation::new("policy list", NODES, "policy-list", "agent/policy/list"),
+    Operation::new("policy list", NODES, "policy-list", "agent/policy/list")
+        .optional(&["offset", "limit"]),
     Operation::new(
         "policy select",
         NODES,
@@ -355,7 +608,8 @@ pub const OPERATIONS: &[Operation] = &[
         ROUTING,
         "ruleset-list",
         "agent/ruleset/list",
-    ),
+    )
+    .optional(&["offset", "limit"]),
     Operation::new(
         "ruleset update",
         ROUTING,
@@ -371,7 +625,8 @@ pub const OPERATIONS: &[Operation] = &[
         "agent/ruleset/updateAll",
     )
     .modifies(),
-    Operation::new("rule list", ROUTING, "list", "agent/routing/get").optional(&["profile"]),
+    Operation::new("rule list", ROUTING, "list", "agent/routing/get")
+        .optional(&["profile", "offset", "limit"]),
     Operation::new("rule add", ROUTING, "add", "agent/routing/ruleSave")
         .flags(&["matchType", "value", "outbound"])
         .optional(&["name"])
@@ -441,7 +696,7 @@ pub const OPERATIONS: &[Operation] = &[
     )
     .args(&["id"])
     .modifies(),
-    Operation::new("diag egress", DIAG, "egress", "agent/diag/egress"),
+    Operation::new("diag egress", DIAG, "egress", "agent/diag/egress").optional(&["outbound"]),
     Operation::new("diag traffic", DIAG, "traffic", "agent/diag/traffic"),
     Operation::new(
         "tailscale status",
@@ -499,6 +754,8 @@ const SETTINGS_TYPES: &[(&str, Names)] = &[
             "directDnsStrategy",
             "serverDomainStrategy",
             "tailscaleDetourMode",
+            "localDnsDomainSuffixes",
+            "bypassLanCidrs",
         ],
     ),
 ];
@@ -513,6 +770,12 @@ fn setting_type(key: &str) -> Result<&'static str> {
 
 fn choices(tool: &str, k: &str) -> Option<Names> {
     match k {
+        "importMode" => Some(&["NODES_ONLY", "FULL_CONFIG"]),
+        "format" => Some(&["source", "binary"]),
+        "type" => Some(&["selector", "urltest", "fallback"]),
+        "period" => Some(&["day", "week", "month"]),
+        "tab" => Some(&["summary", "apps", "domains", "nodes"]),
+        "method" => Some(&["GET", "HEAD"]),
         "protocol" => Some(&["tcp", "udp"]),
         "mode" if tool == APP => Some(&["transparent", "tun"]),
         "mode" => Some(&["rule", "global", "direct", "RULE", "GLOBAL", "DIRECT"]),
@@ -547,14 +810,28 @@ fn property(tool: &str, k: &str) -> Value {
         }
         "port" => json!({"type":"integer","minimum":1,"maximum":65535}),
         "groupId" => {
-            json!({"type":"integer","minimum":1,"maximum":MAX_SAFE_INTEGER,"description":"Use the numeric ID of a subscription from group-list."})
+            json!({"type":"integer","minimum":1,"maximum":MAX_SAFE_INTEGER,"description":"Use the numeric ID from group-list."})
         }
         "offset" | "position" => json!({"type":"integer","minimum":0,"maximum":i32::MAX}),
         "server" => {
             json!({"type":"string","minLength":1,"description":"DNS server: auto, direct, remote, local, physical, or tailscale."})
         }
-        "limit" => json!({"type":"integer","minimum":1,"maximum":i32::MAX}),
-        "enabled" | "failuresOnly" => json!({"type":"boolean"}),
+        "limit" => json!({"type":"integer","minimum":1,"maximum":200}),
+        "hops" | "sourceGroupIds" | "memberRefs" | "prependRules" | "appendRules"
+        | "appendNodeGroups" => {
+            json!({"type":"array","maxItems":256,"items":{"type":match k {"sourceGroupIds"=>"integer","appendNodeGroups"=>"object",_=>"string"}}})
+        }
+        "hosts" => {
+            json!({"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}})
+        }
+        "detour" | "includeRegex" | "excludeRegex" | "directDns" | "remoteDns"
+        | "jsonMergePatch" | "profile" => json!({"type":"string"}),
+        "originGroupId" | "intervalHours" | "urlTestIntervalSec" => {
+            json!({"type":"integer","minimum":0})
+        }
+        "autoUpdate" | "includeAllNodes" | "hidden" | "replace" | "enabled" | "failuresOnly" => {
+            json!({"type":"boolean"})
+        }
         "dryRun" => {
             json!({"type":"boolean","description":"Validate only. Do not apply the change."})
         }

@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -20,7 +21,7 @@ var (
 
 func AllowedSetting(key string) bool {
 	switch key {
-	case "mixedPort", "tunMtu", "urlTestConcurrency", "systemProxyEnabled", "tunEnabled", "winBridgeEnabled", "allowLan", "strictRoute", "sniffEnabled", "resolveDestination", "bypassLan", "bypassLanInCore", "enableDnsRouting", "enableFakeDns", "perAppEnabled", "policyGroupsEnabled", "ipv6Mode", "tunStack", "ruleSetSource", "remoteDns", "directDns", "remoteDnsStrategy", "directDnsStrategy", "serverDomainStrategy", "tailscaleDetourMode", "tailscaleAcceptRoutes", "tailscaleExitNodeAllowLanAccess":
+	case "localDnsDomainSuffixes", "bypassLanCidrs", "mixedPort", "tunMtu", "urlTestConcurrency", "systemProxyEnabled", "tunEnabled", "winBridgeEnabled", "allowLan", "strictRoute", "sniffEnabled", "resolveDestination", "bypassLan", "bypassLanInCore", "enableDnsRouting", "enableFakeDns", "perAppEnabled", "policyGroupsEnabled", "ipv6Mode", "tunStack", "ruleSetSource", "remoteDns", "directDns", "remoteDnsStrategy", "directDnsStrategy", "serverDomainStrategy", "tailscaleDetourMode", "tailscaleAcceptRoutes", "tailscaleExitNodeAllowLanAccess":
 		return true
 	}
 	return false
@@ -50,6 +51,34 @@ func PatchSettings(current model.AppSettings, patch map[string]json.RawMessage) 
 		if err != nil || json.Unmarshal(b, &next) != nil {
 			return current, ErrConfig
 		}
+	}
+	if _, ok := patch["localDnsDomainSuffixes"]; ok {
+		v := agentmcp.DomainListLabel(next.LocalDnsDomainSuffixes)
+		if v == "[redacted]" {
+			return current, ErrConfig
+		}
+		parts := []string{}
+		for _, part := range strings.Split(v, ", ") {
+			if part != "" {
+				parts = append(parts, strings.ToLower(strings.Trim(part, ".")))
+			}
+		}
+		next.LocalDnsDomainSuffixes = strings.Join(parts, ", ")
+	}
+	if _, ok := patch["bypassLanCidrs"]; ok {
+		v := agentmcp.CIDRListLabel(next.BypassLanCidrs)
+		parts := []string{}
+		for _, part := range strings.Split(v, ", ") {
+			if part == "" {
+				continue
+			}
+			p, err := netip.ParsePrefix(part)
+			if err != nil || p.Bits() == 0 || p.Addr().Is4In6() {
+				return current, ErrConfig
+			}
+			parts = append(parts, p.Masked().String())
+		}
+		next.BypassLanCidrs = strings.Join(parts, ", ")
 	}
 	if raw, ok := patch["tailscaleDetourMode"]; ok {
 		var mode string

@@ -18,6 +18,10 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
+// A saved override only participates in candidates that actually enable policy mode.
+internal fun AppSettings.effectiveOverrideCandidate(): AppSettings =
+    if (policyGroupsEnabled || overrideJson.isEmpty()) this else copy(overrideJson = "")
+
 // Preview and subscription refresh must validate the same effective configuration.
 // Keep the caller's dispatcher so Room reads staged rows during a refresh.
 internal suspend fun HacBoxRepository.validateCandidateConfig(
@@ -29,8 +33,10 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
     overridePolicySelection: Triple<String, String, Long>? = null,
     overridePolicyGroup: PolicyGroupDto? = null,
     verifyPolicy: Boolean = false,
+    overrideWarnings: MutableList<String>? = null,
 ): Result<String> = runCatching {
-    ExternalControllerSettings.validateOverrideStructure(settings.overrideJson)
+    val effective = settings.effectiveOverrideCandidate()
+    ExternalControllerSettings.validateOverrideStructure(effective.overrideJson)
         ?.let { error(it) }
     if (settings.tailscale.enabled || settings.tailscale.controlUrl.isNotBlank()) {
         require(SingBoxConfigBuilder.isValidTailscaleControlUrl(settings.tailscale.controlUrl)) {
@@ -190,12 +196,14 @@ internal suspend fun HacBoxRepository.validateCandidateConfig(
     }
 
     val finalJson = if (policyMode) {
-        CoreBridge.applyConfigOverride(baseJson, settings.overrideJson, subHostsJson, primaryTag, settings.outboundMode.name).getOrThrow()
+        CoreBridge.applyConfigOverride(
+            baseJson, settings.overrideJson, subHostsJson, primaryTag, settings.outboundMode.name, overrideWarnings,
+        ).getOrThrow()
     } else {
         baseJson
     }
     CoreBridge.checkConfig(finalJson).getOrThrow()
-    ExternalControllerSettings.validateCandidateConfig(settings, finalJson)
+    ExternalControllerSettings.validateCandidateConfig(effective, finalJson)
         ?.let { conflictMsg -> error(conflictMsg) }
     if (verifyPolicy) checkRuleCandidate(settings, finalJson, CoreBridge::checkGroupInjections) { ruleSettings ->
         // Build against the same staged Room rows, template and file journal.

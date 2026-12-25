@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/hacrubin/hacbox/core-shared/agentmcp"
+	"github.com/hacrubin/hacbox/core-shared/override"
 )
 
 type AgentHostBridge interface {
@@ -172,7 +173,7 @@ func (a *mobileAgent) callHost(method, params string) (string, error) {
 
 func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 	write := agentmcp.Required(c.Method) > agentmcp.Read
-	if write {
+	if write && !strings.HasPrefix(c.Method, "agent/subscription/") && !strings.HasPrefix(c.Method, "agent/ruleset/") {
 		a.writes.Lock()
 		defer a.writes.Unlock()
 	}
@@ -180,14 +181,26 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 		return nil, agentmcp.RPCFailure(-32003)
 	}
 	var p struct {
-		ID, Domain, Server, Outbound, Peer, Level string
-		Limit                                     int
-		FailuresOnly, DryRun                      bool
+		URL, Method, ID, Domain, Server, Outbound, Peer, Level string
+		Limit                                                  int
+		FailuresOnly, DryRun                                   bool
 	}
 	if json.Unmarshal(c.Params, &p) != nil {
 		return nil, agentmcp.ErrInvalid
 	}
 	switch c.Method {
+	case "agent/diag/httpProbe", "agent/diag/egress":
+		instanceMu.RLock()
+		inst, ctx := mainBox, mainCtx
+		instanceMu.RUnlock()
+		if ctx == nil {
+			return nil, errRemote
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(c.Ctx, cancel)
+		defer stop()
+		return agentmcp.WebProbe(ctx, inst, p.Outbound, p.URL, p.Method, c.Method == "agent/diag/egress")
 	case "agent/diag/dns":
 		return lookupRemoteDNS(p.Domain, p.Server)
 	case "agent/diag/udp":
@@ -208,7 +221,7 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 			return agentmcp.TailscaleStatus(c.Ctx, inst)
 		}
 		return agentmcp.TailscalePing(c.Ctx, inst, p.Peer)
-	case "agent/core/resetNetwork", "agent/diag/closeConnection":
+	case "agent/core/resetNetwork", "agent/diag/closeConnection", "agent/diag/closeAll":
 		if c.Method == "agent/diag/closeConnection" && p.ID == "" {
 			return nil, agentmcp.ErrInvalid
 		}
@@ -219,6 +232,8 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 		if !p.DryRun {
 			if c.Method == "agent/core/resetNetwork" {
 				ResetNetwork()
+			} else if c.Method == "agent/diag/closeAll" {
+				CloseAllConnections()
 			} else {
 				ok = CloseConnection(p.ID)
 			}
@@ -227,11 +242,17 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 				return nil, err
 			}
 		}
-		return map[string]bool{"dryRun": p.DryRun, "success": ok}, nil
+		return map[string]any{"dryRun": p.DryRun, "success": ok, "valid": ok, "canUndo": false, "requiresReload": false, "wouldReload": false, "warnings": []string{}}, nil
 	}
 	var args map[string]json.RawMessage
 	if json.Unmarshal(c.Params, &args) != nil {
 		return nil, errRemote
+	}
+	if c.Method == "agent/override/set" {
+		args = map[string]json.RawMessage{"patch": c.Params}
+		if p.DryRun {
+			args["dryRun"] = json.RawMessage("true")
+		}
 	}
 	ticket := strconv.FormatUint(nextTicket.Add(1), 10)
 	a.tickets.Store(ticket, c)
@@ -293,4 +314,40 @@ func (a *mobileAgent) handle(c *agentmcp.Call) (any, error) {
 		}
 	}
 	return result, nil
+}
+func AgentOverrideReferencesPolicy(raw, tag string) (bool, error) {
+	var cfg override.Config
+	if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &cfg) != nil {
+		return false, agentmcp.ErrInvalid
+	}
+	return cfg.ReferencesPolicyGroup(tag), nil
+}
+
+func AgentOverrideViewJson(raw string) (string, error) {
+	v, err := agentmcp.OverrideView(raw)
+	if err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(v)
+	return string(data), err
+}
+func AgentPatchOverrideJson(raw, patch string, admin bool) (string, error) {
+	return agentmcp.PatchOverride(raw, json.RawMessage(patch), admin)
+}
+
+// Only WarningsJson is public MCP output. Config is used inside the Android
+// candidate validator and never passed to the remote response.
+type AgentOverrideCandidate struct {
+	Config       string
+	WarningsJson string
+}
+
+func AgentApplyOverride(config, raw, hosts, primary, mode string) (*AgentOverrideCandidate, error) {
+	var notes []string
+	out, err := applyConfigOverrideMode(config, raw, hosts, primary, mode, &notes)
+	if err != nil {
+		return nil, err
+	}
+	b, _ := json.Marshal(agentmcp.OverrideWarnings(notes))
+	return &AgentOverrideCandidate{Config: out, WarningsJson: string(b)}, nil
 }

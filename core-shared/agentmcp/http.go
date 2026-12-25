@@ -231,6 +231,9 @@ func (ep *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		need := Required(op)
+		if op == "agent/override/set" && args["jsonMergePatch"] != nil {
+			need = Admin
+		}
 		if need == 0 {
 			rpcError(w, id, -32602, "invalid parameters")
 			return
@@ -239,7 +242,7 @@ func (ep *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		valid := func() bool {
 			current := m.auth.Load()
 			return current != nil && current.epoch == state.epoch && Level(current.cfg.scope()) >= max(need, Level(scope)) &&
-				!(state.cfg.Android && (op == "agent/core/start" || op == "agent/core/stop" && !state.cfg.AllowRemoteStop))
+				!(state.cfg.Android && op == "agent/core/start") && (op != "agent/core/stop" || current.cfg.AllowRemoteStop)
 		}
 		if !valid() {
 			operationFailed(w, id, method, RPCFailure(-32003))
@@ -303,7 +306,7 @@ func rpcError(w http.ResponseWriter, id any, code int, msg string) {
 }
 
 // Reject duplicate fields before decoding dryRun and nested settings. Tool
-// arguments are scalars or objects; arrays are allowed in client metadata.
+// arrays retain their original JSON values for action-specific validation.
 func parseObject(d *json.Decoder, depth int) (object, bool) {
 	if first, e := d.Token(); e != nil || first != json.Delim('{') {
 		return nil, false
@@ -336,7 +339,7 @@ func objectBody(d *json.Decoder, depth int) (object, bool) {
 				return nil, false
 			}
 		case json.Delim('['):
-			var items []json.RawMessage
+			items := []json.RawMessage{}
 			for d.More() {
 				if len(items) >= 256 {
 					return nil, false

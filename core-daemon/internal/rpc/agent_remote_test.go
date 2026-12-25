@@ -223,7 +223,7 @@ func TestRemoteAgentHTTPWorkflow(t *testing.T) {
 	c := remoteLoopback(t, s)
 	c.rpc(t, "initialize", map[string]string{"protocolVersion": "2025-06-18"})
 	tools := c.rpc(t, "tools/list", nil)
-	if strings.Count(tools, `"name":"hacbox_`) != 9 {
+	if strings.Count(tools, `"name":"hacbox_`) != 10 {
 		t.Fatal("unexpected tool count")
 	}
 	for _, resource := range []string{"status", "routing", "recent-failures"} {
@@ -295,7 +295,7 @@ func TestRemoteAgentHTTPWorkflow(t *testing.T) {
 	if _, denied, _ := c.post("tools/call", invocation("settings", body)); !bytes.Contains(denied, []byte("-32003")) {
 		t.Fatal("revoked write lease still active")
 	}
-	t.Log("loopback MCP initialize, 9 tools, 3 resources, closed TCP, core DNS, SOCKS UDP, routing, dry run, lease, flushed write, audit, rollback and hot selections passed")
+	t.Log("loopback MCP initialize, 10 tools, 3 resources, closed TCP, core DNS, SOCKS UDP, routing, dry run, lease, flushed write, audit, rollback and hot selections passed")
 }
 
 func TestRemoteAgentOwnershipAndIsolation(t *testing.T) {

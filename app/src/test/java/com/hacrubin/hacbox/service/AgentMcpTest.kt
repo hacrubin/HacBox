@@ -8,7 +8,13 @@ import com.hacrubin.hacbox.data.model.NativeApiSettings
 import com.hacrubin.hacbox.data.model.RemoteMcpSettings
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import com.hacrubin.hacbox.data.model.TailscaleConfig
+import com.hacrubin.hacbox.data.repo.effectiveOverrideCandidate
+import com.hacrubin.hacbox.data.repo.renamePolicyTarget
+import com.hacrubin.hacbox.data.repo.renamePolicyRef
+import com.hacrubin.hacbox.data.repo.rewriteOverrideTargets
+import com.hacrubin.hacbox.data.sync.publishableRuleSetTags
 import com.hacrubin.hacbox.data.sync.CloudSyncMapper
+import com.hacrubin.hacbox.data.sync.sameRuleSetSource
 import com.hacrubin.hacbox.ui.screens.McpHeroState
 import com.hacrubin.hacbox.ui.screens.agentClientValue
 import com.hacrubin.hacbox.ui.screens.mcpHeroState
@@ -26,6 +32,149 @@ import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 
 class AgentMcpTest {
+    @Test fun sourceUrisRejectInvalidSyntaxWithoutEchoingInput() {
+        for (url in listOf("https://example.test/bad path", "https://example.test:65536", "file://example.test")) {
+            val failure = runCatching { requireAgentSourceUrl(url) }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+            assertEquals("""{"_agentError":"invalid_parameters"}""", agentErrorJson(failure as Exception))
+        }
+        requireAgentSourceUrl("http://127.0.0.1:8080/source")
+        requireAgentSourceUrl("https://example.test/source")
+    }
+
+    @Test fun overridePatchErrorsMapInvalidParamsVsCorruptStore() {
+        val emptyPatchErr = runCatching {
+            patchAgentOverride("""{"enabled":true}""", JsonObject(emptyMap()), false) { _, _, _ ->
+                throw Exception("invalid remote configuration")
+            }
+        }.exceptionOrNull()
+        assertEquals("""{"_agentError":"invalid_parameters"}""", agentErrorJson(emptyPatchErr as Exception))
+
+        val corruptStoreErr = runCatching {
+            patchAgentOverride("not-json", buildJsonObject { put("enabled", true) }, false) { _, _, _ ->
+                throw Exception("invalid remote configuration")
+            }
+        }.exceptionOrNull()
+        assertEquals("""{"_agentError":"operation_failed"}""", agentErrorJson(corruptStoreErr as Exception))
+    }
+
+    @Test fun regexCommasDoNotHideNodeTargets() {
+        val rule = "DOMAIN-REGEX,^[a-z]{2,4}\\.example\\.test$,node:7,no-resolve"
+        val root = buildJsonObject { putJsonArray("appendRules") { add(rule) } }
+        val next = rewriteOverrideTargets(root) { if (it == 7L) "node:8" else null }
+        assertEquals(rule.replace("node:7", "node:8"), next.getValue("appendRules").jsonArray.single().jsonPrimitive.content)
+    }
+
+    @Test fun policyRenameIsScopedToTheOwningGraph() {
+        val cfg = com.hacrubin.hacbox.data.model.ProxyConfig(
+            detourRef = "pg:demo", chainHops = listOf("node:4", "pg:demo", "pg:demo2"),
+        )
+        val owned = setOf(2L, 3L)
+        val global = cfg.renamePolicyTarget(1L, owned, 0L, "demo", "next")
+        assertEquals("pg:next", global.detourRef)
+        assertEquals(listOf("node:4", "pg:next", "pg:demo2"), global.chainHops)
+        assertSame(cfg, cfg.renamePolicyTarget(2L, owned, 0L, "demo", "next"))
+        assertSame(cfg, cfg.renamePolicyTarget(3L, owned, 2L, "demo", "next"))
+        assertEquals(global, cfg.renamePolicyTarget(2L, owned, 2L, "demo", "next"))
+        assertEquals("proxy", renamePolicyRef("proxy", "proxy", "next"))
+        assertEquals("node:4", renamePolicyRef("node:4", "node:4", "next"))
+    }
+
+    @Test fun partialRefreshSkipsStaleSuccessesAndFailuresButAtomicRefreshRejects() {
+        val old = listOf("keep", "edited", "deleted", "renamed").associateWith {
+            com.hacrubin.hacbox.data.db.CustomRuleSetEntity(it, url = "https://example.test/$it")
+        }
+        val live = old.toMutableMap().apply {
+            remove("deleted")
+            this["edited"] = getValue("edited").copy(url = "https://example.test/next")
+            this["renamed"] = getValue("renamed").copy(name = "new")
+        }
+        assertEquals(setOf("keep"), publishableRuleSetTags(old.keys, old, live, true))
+        assertTrue(publishableRuleSetTags(old.keys - "keep", old, live, true).isEmpty())
+        assertTrue(runCatching { publishableRuleSetTags(old.keys, old, live, false) }.isFailure)
+        assertEquals(setOf("keep"), publishableRuleSetTags(setOf("keep"), old, live, false))
+    }
+
+    @Test fun lateRuleSetDownloadsCheckSourceOnly() {
+        val entry = com.hacrubin.hacbox.data.db.CustomRuleSetEntity("demo", url = "https://example.test/rules")
+        assertTrue(sameRuleSetSource(entry, entry.copy(lastUpdatedMs = 42, fileSizeBytes = 1234)))
+        assertFalse(sameRuleSetSource(entry, null))
+        assertFalse(sameRuleSetSource(null, entry))
+        assertFalse(sameRuleSetSource(entry, entry.copy(url = "https://example.test/other")))
+        assertFalse(sameRuleSetSource(entry, entry.copy(format = "source")))
+    }
+
+    @Test fun dormantOverrideDoesNotBlockCandidateOrEraseSavedText() {
+        val saved = AppSettings().copy(policyGroupsEnabled = false, overrideJson = "{")
+        assertEquals("", saved.effectiveOverrideCandidate().overrideJson)
+        assertNull(ExternalControllerSettings.validateCandidateConfig(saved.effectiveOverrideCandidate(), null))
+        val enabled = saved.copy(policyGroupsEnabled = true)
+        assertNotNull(ExternalControllerSettings.validateCandidateConfig(enabled.effectiveOverrideCandidate(), null))
+        assertEquals("{", saved.overrideJson)
+    }
+
+    @Test fun actionPayloadsAndRuleEditingPreserveIdentityAndScope() {
+        val chain = Json.decodeFromString<AgentParams>(
+            """{"scope":"control","groupId":3,"hops":["pg:demo","node:42"],"dryRun":true}""",
+        )
+        assertEquals(listOf("pg:demo", "node:42"), chain.hops)
+        assertTrue(chain.dryRun)
+        val old = RoutingRuleEntity(12, "demo", false, 7, domains = "example.test", originGroupId = 3, profileId = "local")
+        val edit = AgentParams("control", name = "updated", enabled = true)
+        assertEquals(old.copy(name = "updated", enabled = true), edit.editRule(old))
+        val changed = edit.copy(matchType = "domain-suffix", value = "example.com", outbound = "direct").editRule(old)
+        assertEquals(12L, changed.id)
+        assertEquals(7, changed.orderIndex)
+        assertEquals("local", changed.profileId)
+        assertEquals(3L, changed.originGroupId)
+        assertTrue(changed.domains.isEmpty())
+        assertEquals("example.com", changed.domainSuffixes)
+        assertTrue(runCatching { edit.copy(outbound = "unknown").editRule(old) }.isFailure)
+    }
+
+    @Test fun policyPatchDoesNotResetMembershipOrMoveOrigin() {
+        val old = com.hacrubin.hacbox.data.model.PolicyGroupDto(
+            id = 8, tag = "demo", memberRefs = listOf("node:42"), originGroupId = 3, includeRegex = "example",
+        )
+        val patch = AgentParams("control", tag = "demo", hidden = true)
+        assertEquals(old.copy(hidden = true), patch.policy(old))
+        assertTrue(runCatching { patch.copy(originGroupId = 0).policy(old) }.isFailure)
+        assertTrue(runCatching { patch.copy(memberRefs = listOf("pg:demo")).policy(old) }.isFailure)
+        assertTrue(runCatching { patch.copy(type = "unsupported").policy(old) }.isFailure)
+    }
+
+    @Test fun historyTotalsAreNotDoubleCountedAndRanksAreBounded() {
+        val p = AgentParams("readonly", period = "week", tab = "domains", limit = 1)
+        val apps = listOf(com.hacrubin.hacbox.data.db.AppTrafficDailyEntity("day", "demo", 2, 3, 4, 5))
+        val rows = listOf(
+            com.hacrubin.hacbox.data.db.DomainTrafficDailyEntity("day", "example.test", 1),
+            com.hacrubin.hacbox.data.db.DomainTrafficDailyEntity("day", "example.com", 2),
+            com.hacrubin.hacbox.data.db.DomainTrafficDailyEntity("prior", "example.com", 3),
+        )
+        val view = agentTrafficView(p, apps, rows, emptyList())
+        assertEquals(14L, view.getValue("totalBytes").jsonPrimitive.long)
+        val item = view.getValue("items").jsonArray.single().jsonObject
+        assertEquals(5L, item.getValue("totalBytes").jsonPrimitive.long)
+        assertEquals("example.com", item.getValue("name").jsonPrimitive.content)
+        assertEquals(7L, agentTrafficDays(p.period))
+        assertTrue(runCatching { agentTrafficDays("invalid") }.isFailure)
+        assertTrue(runCatching { agentTrafficView(p.copy(limit = 51), apps, rows, emptyList()) }.isFailure)
+    }
+
+    @Test fun graphAndOverrideSnapshotsRetainTheirAuthorityAndRoutingProfiles() {
+        val store = AgentAuditStore(temp.root)
+        val snapshot = AgentSnapshot(
+            graph = true, groups = emptyList(), nodes = emptyList(), policies = emptyList(), rules = emptyList(),
+            profiles = listOf(com.hacrubin.hacbox.data.db.RoutingProfileEntity("demo", "demo")),
+        )
+        val id = store.save("agent/routing/profileCreate", "control", snapshot)
+        assertEquals(snapshot, store.load(id, "control"))
+        val raw = AgentSnapshot(example.agentBackup(setOf("override")), adminOnly = true, overrideEdit = true)
+        assertTrue(runCatching { store.save("agent/override/set", "control", raw) }.isFailure)
+        val admin = store.save("agent/override/set", "admin", raw)
+        assertTrue(runCatching { store.load(admin, "control") }.isFailure)
+    }
+
     @Test
     fun policyVisibilityAndDryRunRequireReachableLeaves() {
         val child = com.hacrubin.hacbox.data.model.OutboundGroupSnapshot(tag = "Child",

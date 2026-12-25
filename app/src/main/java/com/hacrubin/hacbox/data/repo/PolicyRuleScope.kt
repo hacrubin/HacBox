@@ -60,8 +60,10 @@ internal fun rewriteOverrideTargets(root: JsonObject, replace: (Long) -> String?
             val trimmed = line.trimStart()
             if (trimmed.startsWith("#") || trimmed.startsWith("{")) return@map item
             val fields = line.split(',').toMutableList()
-            val pos = when (fields.first().trim().uppercase()) {
-                "MATCH", "FINAL" -> 1
+            val kind = fields.first().trim().uppercase()
+            val pos = when {
+                kind == "MATCH" || kind == "FINAL" -> 1
+                kind.endsWith("-REGEX") -> fields.indexOfLast { !it.trim().equals("no-resolve", true) }.coerceAtLeast(2)
                 else -> 2
             }
             val target = fields.getOrNull(pos)?.trim() ?: return@map item

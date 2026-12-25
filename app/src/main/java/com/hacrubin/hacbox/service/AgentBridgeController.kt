@@ -10,6 +10,16 @@ import com.hacrubin.hacbox.HacBoxApp
 import com.hacrubin.hacbox.MainActivity
 import com.hacrubin.hacbox.R
 import com.hacrubin.hacbox.data.db.CustomRuleSetEntity
+import com.hacrubin.hacbox.data.db.ProxyGroupEntity
+import com.hacrubin.hacbox.data.db.ProxyProfileEntity
+import com.hacrubin.hacbox.data.db.RoutingProfileEntity
+import com.hacrubin.hacbox.data.sync.sameRuleSetSource
+import com.hacrubin.hacbox.data.model.PolicyGroupDto
+import com.hacrubin.hacbox.data.model.ProxyConfig
+import com.hacrubin.hacbox.data.model.ProxyProtocol
+import com.hacrubin.hacbox.data.model.TopologyCompileRequestDto
+import com.hacrubin.hacbox.data.parser.SubscriptionParser
+import com.hacrubin.hacbox.data.parser.ParsedProxy
 import com.hacrubin.hacbox.data.model.AppSettings
 import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.model.GroupType
@@ -87,10 +97,15 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
         }
     }
 
-    private suspend fun write(method: String, p: AgentParams): JsonObject = AgentAuditStore.writes.withLock {
+    private suspend fun write(method: String, p: AgentParams): JsonObject {
+        if (method.startsWith("agent/subscription/") || method.startsWith("agent/ruleset/")) return executeWrite(method, p)
+        return AgentAuditStore.writes.withLock { executeWrite(method, p) }
+    }
+
+    private suspend fun executeWrite(method: String, p: AgentParams): JsonObject {
         val s = repo.settings.current()
         val op = Mutation(method, p, s)
-        try {
+        return try {
             val result = op.execute()
             if (!p.dryRun) record(AgentAction(method, p.scope, op.failures == 0, op.snapshotId), s)
             result
@@ -103,6 +118,9 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
     private inner class Mutation(val method: String, val p: AgentParams, val settings: AppSettings) {
         var snapshotId = ""
         var failures = 0
+        private val warnings = mutableListOf<String>()
+        private var resultId: JsonPrimitive? = null
+        private var removed: Int? = null
         private var updated = 0
         private var reload = false
         private var stop = false
@@ -139,7 +157,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
             authorize()
             when (method) {
                 "agent/core/stop" -> {
-                    requireAgentPermission(settings.remoteMcp.allowRemoteStop)
+                    requireAgentPermission(p.scope == "admin" && settings.remoteMcp.allowRemoteStop)
                     stop = true
                 }
                 "agent/core/reload" -> {
@@ -155,19 +173,34 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 "agent/routing/profileSelect" -> replaceSettings(
                     settings.copy(activeRoutingProfileId = views.profile(p.profile).id), setOf("profile"),
                 )
-                "agent/routing/ruleSave", "agent/routing/ruleDelete", "agent/routing/ruleToggle" -> changeRules()
+                "agent/routing/ruleEdit", "agent/routing/ruleSave", "agent/routing/ruleDelete", "agent/routing/ruleToggle" -> changeRules()
                 "agent/routing/ruleMove" -> moveRule()
                 "agent/nodes/select" -> selectNode()
                 "agent/nodes/test" -> testNode()
                 "agent/policy/test", "agent/policy/select" -> policy()
                 "agent/tailscale/exitNodeSet" -> exitNode()
-                "agent/ruleset/update", "agent/ruleset/updateAll" -> app.cloudSync.withRuleSetMutation(preview = p.dryRun) { updateRulesets() }
+                "agent/ruleset/add", "agent/ruleset/delete", "agent/ruleset/update", "agent/ruleset/updateAll" -> updateRulesets()
+                "agent/subscription/add" -> addSubscription()
+                "agent/override/set" -> changeOverride()
+                "agent/subscription/importText", "agent/groups/create", "agent/groups/delete",
+                "agent/nodes/delete", "agent/nodes/removeFailed", "agent/nodes/deduplicate",
+                "agent/nodes/chainSave", "agent/nodes/detourSet", "agent/policy/save", "agent/policy/delete",
+                "agent/routing/profileCreate", "agent/routing/profileDelete", "agent/routing/profileBind" -> changeGraph()
                 "agent/subscription/refresh", "agent/subscription/refreshAll" -> refresh()
                 "agent/rollback/apply" -> app.cloudSync.withRuleSetMutation(preview = p.dryRun) { restore() }
                 else -> error("unsupported method")
             }
             return buildJsonObject {
                 put("success", failures == 0)
+                put("valid", failures == 0)
+                put("canUndo", snapshotId.isNotBlank())
+                put("wouldReload", reload)
+                putJsonArray("warnings") { warnings.forEach { add(it) } }
+                resultId?.let {
+                    put("id", it)
+                    if (method == "agent/subscription/add" || method == "agent/subscription/importText") put("groupId", it)
+                }
+                removed?.let { put("removed", it) }
                 if (updated > 0) {
                     put("updated", updated)
                     put("failed", failures)
@@ -187,14 +220,16 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                     val (origin, profile) = views.ruleScope(settings)
                     val before = repo.getAllRules()
                     val id = when (method) {
-                        "agent/routing/ruleSave" -> {
-                            val rule = p.rule(origin, profile, (before.maxOfOrNull { it.orderIndex } ?: -1) + 1)
+                        "agent/routing/ruleEdit", "agent/routing/ruleSave" -> {
+                            val rule = if (method.endsWith("Edit")) {
+                                p.editRule(before.agentRuleInScope(p.id, origin, profile))
+                            } else p.rule(origin, profile, (before.maxOfOrNull { it.orderIndex } ?: -1) + 1)
                             if (rule.outbound.startsWith("node:")) requireNotNull(repo.getProfile(rule.outbound.substringAfter(':').toLong()))
                             if (rule.outbound.startsWith("pg:")) {
                                 val groups = repo.effectivePolicyGroupsForSub(views.activeGroup(settings)).first
                                 require(groups.any { it.tag == rule.outbound.substringAfter(':') })
                             }
-                            if (rule.ruleSets.isNotBlank()) {
+                            if (rule.ruleSets.isNotBlank() && (method.endsWith("Save") || p.matchType == "rule-set")) {
                                 require(RuleSetManager.resolveRuleSetPathsReadOnly(app, listOf(rule.ruleSets), repo.getAllCustomRuleSets()).containsKey(rule.ruleSets))
                             }
                             repo.saveRule(rule)
@@ -305,19 +340,277 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
             }
         }
 
+        private suspend fun snapshotGroups(admin: Boolean) = repo.getAllGroups().map {
+            if (admin) it else ProxyGroupEntity(
+                id = it.id, name = "", routingProfileId = it.routingProfileId, finalOutbound = it.finalOutbound,
+            )
+        }
+
+        private suspend fun graphSnapshot(live: AppSettings, admin: Boolean): AgentSnapshot {
+            val remapsOverride = method.startsWith("agent/subscription/") || method == "agent/nodes/deduplicate"
+            val keys = mutableSetOf("selection", "profile", "policyGroupsEnabled")
+            if (remapsOverride) keys += "override"
+            return AgentSnapshot(
+                settings = live.agentBackup(keys),
+                rules = repo.getAllRules(), policies = repo.getAllPolicyGroups(),
+                groups = snapshotGroups(admin), nodes = repo.getAllProfiles(),
+                profiles = db.routingProfileDao().getAll(), graph = true, overrideEdit = remapsOverride, adminOnly = admin,
+            )
+        }
+
+        private suspend fun changeGraph() {
+            val admin = method.startsWith("agent/groups/") || method.startsWith("agent/subscription/")
+            requireAgentPermission(!admin || p.scope == "admin")
+            var before: AgentSnapshot? = null
+            suspend fun capture(live: AppSettings) {
+                authorize()
+                if (!p.dryRun) before = graphSnapshot(live, admin)
+            }
+            suspend fun finish(next: AppSettings, count: Int) {
+                if (count >= 0) removed = count
+                repo.validateCandidateConfig(app, next, verifyPolicy = true).checkedAgentConfig()
+                if (p.dryRun) throw PreviewComplete()
+                backup(requireNotNull(before))
+            }
+            try {
+                when (method) {
+                    "agent/nodes/deduplicate" -> {
+                        requireNotNull(db.groupDao().getById(p.groupId))
+                        repo.deduplicateGroupProfiles(p.groupId, ::capture, ::finish)
+                    }
+                    "agent/groups/delete", "agent/nodes/delete", "agent/nodes/removeFailed" ->
+                        repo.removeNodes(::capture, ::finish) {
+                            val ids = when (method) {
+                                "agent/groups/delete" -> {
+                                    val group = requireNotNull(db.groupDao().getById(p.groupId))
+                                    val rows = repo.getProfilesInGroup(group.id)
+                                    repo.deleteGroupRows(group)
+                                    rows
+                                }
+                                "agent/nodes/removeFailed" -> {
+                                    requireNotNull(db.groupDao().getById(p.groupId))
+                                    val rows = repo.getProfilesInGroup(p.groupId).filter { it.latencyMs == 0 }
+                                    repo.deleteFailedRows(p.groupId, controller.testingProfileIds.value)
+                                    rows
+                                }
+                                else -> listOf(requireNotNull(repo.getProfile(p.id.toLong())).also { db.profileDao().delete(it) })
+                            }.mapTo(hashSetOf()) { "node:" + it.id }
+                            if (ids.isNotEmpty()) require(repo.getAllProfiles().none {
+                                val config = repo.decodeConfigOrNull(it)
+                                config?.detourRef in ids || config?.chainHops?.any(ids::contains) == true
+                            })
+                        }
+                    else -> repo.configurationMutex.withLock {
+                        repo.settings.withWriteLock { live, publish ->
+                            db.withTransaction {
+                                capture(live)
+                                val next = editGraph(live)
+                                finish(next, -1)
+                                if (next != live) publish(next)
+                            }
+                        }
+                    }
+                }
+            } catch (_: PreviewComplete) {
+                // A preview unwinds Room before DataStore or traffic redirects are published.
+            }
+            reload = true
+        }
+
+        private suspend fun editGraph(live: AppSettings): AppSettings {
+            when (method) {
+                "agent/groups/create", "agent/subscription/importText" -> {
+                    val importing = method.endsWith("importText")
+                    require(p.groupId >= 0 && (p.groupId == 0L || p.groupName.isBlank()))
+                    val name = if (importing) p.groupName.ifBlank { "Imported" } else p.name
+                    require(name.isNotBlank())
+                    val groupId = if (p.groupId > 0 && importing) {
+                        require(db.groupDao().getById(p.groupId)?.groupType == GroupType.MANUAL)
+                        p.groupId
+                    } else db.groupDao().insert(ProxyGroupEntity(name = name, orderIndex = db.groupDao().count()))
+                    resultId = JsonPrimitive(groupId)
+                    if (importing) {
+                        val text = SubscriptionParser.unwrapSubscription(p.text)
+                        val structured = CoreBridge.parseGroupNodes(text)
+                        val parsed = structured.map { ParsedProxy(it.name, it.config) }
+                            .ifEmpty { SubscriptionParser.parseContent(text, name, nodesOnly = true) }
+                        require(parsed.isNotEmpty() && parsed.none { it.config.protocol.name == "CUSTOM" })
+                        val ids = repo.appendNodes(parsed, groupId, structured)
+                        updated = ids.size
+                        if (live.selectedProfileId <= 0) return live.copy(
+                            selectedProfileId = ids.first(), selectedGroupId = groupId,
+                            lastProfileByGroup = live.lastProfileByGroup + (groupId to ids.first()),
+                        )
+                    }
+                }
+                "agent/nodes/chainSave", "agent/nodes/detourSet" -> {
+                    val old = if (p.id.isEmpty()) null else requireNotNull(repo.getProfile(p.id.toLong()))
+                    val row = if (method.endsWith("chainSave")) {
+                        requireNotNull(db.groupDao().getById(p.groupId))
+                        require(p.name.isNotBlank() && p.hops.size >= 2 && (old == null || old.protocolEnum == ProxyProtocol.CHAIN))
+                        p.hops.forEach { checkRef(it) }
+                        val config = ProxyConfig(protocol = ProxyProtocol.CHAIN, chainHops = p.hops)
+                        (old ?: ProxyProfileEntity(
+                            groupId = p.groupId, name = p.name, protocol = ProxyProtocol.CHAIN.name,
+                            orderIndex = db.profileDao().nextOrderIndex(p.groupId),
+                        )).copy(groupId = p.groupId, name = p.name, configJson = repo.encodeConfig(config), latencyMs = -1)
+                    } else {
+                        require(old != null && old.protocolEnum != ProxyProtocol.CHAIN)
+                        val detour = requireNotNull(p.detour)
+                        if (detour.isNotEmpty()) checkRef(detour)
+                        val config = requireNotNull(repo.decodeConfigOrNull(old)).copy(detourRef = detour)
+                        old.copy(configJson = repo.encodeConfig(config), latencyMs = -1)
+                    }
+                    val id = if (old == null) db.profileDao().insert(row) else {
+                        db.profileDao().update(row)
+                        row.id
+                    }
+                    CoreBridge.compileUrlTestTopology(topology(id, row.groupId, live.policyGroupsEnabled), id, "probe")
+                        .checkedAgentConfig()
+                    resultId = JsonPrimitive(id)
+                }
+                "agent/policy/save", "agent/policy/delete" -> {
+                    val old = if (p.id.isEmpty()) null else repo.decodePolicyGroup(
+                        requireNotNull(db.policyGroupDao().getById(p.id.toLong())),
+                    )
+                    if (old != null && (method.endsWith("delete") || p.tag.trim() != old.tag) &&
+                        live.policyGroupsEnabled && live.overrideJson.isNotBlank() &&
+                        Libcore.agentOverrideReferencesPolicy(live.overrideJson, old.tag)
+                    ) throw AgentFailure(AgentError.CONFIG_REJECTED)
+                    if (method.endsWith("delete")) {
+                        require(old != null && old.originGroupId == 0L)
+                        val ref = "pg:" + old.tag
+                        require(repo.getAllRules().none { it.outbound == ref })
+                        require(repo.getAllGroups().none { it.finalOutbound == ref })
+                        require(repo.getAllPolicyGroups().none { ref in repo.decodePolicyGroup(it).memberRefs })
+                        require(repo.getAllProfiles().none {
+                            val c = repo.decodeConfigOrNull(it)
+                            c?.detourRef == ref || c?.chainHops?.contains(ref) == true
+                        })
+                        db.policyGroupDao().deleteById(old.id)
+                        if (db.policyGroupDao().count() == 0) return live.copy(policyGroupsEnabled = false)
+                    } else {
+                        val group = p.policy(old ?: PolicyGroupDto())
+                        val origin = group.originGroupId
+                        if (origin != 0L) require(db.groupDao().getById(origin)?.importMode == "FULL_CONFIG")
+                        group.sourceGroupIds.filter { it != -1L }.forEach { requireNotNull(db.groupDao().getById(it)) }
+                        group.memberRefs.filterNot { it in setOf("direct", "block", "proxy") }.forEach { checkRef(it) }
+                        // Saving a policy via MCP must leave the editor's rule bindings untouched.
+                        val id = repo.savePolicyGroup(group, emptySet(), -1L, "").getOrThrow()
+                        CoreBridge.compileTopology(topology(live.selectedProfileId, origin, true)).checkedAgentConfig()
+                        resultId = JsonPrimitive(id)
+                    }
+                }
+                "agent/routing/profileCreate" -> {
+                    require(p.name.isNotBlank() && p.defaultOutbound in setOf("proxy", "direct"))
+                    resultId = JsonPrimitive(repo.saveRoutingProfile(RoutingProfileEntity("", p.name, p.defaultOutbound)).id)
+                }
+                "agent/routing/profileBind" -> {
+                    val group = requireNotNull(db.groupDao().getById(p.groupId))
+                    require(group.groupType == GroupType.SUBSCRIPTION)
+                    val id = if (p.profile.isBlank()) "" else views.profile(p.profile).also { require(it.originGroupId == 0L) }.id
+                    db.groupDao().update(group.copy(routingProfileId = id))
+                }
+                "agent/routing/profileDelete" -> {
+                    val profile = views.profile(p.profile)
+                    require(profile.originGroupId == 0L && profile.id != RoutingProfileEntity.DEFAULT_ID)
+                    repo.deleteRoutingProfileRows(profile.id)
+                    if (live.activeRoutingProfileId == profile.id) return live.copy(activeRoutingProfileId = RoutingProfileEntity.DEFAULT_ID)
+                }
+                else -> throw IllegalArgumentException()
+            }
+            return live
+        }
+
+        private suspend fun checkRef(ref: String) {
+            when {
+                ref.startsWith("node:") -> requireNotNull(repo.getProfile(ref.substringAfter(':').toLong()))
+                ref.startsWith("pg:") -> require(repo.allEffectivePolicyGroups().any { it.tag == ref.substringAfter(':') })
+                else -> throw IllegalArgumentException()
+            }
+        }
+
+        private suspend fun topology(id: Long, groupId: Long, enabled: Boolean) = TopologyCompileRequestDto(
+            activeProfileId = id, activeGroupId = groupId, profiles = repo.topologyProfiles(),
+            policyGroups = repo.effectivePolicyGroupsForSub(groupId).first,
+            allPolicyGroups = repo.allEffectivePolicyGroups(), policyGroupsEnabled = enabled,
+        )
+
         private suspend fun updateRulesets() {
             requireAgentPermission(p.scope == "admin")
+            val adding = method.endsWith("/add")
+            val deleting = method.endsWith("/delete")
             val entries = repo.getAllCustomRuleSets().associateBy { it.tag }
-            val tags = (RuleSetManager.ALL_BUNDLED_TAGS + entries.keys).distinct()
+            val tags = if (adding || deleting) {
+                require(RuleSetManager.validateTag(p.tag) == p.tag && !RuleSetManager.isBundledTag(p.tag))
+                require((p.tag in entries) == deleting)
+                listOf(p.tag)
+            } else (RuleSetManager.ALL_BUNDLED_TAGS + entries.keys).distinct()
                 .filter { method.endsWith("All") || it == p.tag }
             require(tags.isNotEmpty())
-            val before = AgentSnapshot(tags = tags, entries = tags.mapNotNull(entries::get), adminOnly = true)
-            backup(before)
-            if (p.dryRun) return
-            app.cloudSync.refreshLocalRuleSets(
-                tags.map { entries[it] ?: CustomRuleSetEntity(tag = it, sourceType = "CATALOG") },
-                settings.ruleSetSource,
-                awaitReload = false, // Deferred until the MCP response is sent.
+            val targets = if (adding) {
+                requireAgentSourceUrl(p.url)
+                require(p.name.isNotBlank() && p.format in setOf("source", "binary"))
+                listOf(CustomRuleSetEntity(p.tag, name = p.name, url = p.url, format = p.format, mirrorAware = false))
+            } else tags.map { entries[it] ?: CustomRuleSetEntity(tag = it, sourceType = "CATALOG") }
+            suspend fun capture() {
+                val current = repo.getAllCustomRuleSets().associateBy { it.tag }
+                if (deleting) require(sameRuleSetSource(entries[p.tag], current[p.tag]))
+                backup(AgentSnapshot(tags = tags, entries = tags.mapNotNull(current::get), adminOnly = true))
+            }
+            if (deleting) {
+                app.cloudSync.withRuleSetMutation(preview = p.dryRun) {
+                    app.cloudSync.checkRuleSetRemoval(p.tag)
+                    capture()
+                    if (!p.dryRun) app.cloudSync.removeLocalRuleSet(p.tag, false, ::authorize)
+                }
+            } else if (p.dryRun) {
+                warnings += "Remote rule-set contents are validated on download."
+            } else {
+                app.cloudSync.refreshLocalRuleSets(
+                    targets, settings.ruleSetSource, awaitReload = false,
+                    expected = entries, beforePublish = ::capture, authorize = ::authorize,
+                )
+            }
+            reload = true
+        }
+
+        private suspend fun addSubscription() {
+            requireAgentPermission(p.scope == "admin")
+            requireAgentSourceUrl(p.url)
+            require(p.name.isNotBlank() && p.intervalHours in 1..720 && p.importMode in setOf("NODES_ONLY", "FULL_CONFIG"))
+            var before: AgentSnapshot? = null
+            try {
+                updated = repo.createAndFetchSubscriptionDetailed(
+                    p.name, p.url, p.importMode, p.autoUpdate, p.intervalHours, p.userAgent,
+                    beforeChange = {
+                        authorize()
+                        if (!p.dryRun) before = graphSnapshot(repo.settings.current(), true)
+                    },
+                    beforeCommit = { groupId, count ->
+                        authorize()
+                        resultId = JsonPrimitive(groupId)
+                        updated = count
+                        if (p.dryRun) throw PreviewComplete()
+                        backup(requireNotNull(before))
+                    },
+                ).getOrThrow().second
+            } catch (_: PreviewComplete) {
+                // Roll back the validated rows before publishing selection or traffic changes.
+            }
+            reload = true
+        }
+
+        private suspend fun changeOverride() {
+            val rawPatch = "jsonMergePatch" in p.patch
+            requireAgentPermission(!rawPatch || p.scope == "admin")
+            val raw = patchAgentOverride(settings.overrideJson, p.patch, p.scope == "admin", Libcore::agentPatchOverrideJson)
+            val next = settings.copy(overrideJson = raw)
+            controller.applyAgentSettings(
+                app, settings, next, p.dryRun, overrideWarnings = warnings,
+                backup = {
+                    backup(AgentSnapshot(settings.agentBackup(setOf("override")), overrideEdit = true, adminOnly = rawPatch))
+                },
                 authorize = ::authorize,
             )
             reload = true
@@ -331,20 +624,15 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
             }
             require(groups.isNotEmpty())
             if (p.dryRun) return
-            val before = db.withTransaction {
-                AgentSnapshot(
-                    settings.agentBackup(setOf("selection", "override")),
-                    rules = repo.getAllRules(), policies = repo.getAllPolicyGroups(),
-                    groups = repo.getAllGroups(), nodes = repo.getAllProfiles(), adminOnly = true,
-                )
-            }
-            backup(before)
             for (group in groups) {
                 if (!Libcore.agentCommitAllowed(p.ticket)) {
                     failures = groups.size - updated
                     break
                 }
-                val result = repo.refreshSubscriptionDetailed(group, ::authorize)
+                val result = repo.refreshSubscriptionDetailed(group, ::authorize) {
+                    if (snapshotId.isEmpty()) backup(graphSnapshot(repo.settings.current(), true))
+                    authorize()
+                }
                 if (result.isSuccess) updated++ else failures++
             }
             // Each subscription commits independently. A later provider failure must not
@@ -357,6 +645,10 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
             val id = p.snapshotId ?: audit.list(p.scope).first().snapshotId
             val saved = audit.load(id, p.scope)
             val next = settings.restoreAgentBackup(saved.settings)
+            if (p.scope == "control" && saved.overrideEdit && settings.overrideJson != next.overrideJson) {
+                fun merge(raw: String) = if (raw.isBlank()) null else Json.parseToJsonElement(raw).jsonObject["jsonMergePatch"]
+                requireAgentPermission(merge(settings.overrideJson) == merge(next.overrideJson))
+            }
             val before = db.withTransaction {
                 AgentSnapshot(
                     settings.agentBackup(saved.settings.keys),
@@ -371,11 +663,13 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                     },
                     selection = saved.selection?.let { selection(it.tag, it.origin).also { row -> require(row.id == it.id) } },
                     policies = saved.policies?.let { repo.getAllPolicyGroups() },
-                    groups = saved.groups?.let { repo.getAllGroups() },
+                    groups = saved.groups?.let { snapshotGroups(saved.adminOnly) },
                     nodes = saved.nodes?.let { repo.getAllProfiles() },
                     tags = saved.tags,
                     entries = repo.getAllCustomRuleSets().filter { it.tag in saved.tags },
                     adminOnly = saved.adminOnly,
+                    profiles = saved.profiles?.let { db.routingProfileDao().getAll() },
+                    graph = saved.graph, overrideEdit = saved.overrideEdit,
                 )
             }
             backup(before, keep = id)
@@ -389,6 +683,8 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                 if (!p.dryRun) controller.setTailscaleExitNode(stableId, exit, ::authorize).getOrThrow()
                 return
             }
+            saved.tags.filterNot { RuleSetManager.isBundledTag(it) || saved.entries.any { row -> row.tag == it } }
+                .forEach { app.cloudSync.checkRuleSetRemoval(it) }
             if (saved.tags.isNotEmpty() && !p.dryRun) {
                 // Rule-set snapshots are independent from settings/subscription snapshots.
                 require(saved.entries.all { it.tag in saved.tags && !RuleSetManager.isBundledTag(it.tag) })
@@ -396,6 +692,7 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                     audit.restoreFiles(id, saved, dir)
                     saved.tags.filterNot(RuleSetManager::isBundledTag).forEach { repo.deleteCustomRuleSet(it) }
                     saved.entries.forEach { repo.saveCustomRuleSet(it) }
+                    authorize()
                 }
                 reload = true
                 return
@@ -406,9 +703,27 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                         check(live == settings) { "Settings changed during rollback" }
                         repo.restoreAgentConfiguration(saved.nodes) {
                             saved.groups?.let { groups ->
+                                val liveGroups = repo.getAllGroups().associateBy { it.id }
+                                if (!saved.adminOnly) require(liveGroups.keys == groups.map { it.id }.toSet())
+                                val counters = repo.getAllProfiles().associateBy { it.id }
                                 db.groupDao().deleteAll()
-                                groups.forEach { db.groupDao().insert(it) }
-                                db.profileDao().insertAll(requireNotNull(saved.nodes))
+                                groups.forEach { row ->
+                                    // A Control undo can restore routing links, never an earlier subscription source.
+                                    val group = if (saved.adminOnly) row else liveGroups.getValue(row.id).copy(
+                                        routingProfileId = row.routingProfileId, finalOutbound = row.finalOutbound,
+                                    )
+                                    db.groupDao().insert(group)
+                                }
+                                db.profileDao().insertAll(requireNotNull(saved.nodes).map { node ->
+                                    val current = counters[node.id]?.takeIf { it.groupId == node.groupId }
+                                    if (current == null) node else node.copy(
+                                        uplinkBytes = current.uplinkBytes, downlinkBytes = current.downlinkBytes,
+                                    )
+                                })
+                            }
+                            saved.profiles?.let {
+                                db.routingProfileDao().deleteAll()
+                                db.routingProfileDao().upsertAll(it)
                             }
                             saved.policies?.let {
                                 db.policyGroupDao().deleteAll()
@@ -435,6 +750,9 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                             if ("selection" in saved.settings && next.selectedProfileId > 0) {
                                 requireNotNull(repo.getProfile(next.selectedProfileId))
                             }
+                            if (saved.overrideEdit && !saved.graph) repo.validateCandidateConfig(
+                                app, next.copy(policyGroupsEnabled = true, outboundMode = OutboundMode.RULE), verifyPolicy = true,
+                            ).checkedAgentConfig()
                             repo.validateCandidateConfig(app, next, verifyPolicy = true).checkedAgentConfig()
                             if (p.dryRun) throw PreviewComplete()
                             authorize()

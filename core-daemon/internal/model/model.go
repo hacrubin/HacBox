@@ -382,7 +382,8 @@ type AppSettings struct {
 	RemoteDnsStrategy       string          `json:"remoteDnsStrategy"` // AUTO | PREFER_IPV4 | PREFER_IPV6 | IPV4_ONLY | IPV6_ONLY
 	DirectDns               string          `json:"directDns"`
 	DirectDnsStrategy       string          `json:"directDnsStrategy"`
-	LocalDnsDomainSuffixes  string          `json:"localDnsDomainSuffixes,omitempty"`
+	LocalDnsDomainSuffixes  string          `json:"localDnsDomainSuffixes"`
+	BypassLanCidrs          string          `json:"bypassLanCidrs"`
 	ServerDomainStrategy    string          `json:"serverDomainStrategy"`
 	EnableDnsRouting        bool            `json:"enableDnsRouting"`
 	EnableFakeDns           bool            `json:"enableFakeDns"`

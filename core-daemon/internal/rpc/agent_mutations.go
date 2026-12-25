@@ -128,13 +128,41 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 			}
 		}
 		return nil
-	case "agent/routing/ruleSave", "agent/routing/dryRun":
+	case "agent/routing/ruleEdit", "agent/routing/ruleSave", "agent/routing/dryRun":
 		if method == "agent/routing/dryRun" && p.MatchType == "" && p.Value == "" {
 			return nil
 		}
 		group, _ := view.GetGroup(groupID)
 		_, profile := store.ResolveRouting(group, view.Rules(), view.RoutingProfiles(), st.PolicyGroupsEnabled, st.ActiveRoutingProfileID)
 		r := model.RoutingRule{Name: p.Name, Enabled: true, ProfileID: profile.ID, OriginGroupId: profile.OriginGroupId, Outbound: p.Outbound, UserManaged: true}
+		if method == "agent/routing/ruleEdit" {
+			scoped, _ := store.ResolveRouting(group, view.Rules(), view.RoutingProfiles(), st.PolicyGroupsEnabled, st.ActiveRoutingProfileID)
+			idx := slices.IndexFunc(scoped, func(old model.RoutingRule) bool { return formatID(old.ID) == p.ID })
+			if idx < 0 {
+				return agent.ErrInvalid
+			}
+			old := scoped[idx]
+			if p.Name != "" {
+				old.Name = p.Name
+			}
+			if p.Outbound != "" {
+				if !validAgentOutbound(view, p.Outbound) {
+					return agent.ErrConfig
+				}
+				old.Outbound = p.Outbound
+			}
+			if p.Enabled != nil {
+				old.Enabled = *p.Enabled
+			}
+			old.UserManaged = true
+			if p.MatchType == "" && p.Value == "" {
+				_, err := view.SaveRule(old)
+				return err
+			}
+			p.Outbound = old.Outbound
+			r.ID, r.OrderIndex, r.Name, r.Outbound, r.Enabled = old.ID, old.OrderIndex, old.Name, old.Outbound, old.Enabled
+			r.ProfileID, r.OriginGroupId = old.ProfileID, old.OriginGroupId
+		}
 		if !validAgentOutbound(view, p.Outbound) {
 			return agent.ErrConfig
 		}

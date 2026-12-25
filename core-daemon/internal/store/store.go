@@ -3038,19 +3038,17 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 func (s *Store) renamePolicyGroupRefsLocked(origin int64, oldTag, newTag string) {
 	oldRef, newRef := "pg:"+oldTag, "pg:"+newTag
 	rewrite := func(ref string) string {
-		if ref == oldRef || (ref == oldTag && ref != "proxy" && !strings.HasPrefix(ref, "node:") && !strings.HasPrefix(ref, "pg:")) {
+		value := strings.TrimSpace(ref)
+		if value == oldRef || (value == oldTag && value != "proxy" && !strings.HasPrefix(value, "node:") && !strings.HasPrefix(value, "pg:")) {
 			return newRef
 		}
 		return ref
 	}
-	// A node resolves a private group first and otherwise uses the global tag.
-	shadowed := make(map[int64]bool)
+	// Use the same ownership as Profiles, including a pending full sync.
+	owned := make(map[int64]bool)
 	for i := range s.data.PolicyGroups {
 		pg := &s.data.PolicyGroups[i]
 		if pg.OriginGroupId != origin {
-			if origin == 0 && pg.Tag == oldTag {
-				shadowed[pg.OriginGroupId] = true
-			}
 			continue
 		}
 		pg.Selected = rewrite(pg.Selected)
@@ -3066,13 +3064,14 @@ func (s *Store) renamePolicyGroupRefsLocked(origin int64, oldTag, newTag string)
 	}
 	for i := range s.data.Groups {
 		g := &s.data.Groups[i]
-		if g.ID == origin && g.FinalOutbound == oldRef {
-			g.FinalOutbound = newRef
+		owned[g.ID] = g.PendingSyncRouting || strings.EqualFold(g.ImportMode, "FULL_CONFIG")
+		if g.ID == origin {
+			g.FinalOutbound = rewrite(g.FinalOutbound)
 		}
 	}
 	for i := range s.data.Profiles {
 		p := &s.data.Profiles[i]
-		if (origin != 0 && p.GroupID != origin) || shadowed[p.GroupID] {
+		if origin != 0 && p.GroupID != origin || origin == 0 && owned[p.GroupID] {
 			continue
 		}
 		p.Config.DetourRef = rewrite(p.Config.DetourRef)

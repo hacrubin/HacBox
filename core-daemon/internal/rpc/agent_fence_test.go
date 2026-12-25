@@ -42,7 +42,7 @@ func TestAgentUndoToEmptyStore(t *testing.T) {
 
 func TestAgentRevokedWhileWaitingForCore(t *testing.T) {
 	s := testAgentServer(t)
-	setAgent(t, s, true, "control")
+	setAgent(t, s, true, "admin")
 	s.agent.mu.Lock()
 	ep := s.agent.ep
 	s.agent.mu.Unlock()

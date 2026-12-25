@@ -1080,6 +1080,13 @@ func NormalizeTargetRef(raw string, groupTags map[string]bool, nodeNameToID map[
 	return "proxy"
 }
 
+func (a ParsedRuleAtom) OutboundIndex() int {
+	if a.Kind == "MATCH" {
+		return 1
+	}
+	return 2 + strings.Count(a.Value, ",")
+}
+
 // ParseMihomoRuleLine parses a single Clash/Mihomo rule string such as:
 //   - "DOMAIN-SUFFIX,openai.com,AI 服务"
 //   - "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
@@ -1105,6 +1112,15 @@ func ParseMihomoRuleLine(raw string) (ParsedRuleAtom, bool) {
 	}
 	if len(parts) < 3 {
 		return ParsedRuleAtom{}, false
+	}
+	// A regex may itself contain commas (for example {2,4}).
+	if strings.HasSuffix(kind, "-REGEX") {
+		end := len(parts) - 1
+		for end > 2 && strings.EqualFold(parts[end], "no-resolve") {
+			end--
+		}
+		value := strings.TrimSpace(strings.Join(strings.Split(line, ",")[1:end], ","))
+		return ParsedRuleAtom{Kind: kind, Value: value, Outbound: parts[end], NoResolve: end < len(parts)-1}, value != "" && parts[end] != ""
 	}
 	noResolve := false
 	for _, extra := range parts[3:] {

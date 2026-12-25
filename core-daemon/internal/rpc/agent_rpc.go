@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,9 +16,25 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/store"
 	"github.com/hacrubin/hacbox/core-shared/agentmcp"
+	"github.com/hacrubin/hacbox/core-shared/override"
 )
 
 type agentParams struct {
+	raw                                                             json.RawMessage
+	ImportMode, GroupName, UserAgent, Type, Format, DefaultOutbound string
+	AutoUpdate                                                      bool
+	IntervalHours, URLTestIntervalSec                               int
+	OriginGroupID                                                   *int64
+	IncludeAllNodes, Hidden                                         *bool
+	Hops, MemberRefs                                                []string
+	SourceGroupIds                                                  []int64
+	IncludeRegex, ExcludeRegex, Detour                              *string
+
+	Replace                              *bool
+	PrependRules, AppendRules            json.RawMessage
+	Hosts, AppendNodeGroups              json.RawMessage
+	DirectDns, RemoteDns, JsonMergePatch json.RawMessage
+
 	ID         string
 	Mode       string
 	Action     string
@@ -131,11 +147,15 @@ func (s *Server) agentRequest(ep *agentEndpoint, method string, raw json.RawMess
 	if dec.Decode(&p) != nil {
 		return nil, &RPCError{Code: -32602, Message: "invalid parameters"}
 	}
+	p.raw = raw
+	if method == "agent/override/set" && len(p.JsonMergePatch) > 0 && scope != "admin" {
+		return nil, &RPCError{Code: -32003, Message: "permission denied"}
+	}
 	var value any
 	var err error
 	if need == agent.Read {
 		value, err = s.agentRead(method, raw, p.Limit, scope)
-	} else if method == "agent/policy/test" || method == "agent/nodes/test" {
+	} else if method == "agent/policy/test" || method == "agent/nodes/test" || strings.HasPrefix(method, "agent/subscription/") || strings.HasPrefix(method, "agent/ruleset/") {
 		// Probes may block on the network for tens of seconds. Never queue a hot
 		// selection behind one, or start unbounded overlapping probe batches.
 		value, err = s.agentWrite(ep, method, scope, p)
@@ -195,8 +215,8 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 				"lastUpdatedMs": rs.LastUpdatedMs,
 			})
 		}
-		return out, nil
-	case "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping":
+		return agentPage(raw, out), nil
+	case "agent/diag/httpProbe", "agent/diag/egress", "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping":
 		return s.agentDiagnostics(method, raw)
 	case "agent/ping":
 		return map[string]any{"pong": true, "protocolVersion": 1, "permission": scope}, nil
@@ -208,16 +228,25 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 		return agent.RedactLogs(s.engine.LogHub().Recent(), raw)
 	case "agent/diag/connections":
 		items := s.engine.Connections()
-		if limit > 0 && limit < len(items) {
+		if limit <= 0 || limit > 200 {
+			limit = 200
+		}
+		if limit < len(items) {
 			items = items[:limit]
 		}
 		return agent.RedactConnections(items), nil
-	case "agent/diag/egress":
-		v, err := s.dispatch("egress/inspect", nil)
-		if err != nil {
-			return nil, err
+	case "agent/override/get":
+		return agentmcp.OverrideView(s.store.Settings().OverrideJson)
+	case "agent/override/preview":
+		view, _ := s.store.PrepareSubscription()
+		warnings := []string{}
+		valid := s.checkOverride(view, &warnings) == nil
+		if !valid {
+			warnings = append(warnings, "Invalid RULE configuration or unresolved injection")
 		}
-		return agent.RedactEgress(v.(*model.EgressIpInfo)), nil
+		return map[string]any{"valid": valid, "warnings": warnings}, nil
+	case "agent/diag/trafficStats":
+		return s.agentTrafficStats(raw)
 	}
 	source := s.store
 	if method == "agent/route/explain" {
@@ -250,11 +279,23 @@ func (s *Server) agentRead(method string, raw json.RawMessage, limit int, scope 
 	if err != nil {
 		return nil, agent.ErrInvalid
 	}
+	switch rows := v.(type) {
+	case []map[string]any:
+		v = agentPage(raw, rows)
+	case map[string]any:
+		if rules, ok := rows["rules"].([]map[string]any); ok {
+			rows["rules"] = agentPage(raw, rules)
+		}
+	}
 	return v, nil
 }
 
 type agentSnapshot struct {
-	Action  agent.Action               `json:"action"`
+	// History reads the action first without decoding configuration or files.
+	Action   agent.Action `json:"action"`
+	Override *string      `json:"override,omitempty"`
+	Graph    bool         `json:"graph,omitempty"`
+
 	Backup  store.AgentBackup          `json:"backup"`
 	Files   []engine.RuleSetFileBackup `json:"files,omitempty"`
 	Entries []model.RuleSetEntry       `json:"entries,omitempty"`
@@ -294,11 +335,12 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 	}
 	history := s.history()
 	remote := ep != nil && ep.remote != nil
-	runtimeOnly := method == "agent/tailscale/exitNodeSet" || strings.HasPrefix(method, "agent/core/") || method == "agent/diag/closeConnection" || method == "agent/nodes/test" || method == "agent/policy/test"
+	runtimeOnly := method == "agent/tailscale/exitNodeSet" || strings.HasPrefix(method, "agent/core/") || method == "agent/diag/closeAll" || method == "agent/diag/closeConnection" || method == "agent/nodes/test" || method == "agent/policy/test"
 	ruleset := strings.HasPrefix(method, "agent/ruleset/")
 	sub := strings.HasPrefix(method, "agent/subscription/")
 	dry := p.DryRun || method == "agent/routing/dryRun"
 	action := agent.NewAction(method, scope, !runtimeOnly)
+	graph := graphChange(method)
 	var restore agentSnapshot
 	if method == "agent/rollback/apply" {
 		if p.SnapshotID == "" {
@@ -314,9 +356,10 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		if !restore.Action.CanUndo || restore.Action.ID != p.SnapshotID {
 			return nil, agent.ErrInvalid
 		}
-		sub = restore.Backup.Subscriptions != nil
+		graph = restore.Graph
+		sub = restore.Backup.Subscriptions != nil && !graph
 		ruleset = len(restore.Files) > 0 || len(restore.Entries) > 0
-		if (sub || ruleset || restore.Action.Scope == "admin") && scope != "admin" {
+		if (sub || ruleset || agent.Required(restore.Action.Method) == agent.Admin || restore.Action.Scope == "admin") && scope != "admin" {
 			return nil, agent.ErrDenied
 		}
 	}
@@ -328,6 +371,10 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 			return nil, err
 		}
 	}
+	if sub && method != "agent/rollback/apply" {
+		s.agent.writes.Lock()
+		defer s.agent.writes.Unlock()
+	}
 	var entries []model.RuleSetEntry
 	var backups []engine.RuleSetFileBackup
 	pending, updates := restore.Files, restore.Entries
@@ -336,11 +383,24 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		// never starves cross-process `.publish.lock` handoffs (3s timeout in NewServer).
 		var customBefore []model.RuleSetEntry
 		var targets []model.RuleSetEntry
-		if method != "agent/rollback/apply" && !dry {
+		adding, deleting := method == "agent/ruleset/add", method == "agent/ruleset/delete"
+		if adding {
+			entry, err := newRemoteEntry(p)
+			if err != nil {
+				return nil, err
+			}
+			targets = append(targets, entry)
+			if dry {
+				updates = append(updates, entry)
+			}
+		}
+		if method != "agent/rollback/apply" && !dry && !deleting {
 			customBefore = s.store.CustomRuleSets()
-			for _, rs := range s.rules.PreviewEntries(customBefore) {
-				if method == "agent/ruleset/updateAll" || rs.Tag == p.Tag {
-					targets = append(targets, rs)
+			if !adding {
+				for _, rs := range s.rules.PreviewEntries(customBefore) {
+					if method == "agent/ruleset/updateAll" || rs.Tag == p.Tag {
+						targets = append(targets, rs)
+					}
 				}
 			}
 			if len(targets) == 0 {
@@ -371,6 +431,10 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 			}
 		}
 
+		if method != "agent/rollback/apply" {
+			s.agent.writes.Lock()
+			defer s.agent.writes.Unlock()
+		}
 		if dry {
 			s.rulesMu.Lock()
 			defer s.rulesMu.Unlock()
@@ -386,6 +450,16 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 			for _, file := range pending {
 				backups = append(backups, s.rules.BackupLocalFiles(file.Tag))
 			}
+		} else if adding || deleting {
+			exists := slices.ContainsFunc(custom, func(rs model.RuleSetEntry) bool { return rs.Tag == p.Tag })
+			tag, e := engine.ValidateRuleSetTag(p.Tag)
+			if e != nil || tag != p.Tag || engine.IsBundledRuleSetTag(p.Tag) || exists != deleting {
+				return nil, agent.ErrInvalid
+			}
+			backups = append(backups, s.rules.BackupLocalFiles(p.Tag))
+			if deleting && !dry {
+				pending = append(pending, engine.RuleSetFileBackup{Tag: p.Tag, SrsAbsent: true, JsonAbsent: true})
+			}
 		} else if dry {
 			for _, rs := range s.rules.PreviewEntries(custom) {
 				if method == "agent/ruleset/updateAll" || rs.Tag == p.Tag {
@@ -393,10 +467,12 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 				}
 			}
 		} else {
-			if !reflect.DeepEqual(custom, customBefore) {
-				return nil, errors.New("custom rule-sets were modified concurrently during download; please retry")
-			}
 			for _, rs := range targets {
+				if !engine.IsBundledRuleSetTag(rs.Tag) && !slices.ContainsFunc(custom, func(e model.RuleSetEntry) bool {
+					return e.Tag == rs.Tag && e.URL == rs.URL && e.Format == rs.Format && e.SourceType == rs.SourceType
+				}) {
+					return nil, agent.ErrInvalid
+				}
 				backups = append(backups, s.rules.BackupLocalFiles(rs.Tag))
 			}
 		}
@@ -432,7 +508,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 	reload := !runtimeOnly || method == "agent/core/reload"
 	var hot *agentSelection
 	var trafficRemap map[int64]int64
-	if sub && !dry {
+	if (sub || graph) && !dry {
 		trafficRemap = make(map[int64]int64)
 	}
 	var saved bool
@@ -457,27 +533,97 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		}
 	}()
 	// Re-run the same mutation on a fresh view after a concurrent GUI commit.
+	result := map[string]any{"success": true, "dryRun": dry, "valid": true, "warnings": []string{}, "diffSummary": p.summary(action), "wouldReload": reload && s.engine.IsRunning(), "requiresReload": reload && s.engine.IsRunning(), "canUndo": false}
 	mutate := func(view *store.Store) (bool, error) {
 		hot = nil
 		if !s.agentActive(ep) {
 			return false, agent.ErrDenied
 		}
 		var backup store.AgentBackup
-		if !dry {
+		var oldOverride *string
+		if method == "agent/override/set" || restore.Override != nil {
+			raw := view.Settings().OverrideJson
+			oldOverride = &raw
+		}
+		if !dry && !ruleset && oldOverride == nil {
 			var err error
-			backup, err = view.AgentBackup(snapshotField, sub)
+			backup, err = view.AgentBackup(snapshotField, sub || graph)
 			if err != nil {
 				return false, err
 			}
 		}
+		if graph && scope == "control" && backup.Subscriptions != nil {
+			backup.Subscriptions.CustomRuleSets = nil
+			for i, g := range backup.Subscriptions.Groups {
+				backup.Subscriptions.Groups[i] = model.ProxyGroup{ID: g.ID, FinalOutbound: g.FinalOutbound, RoutingProfileID: g.RoutingProfileID}
+			}
+		}
 		switch {
 		case method == "agent/rollback/apply":
-			if err := view.RestoreAgentBackup(restore.Backup, snapshotField); err != nil {
-				return false, agent.ErrConfig
+			if !ruleset && restore.Override == nil {
+				if restore.Graph && restore.Action.Scope == "control" {
+					// Control may restore routing links, but never replace subscription sources.
+					data := restore.Backup.Subscriptions
+					if data == nil || len(data.Groups) != len(view.Groups()) {
+						return false, agent.ErrInvalid
+					}
+					for i, g := range data.Groups {
+						current, ok := view.GetGroup(g.ID)
+						if !ok {
+							return false, agent.ErrInvalid
+						}
+						current.FinalOutbound, current.RoutingProfileID = g.FinalOutbound, g.RoutingProfileID
+						data.Groups[i] = current
+					}
+				}
+				if err := view.RestoreAgentBackup(restore.Backup, snapshotField); err != nil {
+					return false, agent.ErrConfig
+				}
+			}
+			if restore.Override != nil {
+				var prior, live override.Config
+				_ = json.Unmarshal([]byte(*restore.Override), &prior)
+				_ = json.Unmarshal([]byte(*oldOverride), &live)
+				if scope != "admin" && prior.JsonMergePatch != live.JsonMergePatch {
+					return false, agent.ErrDenied
+				}
+				if _, err := view.UpdateSettings(func(st *model.AppSettings) { st.OverrideJson = *restore.Override }); err != nil {
+					return false, err
+				}
+			}
+			for _, file := range restore.Files {
+				if !engine.IsBundledRuleSetTag(file.Tag) && !slices.ContainsFunc(restore.Entries, func(e model.RuleSetEntry) bool { return e.Tag == file.Tag }) {
+					if err := removeAgentEntry(view, file.Tag); err != nil {
+						return false, err
+					}
+				}
+			}
+		case method == "agent/ruleset/delete":
+			if err := removeAgentEntry(view, p.Tag); err != nil {
+				return false, err
+			}
+		case method == "agent/override/set":
+			if err := setAgentOverride(view, p, scope); err != nil {
+				return false, err
+			}
+		case graph:
+			if err := s.mutateGraph(view, method, p, result); err != nil {
+				return false, err
 			}
 		case sub:
 			if err := s.applyAgentImports(view, imports); err != nil {
 				return false, err
+			}
+			if method == "agent/subscription/importText" || method == "agent/subscription/add" {
+				item := imports[0]
+				count := len(item.nodes)
+				if item.bundle != nil {
+					count = len(groupProfilesFrom(view, item.appliedGroupID))
+				}
+				result["id"] = item.appliedGroupID
+				result["groupId"] = item.appliedGroupID
+				result["updated"] = count
+				result["failed"] = 0
 			}
 		case !ruleset:
 			if err := s.mutateAgent(view, method, p); err != nil {
@@ -489,7 +635,14 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 				return false, err
 			}
 		}
-		allowEmpty := method == "agent/rollback/apply" || ruleset
+		if oldOverride != nil {
+			var warnings []string
+			if s.checkOverride(view, &warnings) != nil {
+				return false, agent.ErrConfig
+			}
+			result["warnings"] = warnings
+		}
+		allowEmpty := method == "agent/rollback/apply" || ruleset || graph
 		if err := s.agentCheck(view, allowEmpty); err != nil {
 			return false, err
 		}
@@ -523,7 +676,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		if trafficRemap != nil {
 			remapAgentTraffic(trafficRemap, backup.Subscriptions.Profiles, view.Profiles())
 		}
-		if err := history.Save(action.ID, agentSnapshot{Action: action, Backup: backup, Files: backups, Entries: entries}); err != nil {
+		if err := history.Save(action.ID, agentSnapshot{Override: oldOverride, Graph: graph, Action: action, Backup: backup, Files: backups, Entries: entries}); err != nil {
 			return false, err
 		}
 		saved = true
@@ -546,7 +699,6 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		// Hot policy/node selections switch in-place without restarting the core.
 		return reload && !remote && hot == nil, nil
 	}
-	result := map[string]any{"valid": true, "warnings": []string{}, "diffSummary": p.summary(action), "wouldReload": reload && s.engine.IsRunning()}
 	if runtimeOnly {
 		// Live operations have an audit receipt but no configuration to restore.
 		err = s.runAgentOperation(ep, method, p, ids, result, dry)
@@ -563,8 +715,9 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 		}
 		if hot != nil {
 			result["wouldReload"] = false
+			result["requiresReload"] = false
 		}
-		if ruleset && method != "agent/rollback/apply" {
+		if ruleset && method != "agent/rollback/apply" && method != "agent/ruleset/delete" {
 			result["warnings"] = []string{"Remote rule-set contents are validated on download."}
 		}
 		return result, nil
@@ -583,6 +736,7 @@ func (s *Server) agentWrite(ep *agentEndpoint, method, scope string, p agentPara
 						s.activeProfileID, s.activeProfile = hot.profileID, hot.name
 					}
 					result["wouldReload"] = false
+					result["requiresReload"] = false
 				} else if remote {
 					s.deferRemoteOperationLocked(ep, "", result)
 				} else if reload {
@@ -657,12 +811,17 @@ func (s *Server) checkAgentDesktopLocked(method string, next *store.Store) error
 }
 
 func probeableGroup(groups []model.OutboundGroupSnapshot, tag string) bool {
+	return len(probeGroupLeaves(groups, tag)) > 0
+}
+
+func probeGroupLeaves(groups []model.OutboundGroupSnapshot, tag string) []string {
+	var leaves []string
 	byTag := make(map[string][]string, len(groups))
 	for _, g := range groups {
 		byTag[g.Tag] = g.All
 	}
 	if _, ok := byTag[tag]; !ok {
-		return false
+		return nil
 	}
 	seen := map[string]bool{}
 	todo := []string{tag}
@@ -678,10 +837,10 @@ func probeableGroup(groups []model.OutboundGroupSnapshot, tag string) bool {
 			continue
 		}
 		if t != "" && t != "direct" && t != "block" {
-			return true
+			leaves = append(leaves, t)
 		}
 	}
-	return false
+	return leaves
 }
 
 type agentProbe struct {
@@ -785,6 +944,8 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 		return s.reloadCoreIfRunningLocked()
 	case "agent/core/resetNetwork":
 		s.engine.ResetNetwork()
+	case "agent/diag/closeAll":
+		s.engine.CloseAllConnections()
 	case "agent/diag/closeConnection":
 		if p.ID == "all" {
 			s.engine.CloseAllConnections()
@@ -809,13 +970,62 @@ func (s *Server) runAgentOperation(ep *agentEndpoint, method string, p agentPara
 		}
 		snap := s.stateSnapshot()
 		if method == "agent/nodes/test" {
-			result["nodes"] = agent.RedactNodes(snap, p.Group, "")
+			result["nodes"] = agentPage(nil, agent.RedactNodes(snap, p.Group, ""))
 		} else {
 			snap.RuntimeGroups = s.engine.OutboundGroups()
-			result["groups"] = agent.RedactPolicy(snap)
+			result["groups"] = agentPage(nil, agent.RedactPolicy(snap))
 		}
 	default:
 		return agent.ErrDenied
 	}
 	return nil
+}
+func agentPage(raw json.RawMessage, items []map[string]any) []map[string]any {
+	var p struct{ Offset, Limit int }
+	_ = json.Unmarshal(raw, &p)
+	if p.Limit <= 0 || p.Limit > 200 {
+		p.Limit = 50
+	}
+	start := min(len(items), max(p.Offset, 0))
+	return items[start:min(len(items), start+p.Limit)]
+}
+
+func (s *Server) agentTrafficStats(raw json.RawMessage) (any, error) {
+	var p struct {
+		Period, Tab string
+		Limit       int
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Limit < 0 || p.Limit > 50 || !slices.Contains([]string{"day", "week", "month"}, p.Period) {
+		return nil, agent.ErrInvalid
+	}
+	if p.Tab == "" {
+		p.Tab = "summary"
+	}
+	if p.Limit == 0 {
+		p.Limit = 50
+	}
+	v := s.traffic.Query(p.Period, time.Now())
+	items := []map[string]any{}
+	add := func(name string, up, down, du, dd int64) {
+		items = append(items, map[string]any{"name": name, "proxyUp": up, "proxyDown": down, "directUp": du, "directDown": dd, "totalBytes": up + down + du + dd})
+	}
+	switch p.Tab {
+	case "summary":
+	case "apps":
+		for _, a := range v.Apps {
+			add(agentmcp.Label(a.Label), a.ProxyUp, a.ProxyDown, a.DirectUp, a.DirectDown)
+		}
+	case "domains":
+		for _, a := range v.Domains {
+			add(agentmcp.DomainLabel(a.Domain), a.ProxyUp, a.ProxyDown, a.DirectUp, a.DirectDown)
+		}
+	case "nodes":
+		for id, n := range v.Nodes {
+			items = append(items, map[string]any{"id": id, "txBytes": n.TxBytes, "rxBytes": n.RxBytes, "totalBytes": n.TxBytes + n.RxBytes})
+		}
+	default:
+		return nil, agent.ErrInvalid
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i]["totalBytes"].(int64) > items[j]["totalBytes"].(int64) })
+	return map[string]any{"period": p.Period, "tab": p.Tab, "totalBytes": v.TotalBytes, "proxyUp": v.ProxyUp, "proxyDown": v.ProxyDown, "directUp": v.DirectUp, "directDown": v.DirectDown, "items": items[:min(len(items), p.Limit)]}, nil
 }

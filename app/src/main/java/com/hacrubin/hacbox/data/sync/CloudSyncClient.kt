@@ -51,6 +51,22 @@ internal data class PendingSyncSettingsIntent(
     val subsApplied: Boolean = false,
 )
 
+internal fun sameRuleSetSource(previous: CustomRuleSetEntity?, current: CustomRuleSetEntity?): Boolean =
+    previous?.url == current?.url && previous?.sourceType == current?.sourceType &&
+        previous?.format == current?.format && previous?.mirrorAware == current?.mirrorAware &&
+        previous?.name == current?.name && previous?.autoUpdateIntervalHours == current?.autoUpdateIntervalHours
+
+internal fun publishableRuleSetTags(
+    tags: Set<String>,
+    expected: Map<String, CustomRuleSetEntity>,
+    current: Map<String, CustomRuleSetEntity>,
+    allowPartial: Boolean,
+): Set<String> = tags.filterTo(linkedSetOf()) { tag ->
+    val unchanged = RuleSetManager.isBundledTag(tag) || sameRuleSetSource(expected[tag], current[tag])
+    check(unchanged || allowPartial) { "Rule-set source changed during download" }
+    unchanged
+}
+
 internal data class RuleSetPullPlan(
     val mustRedownload: Boolean,
     val explicitlyStaleOnFailure: Boolean,
@@ -584,7 +600,7 @@ class CloudSyncManager(
 
     internal suspend fun <T> updateRuleSets(action: suspend () -> Result<T>): Result<T> =
         try {
-            withRuleSetMutation(action = action)
+            action()
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -686,6 +702,8 @@ class CloudSyncManager(
         source: RuleSetSource,
         awaitReload: Boolean,
         allowPartial: Boolean = false,
+        expected: Map<String, CustomRuleSetEntity> = entries.associateBy { it.tag },
+        beforePublish: suspend () -> Unit = {},
         authorize: () -> Unit = {},
     ): List<CustomRuleSetEntity> {
         val staged = linkedMapOf<String, RuleSetManager.StagedRuleSet>()
@@ -708,13 +726,25 @@ class CloudSyncManager(
                 staged[file.entity.tag] = file
             }
             check(staged.isNotEmpty()) { "Failed to download rule-sets" }
-            val saved = staged.values.map { it.entity }
-            val failedTags = failed.mapNotNull { RuleSetManager.validateTag(it.tag) }
-            publishLocalRuleSets(staged.keys + failedTags, staged, awaitReload, authorize) {
-                (saved + failed).filterNot { RuleSetManager.isBundledTag(it.tag) }
-                    .forEach { repository.saveCustomRuleSet(it) }
+            return withRuleSetMutation {
+                authorize()
+                // Keep skipped files in staged for cleanup, outside the publish journal.
+                val current = repository.getAllCustomRuleSets().associateBy { it.tag }
+                val failedTags = failed.mapNotNull { RuleSetManager.validateTag(it.tag) }
+                val accepted = publishableRuleSetTags(staged.keys + failedTags, expected, current, allowPartial)
+                val ready = staged.filterKeys { it in accepted }
+                if (ready.isEmpty()) return@withRuleSetMutation emptyList()
+                val saved = ready.values.map { it.entity }
+                beforePublish()
+                publishLocalRuleSets(accepted, ready, awaitReload, authorize) {
+                    saved.filterNot { RuleSetManager.isBundledTag(it.tag) }
+                        .forEach { repository.saveCustomRuleSet(it) }
+                    failed.filter { it.tag in accepted }.forEach { entry ->
+                        current[entry.tag]?.let { repository.saveCustomRuleSet(it.copy(lastError = entry.lastError)) }
+                    }
+                }
+                saved
             }
-            return saved
         } finally {
             staged.values.forEach(RuleSetManager::cleanupStagedRuleSet)
         }
@@ -730,31 +760,41 @@ class CloudSyncManager(
 
     internal suspend fun saveLocalRuleSet(entry: CustomRuleSetEntity, source: RuleSetSource) = updateRuleSets {
         require(!RuleSetManager.isBundledTag(entry.tag))
-        Result.success(refreshLocalRuleSets(listOf(entry), source, awaitReload = true).single())
+        val expected = repository.getAllCustomRuleSets().associateBy { it.tag }
+        Result.success(refreshLocalRuleSets(listOf(entry), source, awaitReload = true, expected = expected).single())
     }
 
     internal suspend fun deleteLocalRuleSet(rawTag: String) = updateRuleSets {
+        withRuleSetMutation { removeLocalRuleSet(rawTag, awaitReload = true) }
+        Result.success(Unit)
+    }
+
+    internal suspend fun checkRuleSetRemoval(rawTag: String) {
         val tag = requireNotNull(RuleSetManager.validateTag(rawTag))
         require(!RuleSetManager.isBundledTag(tag))
-        publishLocalRuleSets(setOf(tag), awaitReload = true) { dir ->
-            val references = repository.getAllRules().filter { rule ->
-                com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.splitTokens(rule.ruleSets)
-                    .any { it.equals(tag, true) }
+
+        val references = repository.getAllRules().filter { rule ->
+            com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder.splitTokens(rule.ruleSets)
+                .any { it.equals(tag, true) }
+        }
+        check(references.isEmpty()) {
+            "Rule-set $tag is in use by " + references.take(3).joinToString { it.name.ifBlank { "#${it.id}" } }
+        }
+        val curSettings = repository.settings.current()
+        if (curSettings.policyGroupsEnabled && curSettings.overrideJson.isNotBlank()) {
+            val overrideTags = com.hacrubin.hacbox.service.CoreBridge.overrideRuleSetsIgnoringMode(curSettings.overrideJson)
+            check(overrideTags.none { it.equals(tag, ignoreCase = true) }) {
+                "Rule-set $tag is in use by config override"
             }
-            check(references.isEmpty()) {
-                "Rule-set $tag is in use by " + references.take(3).joinToString { it.name.ifBlank { "#${it.id}" } }
-            }
-            val curSettings = repository.settings.current()
-            if (curSettings.policyGroupsEnabled && curSettings.overrideJson.isNotBlank()) {
-                val overrideTags = com.hacrubin.hacbox.service.CoreBridge.overrideRuleSetsIgnoringMode(curSettings.overrideJson)
-                check(overrideTags.none { it.equals(tag, ignoreCase = true) }) {
-                    "Rule-set $tag is in use by config override"
-                }
-            }
+        }
+    }
+
+    internal suspend fun removeLocalRuleSet(tag: String, awaitReload: Boolean, authorize: () -> Unit = {}) {
+        publishLocalRuleSets(setOf(tag), awaitReload = awaitReload, authorize = authorize) { dir ->
+            checkRuleSetRemoval(tag)
             RuleSetManager.deleteLocalRuleSetInDir(dir, tag).getOrThrow()
             repository.deleteCustomRuleSet(tag)
         }
-        Result.success(Unit)
     }
 
     private val baseClient: OkHttpClient by lazy {

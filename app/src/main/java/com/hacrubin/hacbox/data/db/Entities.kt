@@ -166,6 +166,7 @@ data class DomainTrafficDailyEntity(
 )
 
 @Entity(tableName = "routing_profiles")
+@kotlinx.serialization.Serializable
 data class RoutingProfileEntity(
     @PrimaryKey val id: String,
     val name: String,

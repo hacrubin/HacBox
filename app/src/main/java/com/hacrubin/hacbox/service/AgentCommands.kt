@@ -34,6 +34,26 @@ internal fun agentErrorJson(failure: Exception): String {
 internal fun <T> Result<T>.checkedAgentConfig(): T =
     getOrElse { throw AgentFailure(AgentError.CONFIG_REJECTED) }
 
+internal fun requireAgentSourceUrl(url: String) {
+    val uri = java.net.URI.create(url)
+    require(uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrBlank())
+    require(uri.port == -1 || uri.port in 1..65535)
+}
+
+internal inline fun patchAgentOverride(
+    current: String,
+    patch: JsonObject,
+    admin: Boolean,
+    apply: (String, String, Boolean) -> String,
+): String = try {
+    apply(current, patch.toString(), admin)
+} catch (failure: Exception) {
+    val storedInvalid = current.isNotBlank() &&
+        runCatching { Json.parseToJsonElement(current) as? JsonObject }.getOrNull() == null
+    if (storedInvalid) throw failure
+    throw AgentFailure(AgentError.INVALID_PARAMETERS)
+}
+
 internal fun requireAgentPermission(allowed: Boolean) {
     if (!allowed) throw AgentFailure(AgentError.PERMISSION_DENIED)
 }
@@ -53,6 +73,29 @@ internal fun List<RoutingRuleEntity>.agentRuleInScope(id: String, origin: Long, 
 @Serializable
 internal data class AgentParams(
     val scope: String,
+    val url: String = "",
+    val userAgent: String = "",
+    val importMode: String = "",
+    val intervalHours: Int = 24,
+    val autoUpdate: Boolean = false,
+    val groupName: String = "",
+    val text: String = "",
+    val type: String? = null,
+    val hops: List<String> = emptyList(),
+    val detour: String? = null,
+    val sourceGroupIds: List<Long>? = null,
+    val memberRefs: List<String>? = null,
+    val includeAllNodes: Boolean? = null,
+    val includeRegex: String? = null,
+    val excludeRegex: String? = null,
+    val urlTestIntervalSec: Int? = null,
+    val hidden: Boolean? = null,
+    val originGroupId: Long? = null,
+    val defaultOutbound: String = "proxy",
+    val format: String = "",
+    val period: String = "",
+    val tab: String = "summary",
+    val patch: JsonObject = JsonObject(emptyMap()),
     val ticket: String = "",
     val method: String = "",
     val success: Boolean = false,
@@ -317,4 +360,32 @@ internal fun AppSettings.restoreAgentBackup(backup: JsonObject): AppSettings {
         overrideJson = backup["override"]?.jsonPrimitive?.content ?: next.overrideJson,
         tailscale = next.tailscale.copy(exitNode = backup["exit"]?.jsonPrimitive?.content ?: next.tailscale.exitNode),
     )
+}
+
+internal fun AgentParams.editRule(old: RoutingRuleEntity): RoutingRuleEntity {
+    val target = outbound.ifBlank { old.outbound }
+    val title = name.ifBlank { old.name }
+    require(agentLabel(target) == target && agentLabel(title) == title)
+    require(target in setOf("direct", "proxy", "block") || target.startsWith("node:") || target.startsWith("pg:"))
+    val updated = if (matchType.isEmpty() && value.isEmpty()) old else {
+        copy(name = title, outbound = target).rule(old.originGroupId, old.profileId, old.orderIndex)
+    }
+    return updated.copy(
+        id = old.id, profileId = old.profileId, name = title, outbound = target, enabled = enabled ?: old.enabled,
+    )
+}
+
+internal fun AgentParams.policy(old: com.hacrubin.hacbox.data.model.PolicyGroupDto): com.hacrubin.hacbox.data.model.PolicyGroupDto {
+    require(tag.isNotBlank() && type in setOf(null, "selector", "urltest", "fallback"))
+    require(originGroupId == null || originGroupId >= 0 && (old.id == 0L || originGroupId == old.originGroupId))
+    require(urlTestIntervalSec == null || urlTestIntervalSec > 0)
+    val updated = old.copy(
+        tag = tag.trim(), type = type ?: old.type, includeAllNodes = includeAllNodes ?: old.includeAllNodes,
+        sourceGroupIds = sourceGroupIds ?: old.sourceGroupIds, memberRefs = memberRefs ?: old.memberRefs,
+        includeRegex = includeRegex ?: old.includeRegex, excludeRegex = excludeRegex ?: old.excludeRegex,
+        intervalSec = urlTestIntervalSec ?: old.intervalSec, hidden = hidden ?: old.hidden,
+        originGroupId = originGroupId ?: old.originGroupId,
+    )
+    require("pg:" + updated.tag !in updated.memberRefs)
+    return updated
 }

@@ -15,6 +15,8 @@ Find profile IDs with `hacbox-cli rule list --json` and select one with `hacbox-
 
 Find subscription IDs with `hacbox-cli group list --json`. Refreshing subscriptions and updating rule sets require admin access. Run `hacbox-cli subscription refresh <group-id>` or `hacbox-cli ruleset update <tag>` for one entry. Even a subscription preview can contact the provider. Use `hacbox-cli subscription refresh-all` or `hacbox-cli ruleset update-all` only when the user intends to update every entry.
 
+For chain and policy edits, pass arrays as JSON, for example `hacbox-cli node chain-save --group-id 1 --name relay --hops '["node:10","node:42"]' --dry-run`. Use `override preview` before editing. For diagnostics use `diag http-probe https://example.com --outbound node:42` or `diag traffic-stats week --tab nodes --limit 10`. Use the authenticated MCP transport for subscriptions and private node text to keep them out of shell history.
+
 For a stdio MCP host, merge this entry into its server configuration. Use the installed executable path if the host cannot resolve it.
 
 ```json

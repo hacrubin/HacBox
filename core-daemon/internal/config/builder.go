@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -170,7 +171,7 @@ func BuildRuntimeConfig(
 			if tunIPv6 {
 				excludes = append(excludes, "fe80::/10", "ff00::/8")
 			}
-			tunObj["route_exclude_address"] = excludes
+			tunObj["route_exclude_address"] = append(excludes, extraBypassCIDRs(settings, tunIPv6)...)
 		}
 		inbounds = append(inbounds, tunObj)
 	}
@@ -808,6 +809,9 @@ func buildDnsObjectWithTailscaleTags(
 	}
 
 	dnsRules := []any{}
+	if suffixes := SplitTokens(settings.LocalDnsDomainSuffixes); len(suffixes) > 0 {
+		dnsRules = append(dnsRules, map[string]any{"domain_suffix": suffixes, "action": "route", "server": "dns-local"})
+	}
 	addClientQuerySuppression := func(qTypes, ruleSets, domains, suffixes, keywords []string) {
 		if len(clientInbounds) == 0 || len(qTypes) == 0 {
 			return
@@ -1766,4 +1770,24 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+func extraBypassCIDRs(settings model.AppSettings, v6 bool) []string {
+	var out []string
+	for _, token := range SplitTokens(settings.BypassLanCidrs) {
+		p, err := netip.ParsePrefix(token)
+		if err != nil || p.Bits() == 0 || p.Addr().Is6() && !v6 {
+			continue
+		}
+		reserved := false
+		for _, prefix := range []string{"172.19.0.0/30", "fdfe::/126", "198.18.0.0/15", "fc00::/18", "100.64.0.0/10", "fd7a:115c:a1e0::/48"} {
+			if p.Overlaps(netip.MustParsePrefix(prefix)) {
+				reserved = true
+				break
+			}
+		}
+		if !reserved {
+			out = append(out, p.Masked().String())
+		}
+	}
+	return out
 }

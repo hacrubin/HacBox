@@ -143,6 +143,8 @@ func scrubField(v any, secret Secrets, field string) any {
 			return "[redacted]"
 		}
 		switch field {
+		case "prependRules", "appendRules":
+			return ruleLabel(x)
 		case "remoteDns", "directDns":
 			return RedactDNS(x)
 		case "domains", "domainSuffixes":
@@ -178,16 +180,16 @@ func Level(permission string) int {
 
 func Required(method string) int {
 	switch method {
-	case "agent/mode/get", "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping", "agent/ping", "agent/status", "agent/nodes/list", "agent/groups/list", "agent/policy/list",
+	case "agent/override/get", "agent/override/preview", "agent/diag/httpProbe", "agent/diag/trafficStats", "agent/mode/get", "agent/appProxy/installed", "agent/diag/recent", "agent/diag/dns", "agent/diag/udp", "agent/tailscale/status", "agent/tailscale/ping", "agent/ping", "agent/status", "agent/nodes/list", "agent/groups/list", "agent/policy/list",
 		"agent/routing/get", "agent/route/explain", "agent/ruleset/list", "agent/appProxy/list", "agent/settings/get",
 		"agent/diag/logs", "agent/diag/connections", "agent/diag/egress", "agent/diag/traffic", "agent/rollback/list", "agent/audit/list":
 		return Read
-	case "agent/tailscale/exitNodeSet", "agent/core/start", "agent/core/stop", "agent/core/reload", "agent/core/resetNetwork",
+	case "agent/nodes/delete", "agent/nodes/removeFailed", "agent/nodes/deduplicate", "agent/nodes/chainSave", "agent/nodes/detourSet", "agent/policy/save", "agent/policy/delete", "agent/override/set", "agent/routing/ruleEdit", "agent/routing/profileCreate", "agent/routing/profileDelete", "agent/routing/profileBind", "agent/diag/closeAll", "agent/tailscale/exitNodeSet", "agent/core/start", "agent/core/reload", "agent/core/resetNetwork",
 		"agent/mode/set", "agent/nodes/select", "agent/nodes/test", "agent/policy/select", "agent/policy/test",
 		"agent/routing/ruleSave", "agent/routing/ruleDelete", "agent/routing/ruleToggle", "agent/routing/ruleMove", "agent/routing/profileSelect", "agent/routing/dryRun",
 		"agent/appProxy/update", "agent/settings/update", "agent/diag/closeConnection", "agent/rollback/apply":
 		return Control
-	case "agent/subscription/add", "agent/subscription/refresh", "agent/subscription/refreshAll", "agent/subscription/importText", "agent/ruleset/update", "agent/ruleset/updateAll":
+	case "agent/groups/create", "agent/groups/delete", "agent/ruleset/add", "agent/ruleset/delete", "agent/core/stop", "agent/subscription/add", "agent/subscription/refresh", "agent/subscription/refreshAll", "agent/subscription/importText", "agent/ruleset/update", "agent/ruleset/updateAll":
 		return Admin
 	}
 	return 0

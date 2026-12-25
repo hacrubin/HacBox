@@ -404,6 +404,7 @@ type Server struct {
 
 	urlTestMu     sync.Mutex
 	urlTestCancel context.CancelFunc
+	urlTestRefs   map[int64]int
 
 	refreshMu           sync.Mutex
 	refreshingGroups    map[int64]bool
@@ -5562,7 +5563,15 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		for _, prof := range s.store.Profiles() {
 			expected[prof.ID] = prof
 		}
+		var ids []int64
+		for _, leaf := range probeGroupLeaves(s.engine.OutboundGroups(), strings.TrimSpace(p.GroupTag)) {
+			if id, ok := topology.ParseProfileIDFromTag(leaf); ok {
+				ids = append(ids, id)
+			}
+		}
+		release := s.trackURLTests(ids)
 		s.opMu.Unlock()
+		defer release()
 		var dirty int32
 		delays, err := s.engine.TestOutboundGroupStream(ctx, strings.TrimSpace(p.GroupTag), st.UrlTestUrl, timeoutMs, conc, func(tag string, ms int) {
 			if pid, ok := topology.ParseProfileIDFromTag(tag); ok {
@@ -6413,10 +6422,46 @@ func (s *Server) checkAndAutoUpdateDueSubscriptions() int {
 	return updated
 }
 
+// Register under opMu before releasing the candidate snapshot. A graph
+// commit takes the same lock, while the network work runs outside it.
+func (s *Server) trackURLTests(ids []int64) func() {
+	s.urlTestMu.Lock()
+	defer s.urlTestMu.Unlock()
+	if s.urlTestRefs == nil {
+		s.urlTestRefs = make(map[int64]int)
+	}
+	for _, id := range ids {
+		s.urlTestRefs[id]++
+	}
+	return func() {
+		s.urlTestMu.Lock()
+		defer s.urlTestMu.Unlock()
+		for _, id := range ids {
+			s.urlTestRefs[id]--
+			if s.urlTestRefs[id] == 0 {
+				delete(s.urlTestRefs, id)
+			}
+		}
+	}
+}
+
+func (s *Server) retesting(ids map[int64]bool) bool {
+	s.urlTestMu.Lock()
+	defer s.urlTestMu.Unlock()
+	for id := range ids {
+		if s.urlTestRefs[id] > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) runUrlTestBatch(profileIDs []int64) (any, error) {
 	s.opMu.Lock()
 	probeGen := s.runtimeGen
+	release := s.trackURLTests(profileIDs)
 	s.opMu.Unlock()
+	defer release()
 	publish := func(profile model.ProxyProfile, ms int, live bool) bool {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()

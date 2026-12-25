@@ -146,6 +146,11 @@ func TestPermissionsAndEpoch(t *testing.T) {
 	}
 	cfg.AllowRemoteStop = true
 	configure()
+	if call(stop) {
+		t.Fatal("control must not stop a remote core")
+	}
+	cfg.WriteLeaseLevel = "admin"
+	configure()
 	for _, extra := range []string{`,"dryRun":false,"dryRun":true`, `,"dryrun":true`, `,"dryRun":null`, `,"dryRun":"true"`} {
 		if call(strings.Replace(stop, `"stop"`, `"stop"`+extra, 1)) {
 			t.Fatal("invalid preview")
@@ -159,7 +164,7 @@ func TestPermissionsAndEpoch(t *testing.T) {
 	if call(stop) {
 		t.Fatal("expired lease")
 	}
-	cfg.Permission = "control"
+	cfg.Permission = "admin"
 	configure()
 	result := make(chan bool, 1)
 	go func() { result <- call(stop) }()
@@ -198,7 +203,7 @@ func TestCatalogAndRedaction(t *testing.T) {
 			}
 		}
 	}
-	if len(catalog()) != 9 || len(resources) != 3 {
+	if len(catalog()) != 10 || len(resources) != 3 {
 		t.Fatal("catalog size")
 	}
 	raw, _ := json.Marshal(catalog())
@@ -209,6 +214,8 @@ func TestCatalogAndRedaction(t *testing.T) {
 			for _, key := range strings.Fields(a.required) {
 				args[key] = "x"
 				switch key {
+				case "hops":
+					args[key] = []string{"node:1", "node:2"}
 				case "groupId", "position":
 					args[key] = 1
 				case "enabled":
@@ -244,7 +251,7 @@ func TestResponsePrecedesReload(t *testing.T) {
 	addr := ln.Addr().String()
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
-	if err = m.Configure(Config{Local: true, LocalPort: port, Permission: "control"}, keys, nil); err != nil {
+	if err = m.Configure(Config{Local: true, LocalPort: port, Permission: "admin", AllowRemoteStop: true}, keys, nil); err != nil {
 		t.Fatal(err)
 	}
 	req, _ := http.NewRequest("POST", "http://"+addr+"/mcp", strings.NewReader(stop))
@@ -363,7 +370,7 @@ func TestLeaseExpiresAtCommit(t *testing.T) {
 		return nil, errors.New("denied")
 	})
 	defer m.Close()
-	cfg := Config{Funnel: true, Permission: "readonly", WriteLeaseLevel: "control", WriteLeaseUntilMs: expiredAt.UnixMilli()}
+	cfg := Config{Funnel: true, Permission: "readonly", AllowRemoteStop: true, WriteLeaseLevel: "admin", WriteLeaseUntilMs: expiredAt.UnixMilli()}
 	if e := m.Configure(cfg, keys, nil); e != nil {
 		t.Fatal(e)
 	}
@@ -413,5 +420,31 @@ func TestFailedLocalRebindKeepsListeners(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil || resp.StatusCode != 200 || !bytes.Contains(body, []byte(`"result"`)) {
 		t.Fatal("original listener unavailable")
+	}
+}
+func TestOverrideArgumentsAndEmptyArrays(t *testing.T) {
+	keys := credentials(t)
+	calls := 0
+	m := New(func(c *Call) (any, error) {
+		calls++
+		if !strings.Contains(string(c.Params), `"appendRules":[]`) {
+			t.Fatal("lost explicit clear")
+		}
+		return object{"success": true}, nil
+	})
+	defer m.Close()
+	if err := m.Configure(Config{Tailnet: true, Permission: "control"}, keys, nil); err != nil {
+		t.Fatal(err)
+	}
+	ep := &endpoint{manager: m, kind: "tailnet", verify: func(context.Context, string) bool { return true }}
+	for _, extra := range []string{`,"jsonMergePatch":""`, ""} {
+		payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hacbox_override","arguments":{"action":"set","appendRules":[]` + extra + `}}}`
+		w := request(ep, "/mcp", keys.BearerToken, payload, nil)
+		if strings.Contains(w.Body.String(), `"isError":true`) != (extra != "") {
+			t.Fatal("wrong patch permission")
+		}
+	}
+	if calls != 1 {
+		t.Fatal("privileged patch reached handler")
 	}
 }

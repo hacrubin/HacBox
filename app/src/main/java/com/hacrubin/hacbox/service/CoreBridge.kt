@@ -708,10 +708,17 @@ object CoreBridge {
         subHostsJson: String = "",
         primaryTag: String = "proxy",
         mode: String,
+        warnings: MutableList<String>? = null,
     ): Result<String> = runCatching {
         if (overrideJson.isBlank() && subHostsJson.isBlank()) return@runCatching configJson
         ensureInitialized()
-        Libcore.applyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, mode)
+        if (warnings == null) {
+            Libcore.applyConfigOverrideModeJson(configJson, overrideJson, subHostsJson, primaryTag, mode)
+        } else {
+            val candidate = Libcore.agentApplyOverride(configJson, overrideJson, subHostsJson, primaryTag, mode)
+            warnings.addAll(json.decodeFromString<List<String>>(candidate.warningsJson))
+            candidate.config
+        }
     }
 
     fun checkGroupInjections(configJson: String, overrideJson: String) {

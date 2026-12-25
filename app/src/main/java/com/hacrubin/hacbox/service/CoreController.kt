@@ -971,9 +971,18 @@ class CoreController(
         dryRun: Boolean,
         backup: () -> Unit,
         authorize: () -> Unit,
+        overrideWarnings: MutableList<String>? = null,
     ) = withConfigurationWrite {
         repository.settings.withWriteLock { live, publish ->
             check(live == expected)
+            // An override can be edited while dormant. Validate its future RULE
+            // graph under the same locks as the live candidate and publication.
+            if (live.overrideJson != next.overrideJson || overrideWarnings != null) {
+                repository.validateCandidateConfig(
+                    context, next.copy(policyGroupsEnabled = true, outboundMode = OutboundMode.RULE),
+                    verifyPolicy = true, overrideWarnings = overrideWarnings,
+                ).checkedAgentConfig()
+            }
             repository.validateCandidateConfig(
                 context, next, requireNodeForPreview = true,
                 verifyPolicy = next.policyGroupsEnabled && (

@@ -474,6 +474,23 @@ func TestFullConfigFinalOutboundLifecycle(t *testing.T) {
 	}
 }
 
+func TestRenameDoesNotStealPendingSubscriptionTargets(t *testing.T) {
+	s := &Store{staged: true}
+	s.data.Groups = []model.ProxyGroup{{ID: 1, PendingSyncRouting: true}, {ID: 2, ImportMode: "FULL_CONFIG"}}
+	s.data.PolicyGroups = []model.PolicyGroup{{ID: 1, Tag: "old"}}
+	for _, owner := range []int64{1, 2} {
+		s.data.Profiles = append(s.data.Profiles, model.ProxyProfile{ID: owner, GroupID: owner, Config: model.ProxyConfig{DetourRef: "pg:old", ChainHops: []string{"pg:old"}}})
+	}
+	if _, err := s.SavePolicyGroup(model.PolicyGroup{ID: 1, Tag: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range s.data.Profiles {
+		if p.Config.DetourRef != "pg:old" || p.Config.ChainHops[0] != "pg:old" {
+			t.Fatal("rewrote private target")
+		}
+	}
+}
+
 func TestRenamePolicyGroupRespectsSubscriptionScope(t *testing.T) {
 	s := &Store{staged: true}
 	for _, origin := range []int64{0, 1, 2} {

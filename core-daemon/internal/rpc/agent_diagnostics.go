@@ -42,9 +42,9 @@ func (s *Server) agentStatus(snap model.StateSnapshot, scope string) map[string]
 
 func (s *Server) agentDiagnostics(method string, raw json.RawMessage) (any, error) {
 	var p struct {
-		Domain, Server, Outbound, Peer, Keyword string
-		Limit, Offset                           int
-		FailuresOnly                            bool
+		URL, Method, Domain, Server, Outbound, Peer, Keyword string
+		Limit, Offset                                        int
+		FailuresOnly                                         bool
 	}
 	if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
 		return nil, agent.ErrInvalid
@@ -58,6 +58,13 @@ func (s *Server) agentDiagnostics(method string, raw json.RawMessage) (any, erro
 	ctx, inst := s.engine.AgentRuntime()
 	if inst == nil && method != "agent/tailscale/status" {
 		return nil, errAgentCoreStopped
+	}
+	// WebProbe owns the shared eight-second budget, including redirects.
+	if method == "agent/diag/httpProbe" || method == "agent/diag/egress" {
+		if p.Outbound == "" {
+			p.Outbound = s.engine.PrimaryTag()
+		}
+		return agentmcp.WebProbe(ctx, inst, p.Outbound, p.URL, p.Method, method == "agent/diag/egress")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

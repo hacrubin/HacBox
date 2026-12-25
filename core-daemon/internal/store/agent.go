@@ -116,7 +116,10 @@ func (s *Store) RestoreAgentBackup(b AgentBackup, include func(string) bool) err
 		}
 		// Retired IDs may still redirect late traffic from the previous runtime.
 		nextID := s.data.NextProfileID
+		custom, nextGroup := s.data.CustomRuleSets, s.data.NextGroupID
 		s.data = clonePersistedData(*b.Subscriptions)
+		s.data.CustomRuleSets = custom
+		s.data.NextGroupID = max(nextGroup, s.data.NextGroupID)
 		s.data.NextProfileID = max(nextID, s.data.NextProfileID)
 		for i, p := range s.data.Profiles {
 			if v, ok := live[p.ID]; ok && v.GroupID == p.GroupID {

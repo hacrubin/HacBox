@@ -272,6 +272,44 @@ func ApplyToPolicyGroups(groups []topology.PolicyGroupInput, cfg Config) []topol
 	return out
 }
 
+// ReferencesPolicyGroup checks destinations, never matcher values or comments.
+func (cfg Config) ReferencesPolicyGroup(tag string) bool {
+	if !cfg.Enabled || tag == "" {
+		return false
+	}
+	for _, g := range cfg.AppendNodeGroups {
+		if strings.TrimSpace(g.TargetGroupTag) == tag {
+			return true
+		}
+		for _, ref := range g.MemberRefs {
+			if strings.TrimSpace(ref) == "pg:"+tag {
+				return true
+			}
+		}
+	}
+	known := map[string]bool{tag: true}
+	for i, lines := range [][]string{cfg.PrependRules, cfg.AppendRules} {
+		for _, raw := range lines {
+			line := strings.TrimSpace(raw)
+			if strings.HasPrefix(line, "{") {
+				var obj struct{ Outbound string }
+				if json.Unmarshal([]byte(line), &obj) == nil && obj.Outbound == tag {
+					return true
+				}
+				continue
+			}
+			atom, ok := subscription.ParseMihomoRuleLine(line)
+			if !ok || i == 0 && atom.Kind == "MATCH" {
+				continue
+			}
+			if target, ok := resolveOverrideTargetTag(atom.Outbound, known, ""); ok && target == tag {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // RewriteRuleNode edits only the parsed outbound field. An empty replacement
 // means that the reference belongs to an unaffected subscription.
 func RewriteRuleNode(line string, replace func(int64) string) string {
@@ -291,10 +329,7 @@ func RewriteRuleNode(line string, replace func(int64) string) string {
 		return line
 	}
 	fields := strings.Split(line, ",")
-	pos := 2
-	if atom.Kind == "MATCH" {
-		pos = 1
-	}
+	pos := atom.OutboundIndex()
 	fields[pos] = strings.Replace(fields[pos], atom.Outbound, next, 1)
 	return strings.Join(fields, ",")
 }

@@ -265,6 +265,7 @@ func (s *Server) attachRemoteRuntime() {
 }
 
 type remoteUpdate struct {
+	AllowRemoteStop                             *bool
 	LocalEnabled, TailnetEnabled, FunnelEnabled *bool
 	LocalPort, TailnetPort, FunnelPort          *int
 	Permission                                  *string
@@ -293,6 +294,7 @@ func (s *Server) patchRemote(cfg *agentmcp.Config, raw json.RawMessage) error {
 	assignRemote(&cfg.TailnetPort, p.TailnetPort)
 	assignRemote(&cfg.FunnelPort, p.FunnelPort)
 	assignRemote(&cfg.Permission, p.Permission)
+	assignRemote(&cfg.AllowRemoteStop, p.AllowRemoteStop)
 	if p.Permission != nil || !cfg.Enabled() {
 		cfg.WriteLeaseLevel, cfg.WriteLeaseUntilMs = "", 0
 	}
@@ -367,7 +369,7 @@ func (s *Server) remoteStatusLocked() map[string]any {
 	return map[string]any{
 		"localEnabled": cfg.Local, "tailnetEnabled": cfg.Tailnet, "funnelEnabled": cfg.Funnel,
 		"localPort": cfg.LocalPort, "tailnetPort": cfg.TailnetPort, "funnelPort": cfg.FunnelPort,
-		"permission": cfg.Permission, "writeLeaseUntilMs": cfg.WriteLeaseUntilMs,
+		"permission": cfg.Permission, "allowRemoteStop": cfg.AllowRemoteStop, "writeLeaseUntilMs": cfg.WriteLeaseUntilMs,
 		"localState": st.Local, "tailnetState": st.Tailnet, "funnelState": st.Funnel,
 		"activeRequests": st.Active, "totalRequests": st.Requests, "funnelAllowed": st.FunnelAllowed,
 		"tailscaleRunning": tailscaleRunning, "tailscaleHttpsMissing": tailscaleHttpsMissing,

@@ -472,7 +472,7 @@ func BuildRuntimeConfigWithScopedTopology(
 			if tunIPv6 {
 				excludes = append(excludes, "fe80::/10", "ff00::/8")
 			}
-			tunObj["route_exclude_address"] = excludes
+			tunObj["route_exclude_address"] = append(excludes, extraBypassCIDRs(settings, tunIPv6)...)
 		}
 		inbounds = append(inbounds, tunObj)
 	}

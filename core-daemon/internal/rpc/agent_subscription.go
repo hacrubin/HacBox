@@ -17,7 +17,7 @@ type agentImport struct {
 	group          model.ProxyGroup
 	nodes          []model.ProxyProfile
 	appendOnly     bool
-	previousUpdate int64
+	appliedGroupID int64
 	bundle         *subscription.ParsedBundle
 }
 
@@ -25,8 +25,20 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 	var groups []model.ProxyGroup
 	switch method {
 	case "agent/subscription/add":
-		groups = []model.ProxyGroup{{Type: model.GroupSubscription, Name: p.Name, SubscriptionUrl: p.URL, AutoUpdateIntervalHr: 24}}
+		if strings.TrimSpace(p.Name) == "" || p.ImportMode != "FULL_CONFIG" && p.ImportMode != "NODES_ONLY" || p.IntervalHours < 0 || p.IntervalHours > 720 {
+			return nil, agent.ErrInvalid
+		}
+		if p.IntervalHours == 0 {
+			p.IntervalHours = 24
+		}
+		groups = []model.ProxyGroup{{Type: model.GroupSubscription, Name: p.Name, SubscriptionUrl: p.URL, ImportMode: p.ImportMode, UserAgent: p.UserAgent, AutoUpdate: p.AutoUpdate, AutoUpdateIntervalHr: p.IntervalHours}}
 	case "agent/subscription/importText":
+		if p.GroupID < 0 || p.GroupID > 0 && p.GroupName != "" {
+			return nil, agent.ErrInvalid
+		}
+		if p.GroupName != "" {
+			p.Name = p.GroupName
+		}
 		groups = []model.ProxyGroup{{ID: p.GroupID, Name: p.Name, Type: model.GroupManual}}
 	default:
 		for _, g := range s.store.Groups() {
@@ -47,9 +59,9 @@ func (s *Server) prepareAgentImports(method string, p agentParams) ([]agentImpor
 	for _, g := range groups {
 		var nodes []parser.ParsedProxy
 		manual := g.Type == model.GroupManual
-		item := agentImport{appendOnly: manual, previousUpdate: g.LastUpdatedMs}
+		item := agentImport{appendOnly: manual}
 		if manual {
-			nodes = parser.ParseSubscriptionContent(p.Text)
+			nodes = parser.ParseSubscriptionContentWithOptions(p.Text, true)
 			if g.Name == "" {
 				g.Name = "Imported"
 			}
@@ -120,18 +132,18 @@ func prepareAgentBundle(raw string, port int, userAgent string) (*subscription.P
 }
 
 func (s *Server) applyAgentImports(view *store.Store, imports []agentImport) error {
-	for _, item := range imports {
+	for i, item := range imports {
 		g := item.group
 		var err error
 		if g.ID == 0 {
 			g, err = view.CreateGroup(g)
 		} else {
 			current, ok := view.GetGroup(g.ID)
-			if !ok || current.Type != g.Type || current.SubscriptionUrl != g.SubscriptionUrl || current.ImportMode != g.ImportMode {
+			if !ok || current.Type != g.Type || !item.appendOnly && (current.SubscriptionUrl != g.SubscriptionUrl || current.ImportMode != g.ImportMode) {
 				return agent.ErrInvalid
 			}
 			if !item.appendOnly {
-				if current.UserAgent != g.UserAgent || current.LastUpdatedMs != item.previousUpdate {
+				if current.UserAgent != g.UserAgent {
 					return agent.ErrInvalid
 				}
 				current.LastUpdatedMs = g.LastUpdatedMs
@@ -142,6 +154,7 @@ func (s *Server) applyAgentImports(view *store.Store, imports []agentImport) err
 		if err != nil {
 			return err
 		}
+		imports[i].appliedGroupID = g.ID
 		if item.bundle != nil {
 			bundle := *item.bundle
 			// Resolving detours updates parsed proxies. Retry from the original input.
