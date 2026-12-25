@@ -785,6 +785,7 @@ pub fn modal_sheet<S: 'static>(
         .box_shadow(t.shadows.popover)
         .box_shadow(t.shadows.popover_ambient)
         .hit()
+        .on_press(|_: &mut S| {})
         .child(header)
         .child(col().w_full().min_h(0.0).shrink().gap(12.0).children(body));
 
@@ -805,16 +806,23 @@ pub fn modal_sheet<S: 'static>(
         );
     }
 
+    // Mount the dismiss scrim as a sibling behind `sheet` so clicking disabled controls
+    // or empty whitespace inside the dialog never bubbles to `on_close`.
     let backdrop = el()
         .key(format!("{}-backdrop", spec.key))
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(t.scrim)
+        .on_press(on_close);
+
+    let overlay = el()
+        .key(format!("{}-overlay", spec.key))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .padding(20.0)
-        .on_press(on_close)
+        .child(backdrop)
         .child(sheet);
 
-    layer.push(backdrop);
+    layer.push(overlay);
 }
 
 /// Unified borderless modal form group (`t.block`, `18pt` continuous corners, zero outer border)

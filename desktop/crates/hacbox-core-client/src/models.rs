@@ -61,6 +61,15 @@ pub struct ProxyConfig {
     pub extra: BTreeMap<String, Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyRuleEdit {
+    pub id: i64,
+    pub profile_id: String,
+    pub expected_outbound: String,
+    pub bind: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyGroup {

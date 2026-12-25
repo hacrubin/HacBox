@@ -1701,6 +1701,22 @@ impl CoreClient {
         self.call_state_snapshot(rpc_method::POLICY_SAVE, json!({ "group": group }), None)
     }
 
+    pub fn policy_save_with_rules(
+        self: &Arc<Self>,
+        group: &PolicyGroup,
+        edits: &[crate::models::PolicyRuleEdit],
+    ) -> CoreResult<StateSnapshot> {
+        if edits.is_empty() {
+            return self.policy_save(group);
+        }
+        // An older daemon must reject the whole edit instead of ignoring a new field.
+        self.call_state_snapshot(
+            rpc_method::POLICY_SAVE_WITH_RULES,
+            json!({ "group": group, "edits": edits }),
+            None,
+        )
+    }
+
     pub fn policy_delete(self: &Arc<Self>, id: i64) -> CoreResult<StateSnapshot> {
         self.call_state_snapshot(rpc_method::POLICY_DELETE, json!({ "id": id }), None)
     }

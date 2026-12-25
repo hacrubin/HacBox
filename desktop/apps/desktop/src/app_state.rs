@@ -658,11 +658,14 @@ pub struct PolicyGroupDraft {
     pub member_refs: Vec<String>,
     /// `"current_sub"` | `"sub"` | `"all"` | `"manual"`
     pub node_source: String,
+    pub source_touched: bool,
     pub source_group_ids: Vec<i64>,
     pub idle_timeout_sec: i64,
     pub interrupt_exist_connections: bool,
     pub filter_info_nodes: bool,
     pub bound_rule_ids: Vec<i64>,
+    // Original rule state, captured before any edits or incoming state sync.
+    pub initial_rules: Vec<hacbox_core_client::PolicyRuleEdit>,
     pub advanced_open: bool,
     /// `0` = Main form, `1` = Select Nodes sub-modal, `2` = Bind Rules sub-modal
     pub sub_view: u8,
@@ -670,6 +673,77 @@ pub struct PolicyGroupDraft {
 }
 
 impl PolicyGroupDraft {
+    fn canonical_members(refs: &[String]) -> Vec<String> {
+        let mut seen = HashSet::new();
+        refs.iter()
+            .map(|raw| {
+                let r = raw.trim();
+                if r.eq_ignore_ascii_case("direct") {
+                    "direct"
+                } else if r.eq_ignore_ascii_case("reject") || r.eq_ignore_ascii_case("block") {
+                    "block"
+                } else {
+                    r
+                }
+            })
+            .filter(|r| !r.is_empty() && seen.insert(*r))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn references_policy(raw: &str, tag: &str) -> bool {
+        let ob = raw.trim();
+        if let Some(name) = ob.strip_prefix("pg:") {
+            return !tag.is_empty() && name == tag;
+        }
+        !tag.is_empty()
+            && ob == tag
+            && !["proxy", "block", "direct", "tailscale", "reject"]
+                .iter()
+                .any(|v| ob.eq_ignore_ascii_case(v))
+            && !ob.starts_with("node:")
+            && !ob
+                .strip_prefix("node_")
+                .is_some_and(|v| v.parse::<i64>().is_ok_and(|id| id > 0))
+    }
+
+    fn snapshot_rules(
+        tag: &str,
+        origin: Option<i64>,
+        rules: &[RoutingRule],
+    ) -> Vec<hacbox_core_client::PolicyRuleEdit> {
+        rules
+            .iter()
+            .filter(|r| r.origin_group_id.unwrap_or_default() == origin.unwrap_or_default())
+            .map(|r| hacbox_core_client::PolicyRuleEdit {
+                id: r.id,
+                profile_id: r
+                    .profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or("default")
+                    .into(),
+                expected_outbound: r.outbound.clone(),
+                bind: Self::references_policy(&r.outbound, tag),
+            })
+            .collect()
+    }
+
+    pub fn rule_edits(&self) -> Vec<hacbox_core_client::PolicyRuleEdit> {
+        let selected: HashSet<_> = self.bound_rule_ids.iter().copied().collect();
+        self.initial_rules
+            .iter()
+            .filter_map(|old| {
+                let bind = selected.contains(&old.id);
+                (bind != old.bind).then(|| hacbox_core_client::PolicyRuleEdit {
+                    bind,
+                    ..old.clone()
+                })
+            })
+            .collect()
+    }
+
     fn source_mode(include_all: bool, ids: &[i64]) -> &'static str {
         match ids {
             [] if !include_all => "manual",
@@ -685,23 +759,24 @@ impl PolicyGroupDraft {
         match self.node_source.as_str() {
             "manual" => Some((false, Vec::new())),
             "all" => Some((true, Vec::new())),
-            "current_sub" => Some((true, vec![-1])),
-            "sub" if self.source_group_ids.iter().any(|&id| id > 0) => {
+            "current_sub" => Some((self.include_all_nodes, vec![-1])),
+            "sub" if self.source_group_ids.iter().any(|&id| id > 0 || id == -1) => {
                 Some((self.include_all_nodes, self.source_group_ids.clone()))
             }
             _ => None,
         }
     }
 
+    pub fn can_save(&self) -> bool {
+        self.sources().is_some() && (self.node_source != "manual" || !self.member_refs.is_empty())
+    }
+
     pub fn from_policy_group(pg: &PolicyGroup, rules: &[RoutingRule]) -> Self {
         let node_source = Self::source_mode(pg.include_all_nodes, &pg.source_group_ids).into();
-        let bound_rule_ids = rules
+        let initial_rules = Self::snapshot_rules(&pg.tag, pg.origin_group_id, rules);
+        let bound_rule_ids = initial_rules
             .iter()
-            .filter(|r| {
-                r.origin_group_id.unwrap_or_default() == pg.origin_group_id.unwrap_or_default()
-                    && (r.outbound == pg.tag
-                        || r.outbound.strip_prefix("pg:") == Some(pg.tag.as_str()))
-            })
+            .filter(|r| r.bind)
             .map(|r| r.id)
             .collect();
         let filter_info_nodes = pg.exclude_regex.contains("剩余流量")
@@ -717,13 +792,15 @@ impl PolicyGroupDraft {
             url: pg.url.clone(),
             interval_sec: pg.interval_sec,
             tolerance_ms: pg.tolerance_ms,
-            member_refs: pg.member_refs.clone(),
+            member_refs: Self::canonical_members(&pg.member_refs),
             node_source,
+            source_touched: true,
             source_group_ids: pg.source_group_ids.clone(),
             idle_timeout_sec: pg.idle_timeout_sec,
             interrupt_exist_connections: pg.interrupt_exist_connections,
             filter_info_nodes,
             bound_rule_ids,
+            initial_rules,
             advanced_open: false,
             sub_view: 0,
             origin_group_id: pg.origin_group_id,
@@ -1394,6 +1471,8 @@ pub struct HacAppState {
     pub proxy_grid_columns: usize,
     /// Each policy origin has its own accordion. An empty set means explicitly collapsed.
     pub expanded_policy_groups: BTreeMap<i64, HashSet<String>>,
+    /// Expanded subscription cards on Profiles page (default collapsed to align with local groups).
+    pub expanded_profile_groups: HashSet<i64>,
     pub(crate) policy_projection: crate::pages::core_pages::PolicyProjectionCache,
     pub toasts: ToastQueue,
     pub window_visible: bool,
@@ -1599,6 +1678,7 @@ impl HacAppState {
             active_popover: None,
             proxy_grid_columns: 0,
             expanded_policy_groups: BTreeMap::new(),
+            expanded_profile_groups: HashSet::new(),
             policy_projection: Default::default(),
             toasts: ToastQueue::default(),
             window_visible: initial_window_visible,
@@ -2803,6 +2883,10 @@ impl HacAppState {
             draft.node_source =
                 PolicyGroupDraft::source_mode(draft.include_all_nodes, &draft.source_group_ids)
                     .into();
+        }
+        if draft.id == 0 {
+            draft.initial_rules =
+                PolicyGroupDraft::snapshot_rules("", draft.origin_group_id, &self.rules);
         }
         self.modal = ActiveModal::PolicyGroupEditor(draft);
         self.sync_modal_edits_from_active();

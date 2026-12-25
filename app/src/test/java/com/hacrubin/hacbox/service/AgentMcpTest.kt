@@ -141,6 +141,27 @@ class AgentMcpTest {
         assertTrue(runCatching { patch.copy(originGroupId = 0).policy(old) }.isFailure)
         assertTrue(runCatching { patch.copy(memberRefs = listOf("pg:demo")).policy(old) }.isFailure)
         assertTrue(runCatching { patch.copy(type = "unsupported").policy(old) }.isFailure)
+        assertTrue(
+            runCatching {
+                AgentParams("control", tag = "empty").policy(com.hacrubin.hacbox.data.model.PolicyGroupDto())
+            }.isFailure,
+        )
+        assertEquals(
+            listOf("direct"),
+            AgentParams("control", tag = "direct-only", memberRefs = listOf("direct"))
+                .policy(com.hacrubin.hacbox.data.model.PolicyGroupDto())
+                .memberRefs,
+        )
+    }
+
+    @Test fun policyMemberAliasesAreCanonicalButRuleOnlyProxyIsRejected() {
+        val old = com.hacrubin.hacbox.data.model.PolicyGroupDto()
+        fun save(vararg refs: String) = AgentParams("control", tag = "Pool", memberRefs = refs.toList()).policy(old)
+        assertEquals(listOf("direct", "block", "pg:PROXY", "pg:Proxy"),
+            save("DIRECT", "direct", "Reject", "BLOCK", "pg:PROXY", "pg:Proxy").memberRefs)
+        for (invalid in listOf("proxy", "PROXY", "  ")) {
+            assertTrue(runCatching { save(invalid) }.isFailure)
+        }
     }
 
     @Test fun historyTotalsAreNotDoubleCountedAndRanksAreBounded() {

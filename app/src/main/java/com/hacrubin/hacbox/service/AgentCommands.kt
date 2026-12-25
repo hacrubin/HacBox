@@ -381,11 +381,14 @@ internal fun AgentParams.policy(old: com.hacrubin.hacbox.data.model.PolicyGroupD
     require(urlTestIntervalSec == null || urlTestIntervalSec > 0)
     val updated = old.copy(
         tag = tag.trim(), type = type ?: old.type, includeAllNodes = includeAllNodes ?: old.includeAllNodes,
-        sourceGroupIds = sourceGroupIds ?: old.sourceGroupIds, memberRefs = memberRefs ?: old.memberRefs,
+        sourceGroupIds = sourceGroupIds ?: old.sourceGroupIds,
+        memberRefs = com.hacrubin.hacbox.data.repo.canonicalPolicyMembers(memberRefs ?: old.memberRefs),
         includeRegex = includeRegex ?: old.includeRegex, excludeRegex = excludeRegex ?: old.excludeRegex,
         intervalSec = urlTestIntervalSec ?: old.intervalSec, hidden = hidden ?: old.hidden,
         originGroupId = originGroupId ?: old.originGroupId,
     )
+    require(updated.memberRefs.none { it.isEmpty() || it.equals("proxy", true) })
     require("pg:" + updated.tag !in updated.memberRefs)
+    require(updated.includeAllNodes || updated.sourceGroupIds.isNotEmpty() || updated.memberRefs.isNotEmpty())
     return updated
 }

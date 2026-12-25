@@ -494,9 +494,9 @@ internal class AgentBridgeController(private val app: HacBoxApp) : AgentHostBrid
                         val origin = group.originGroupId
                         if (origin != 0L) require(db.groupDao().getById(origin)?.importMode == "FULL_CONFIG")
                         group.sourceGroupIds.filter { it != -1L }.forEach { requireNotNull(db.groupDao().getById(it)) }
-                        group.memberRefs.filterNot { it in setOf("direct", "block", "proxy") }.forEach { checkRef(it) }
+                        group.memberRefs.filterNot { it in setOf("direct", "block") }.forEach { checkRef(it) }
                         // Saving a policy via MCP must leave the editor's rule bindings untouched.
-                        val id = repo.savePolicyGroup(group, emptySet(), -1L, "").getOrThrow()
+                        val id = repo.savePolicyGroup(group, emptyMap(), -1L, "").getOrThrow()
                         CoreBridge.compileTopology(topology(live.selectedProfileId, origin, true)).checkedAgentConfig()
                         resultId = JsonPrimitive(id)
                     }

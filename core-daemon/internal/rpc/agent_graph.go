@@ -224,12 +224,19 @@ func (s *Server) mutateGraph(view *store.Store, method string, p agentParams, ou
 		if p.URLTestIntervalSec > 0 {
 			pg.IntervalSec = p.URLTestIntervalSec
 		}
+		pg.MemberRefs = topology.CanonicalPolicyMembers(pg.MemberRefs)
+		if !pg.IncludeAllNodes && len(pg.SourceGroupIds) == 0 && len(pg.MemberRefs) == 0 {
+			return agent.ErrInvalid
+		}
 		for _, gid := range pg.SourceGroupIds {
 			if _, ok := view.GetGroup(gid); !ok && gid != -1 {
 				return agent.ErrInvalid
 			}
 		}
 		for _, ref := range pg.MemberRefs {
+			if strings.EqualFold(ref, "proxy") {
+				return agent.ErrInvalid
+			}
 			if ref == "pg:"+pg.Tag || !validAgentOutbound(view, ref) {
 				return agent.ErrConfig
 			}

@@ -1,5 +1,6 @@
 package com.hacrubin.hacbox.ui.screens
 
+import com.hacrubin.hacbox.data.repo.referencesPolicy
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -440,7 +441,7 @@ fun RuleEditorScreen(
                                         add(
                                             PrismMenuAction(
                                                 title = stripLeadingGroupEmoji(pg.tag, stripEmojis),
-                                                selected = outbound == ref || outbound == pg.tag,
+                                                selected = outbound.referencesPolicy(pg.tag),
                                                 onClick = { outbound = ref },
                                             ),
                                         )

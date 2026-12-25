@@ -553,8 +553,6 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 					res.RuleOutboundMap[rawOb] = primaryTag
 					st.warnings = append(st.warnings, fmt.Sprintf("rule group %q missing, fell back to %q", gTag, primaryTag))
 				}
-			} else if _, ok := compiledGroups[trimmed]; ok {
-				res.RuleOutboundMap[rawOb] = trimmed
 			} else if pid, isNode := parseNodeRef(trimmed); isNode {
 				if p, exists := st.profilesByID[pid]; exists && !isCustomProtocol(p) {
 					tag, err := st.compileProfileCanonical(p, nil)
@@ -566,6 +564,8 @@ func Compile(req CompileRequest) (*CompileResult, error) {
 					res.RuleOutboundMap[rawOb] = primaryTag
 					st.warnings = append(st.warnings, fmt.Sprintf("rule node %q missing, fell back to %q", trimmed, primaryTag))
 				}
+			} else if _, ok := compiledGroups[trimmed]; ok {
+				res.RuleOutboundMap[rawOb] = trimmed
 			} else {
 				res.RuleOutboundMap[rawOb] = primaryTag
 				st.warnings = append(st.warnings, fmt.Sprintf("rule target %q unresolved, fell back to %q", trimmed, primaryTag))
@@ -1366,17 +1366,17 @@ func (st *compilerState) compilePolicyGroup(
 					}
 					addMember(sub.Tag)
 				}
-			} else if sub, ok := st.groupsByTag[ref]; ok {
-				if err := st.compilePolicyGroup(sub, nextStack, compiled, order); err != nil {
-					return err
-				}
-				addMember(sub.Tag)
 			} else if pid, isNode := parseNodeRef(ref); isNode {
 				if p, ok := st.profilesByID[pid]; ok && !isCustomProtocol(p) {
 					if err := addProfile(p); err != nil {
 						return err
 					}
 				}
+			} else if sub, ok := st.groupsByTag[ref]; ok {
+				if err := st.compilePolicyGroup(sub, nextStack, compiled, order); err != nil {
+					return err
+				}
+				addMember(sub.Tag)
 			}
 		}
 	}
@@ -1412,9 +1412,10 @@ func (st *compilerState) compilePolicyGroup(
 			}
 		}
 		_, selectedNode := parseNodeRefOrTag(pg.Selected)
-		// A non-empty explicit allowlist must not fall back to an unrelated active node
-		// when all its numeric or nested group references have disappeared.
-		isScopedOrFiltered := len(pg.MemberRefs) > 0 || selectedNode || skipped || pg.OriginGroupID > 0 ||
+		// An explicit manual group (no dynamic source) or explicit allowlist/filtered group
+		// must fail closed to "block" rather than borrowing ActiveProfileID or leaking via "direct".
+		explicitManual := !pg.IncludeAllNodes && len(pg.SourceGroupIds) == 0
+		isScopedOrFiltered := explicitManual || len(pg.MemberRefs) > 0 || selectedNode || skipped || pg.OriginGroupID > 0 ||
 			hasPositiveSource ||
 			strings.TrimSpace(pg.IncludeRegex) != "" ||
 			(strings.TrimSpace(pg.ExcludeRegex) != "" && pg.ExcludeRegex != DefaultInfoExcludeRegex)

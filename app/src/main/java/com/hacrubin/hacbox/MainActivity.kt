@@ -1303,7 +1303,7 @@ private fun HacBoxRoot(
                                 connectionsFlow = app.coreController.connections,
                                 policyGroups = if (settings.policyGroupsEnabled) activeScopedPolicyGroups else emptyList(),
                                 stripGroupEmojis = settings.stripGroupEmojis,
-                                onRefreshConnections = { app.coreController.refreshConnectionsNow() },
+                                onRefreshConnections = { app.coreController.refreshConnectionsSuspend() },
                                 onQuickRoute = { req ->
                                     scope.launch {
                                         val activeGrp = groups.firstOrNull { it.id == activeGroupId }
@@ -1930,8 +1930,8 @@ private fun HacBoxRoot(
                     composable("policy_group_editor") { entry ->
                         val initialDto = editingPolicyGroupTarget ?: com.hacrubin.hacbox.data.model.PolicyGroupDto(
                             type = "selector",
-                            sourceGroupIds = listOf(-1L),
-                            includeAllNodes = true,
+                            sourceGroupIds = emptyList(),
+                            includeAllNodes = false,
                         )
                         PrismSecondaryPageContainer(isBehindChild = isBehindChild(entry)) {
                             com.hacrubin.hacbox.ui.screens.PolicyGroupEditorScreen(
@@ -1941,7 +1941,7 @@ private fun HacBoxRoot(
                                 subscriptionGroups = groups,
                                 allProfiles = allProfiles,
                                 scopedRules = if (initialDto.originGroupId == bindingOriginId) bindingRules else emptyList(),
-                                onSave = { dto, boundRuleIds ->
+                                onSave = { dto, ruleEdits ->
                                     scope.launch {
                                         val check = app.coreController.validatePolicyGroupEdit(context, dto)
                                         if (check.isFailure) {
@@ -1949,7 +1949,7 @@ private fun HacBoxRoot(
                                             return@launch
                                         }
                                         val res = app.repository.savePolicyGroup(
-                                            dto, boundRuleIds, bindingOriginId, bindingProfileId,
+                                            dto, ruleEdits, bindingOriginId, bindingProfileId,
                                         )
                                         if (res.isSuccess) {
                                             app.coreController.reloadIfRunning(context)

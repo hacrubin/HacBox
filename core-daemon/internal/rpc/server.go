@@ -5306,9 +5306,10 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 	case "policy/runtimeGroups":
 		return s.engine.OutboundGroups(), nil
 
-	case "policy/save":
+	case "policy/save", "policy/saveWithRules":
 		var p struct {
-			Group model.PolicyGroup `json:"group"`
+			Group model.PolicyGroup      `json:"group"`
+			Edits []store.PolicyRuleEdit `json:"edits"`
 		}
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
@@ -5316,7 +5317,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		var saved model.PolicyGroup
 		if err := s.applyStagedRuntimeMutation("policy group save", func(staged *store.Store) (bool, error) {
 			var err error
-			saved, err = staged.SavePolicyGroup(p.Group)
+			saved, err = staged.SavePolicyGroupWithRules(p.Group, p.Edits)
 			if err != nil {
 				return false, err
 			}
@@ -5330,7 +5331,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 					break
 				}
 			}
-			return staged.Settings().PolicyGroupsEnabled, nil
+			return len(p.Edits) > 0 || staged.Settings().PolicyGroupsEnabled, nil
 		}); err != nil {
 			snap := s.stateSnapshot()
 			s.broadcast("event/stateSync", snap)

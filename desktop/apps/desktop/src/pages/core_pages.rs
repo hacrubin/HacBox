@@ -968,7 +968,8 @@ mod tests {
             "fabricated SG prefix must not appear on Policy Groups cards"
         );
 
-        // 4. Point 8: Profiles 1-card grid stays 1/3 width at 1600x900, shows `已用 0 B` + `不限流量`, never leaks URL.
+        // 4. Point 8: Profiles 1-card grid stays 1/3 width at 1600x900, starts collapsed to align
+        //    height with local manual groups, and reveals `已用 0 B` + `不限流量` on expand (never leaks URL).
         rt.update(|s, _| {
             s.settings.policy_groups_enabled = Some(false);
             s.page = NavPage::Profiles;
@@ -985,7 +986,26 @@ mod tests {
             "single profile card at 1600x900 must stay ~1/3 width (got {:.1}pt)",
             card_rect[2]
         );
-        let prof_texts: Vec<&str> = prof_elems
+        let collapsed_texts: Vec<&str> = prof_elems
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert!(
+            !collapsed_texts.contains(&"不限流量"),
+            "subscription traffic details must start collapsed by default"
+        );
+        assert!(
+            !collapsed_texts
+                .iter()
+                .any(|t| t.contains("secret-sub.example.com")),
+            "raw subscription_url must never render on collapsed profile card face"
+        );
+        rt.update(|s, _| {
+            s.expanded_profile_groups.insert(10);
+        });
+        rt.frame(0.0);
+        let prof_elems_exp = rt.elements();
+        let prof_texts: Vec<&str> = prof_elems_exp
             .iter()
             .filter_map(|e| e.text.as_deref())
             .collect();
@@ -995,7 +1015,78 @@ mod tests {
             !prof_texts
                 .iter()
                 .any(|t| t.contains("secret-sub.example.com")),
-            "raw subscription_url must never render on profile card face"
+            "raw subscription_url must never render on expanded profile card face"
+        );
+
+        // Collapsed subscription card (even in English with FULL_CONFIG + auto-update + bound routing profile)
+        // and local group card stay equal height at the narrowest 2-column viewport (1000pt -> 2 cols of ~355pt each).
+        let mut narrow_state = HacAppState::default();
+        narrow_state.settings.language = "en".into();
+        narrow_state.settings.policy_groups_enabled = Some(true);
+        narrow_state.routing_profiles = vec![hacbox_core_client::RoutingProfile {
+            id: "work-long".into(),
+            name: "Very Long Custom Routing Profile Name".into(),
+            default_outbound: "proxy".into(),
+            origin_group_id: Some(0),
+            order_index: 1,
+        }];
+        narrow_state.groups = vec![
+            ProxyGroup {
+                id: 10,
+                name: "Own".into(),
+                group_type: "SUBSCRIPTION".into(),
+                import_mode: Some("FULL_CONFIG".into()),
+                subscription_url: Some("https://secret-sub.example.com/sub".into()),
+                routing_profile_id: Some("work-long".into()),
+                auto_update: true,
+                auto_update_interval_hr: 24,
+                order_index: 0,
+                ..Default::default()
+            },
+            ProxyGroup {
+                id: 11,
+                name: "Local".into(),
+                group_type: "MANUAL".into(),
+                order_index: 1,
+                ..Default::default()
+            },
+        ];
+        narrow_state.settings.selected_group_id = 10;
+        narrow_state.page = NavPage::Profiles;
+        let mut narrow_rt = Runtime::new(narrow_state, view_shell, (1000.0, 720.0), Env::new(true, 1.0));
+        narrow_rt.frame(0.0);
+        let narrow_elems = narrow_rt.elements();
+        let sub_rect = narrow_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("profile-card-10"))
+            .expect("profile-card-10")
+            .rect;
+        let local_rect = narrow_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("profile-card-11"))
+            .expect("profile-card-11")
+            .rect;
+        assert!(
+            local_rect[0] > sub_rect[0] && (sub_rect[1] - local_rect[1]).abs() < 1.0,
+            "1000pt viewport must lay out 2 side-by-side profile cards: sub={sub_rect:?}, local={local_rect:?}"
+        );
+        assert!(
+            (sub_rect[3] - local_rect[3]).abs() < 1.0,
+            "collapsed sub ({:.1}pt) and local ({:.1}pt) cards must match height at narrow 2-column width (1000pt, EN + FULL_CONFIG + routing)",
+            sub_rect[3],
+            local_rect[3]
+        );
+        assert!(
+            narrow_elems.iter().all(|e| e.key.as_deref() != Some("prof-routing-10")),
+            "long bound-routing badge stays tucked into expanded details while collapsed"
+        );
+        narrow_rt.update(|s, _| {
+            s.expanded_profile_groups.insert(10);
+        });
+        narrow_rt.frame(0.0);
+        assert!(
+            narrow_rt.elements().iter().any(|e| e.key.as_deref() == Some("prof-routing-10")),
+            "expanding the subscription card reveals the full bound-routing badge"
         );
     }
 

@@ -739,3 +739,38 @@ fn policy_and_node_modals_render_visible_checkbox_labels_and_group_picker() {
     rt.frame(0.05);
     assert!(rt.find("modal-node-group-select").is_some());
 }
+
+#[test]
+fn policy_draft_round_trips_mcp_members_and_does_not_rebind_generic_routes() {
+    use hacbox_core_client::RoutingRule;
+    let pg = PolicyGroup {
+        id: 7,
+        tag: "PROXY".into(),
+        member_refs: ["DIRECT", "direct", "REJECT", "Block", "pg:Pool"]
+            .map(str::to_owned)
+            .to_vec(),
+        ..Default::default()
+    };
+    let rules: Vec<_> = ["PROXY", "pg:PROXY", "node:42"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| RoutingRule {
+            id: i as i64 + 1,
+            outbound: r.into(),
+            ..Default::default()
+        })
+        .collect();
+    let mut draft = PolicyGroupDraft::from_policy_group(&pg, &rules);
+    assert_eq!(draft.member_refs, ["direct", "block", "pg:Pool"]);
+    assert_eq!(draft.bound_rule_ids, [2]);
+    assert!(draft.rule_edits().is_empty());
+    draft.bound_rule_ids = vec![1];
+    let edits = draft.rule_edits();
+    assert_eq!(edits.len(), 2);
+    assert!(edits[0].bind);
+    assert_eq!(edits[0].expected_outbound, "PROXY");
+    assert_eq!(edits[0].profile_id, "default");
+    assert!(!edits[1].bind);
+    draft.member_refs.clear();
+    assert!(!draft.can_save());
+}

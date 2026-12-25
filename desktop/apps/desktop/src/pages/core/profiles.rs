@@ -4,10 +4,10 @@ use std::collections::HashMap;
 
 use hacbox_core_client::ProxyGroup;
 use hacbox_ui::{
-    HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem, UiStrings,
-    empty_state, format_bytes, format_timestamp_date, format_timestamp_datetime, hac_icon,
-    prism_pill_button, prism_popover_menu, prism_ring_spinner_paced, profile_traffic_bar,
-    tiny_tag_pill,
+    HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
+    ResolvedLocale, UiStrings, empty_state, format_bytes, format_timestamp_date,
+    format_timestamp_datetime, hac_icon, prism_pill_button, prism_popover_menu,
+    prism_ring_spinner_paced, profile_traffic_bar, tiny_tag_pill,
 };
 use rune::{Cursor, Cx, El, Tx, col, el, row, text};
 
@@ -50,6 +50,7 @@ fn build_profile_card(
     let t = &theme.tokens;
     let gid = group.id;
     let is_sub = is_subscription(group);
+    let expanded = is_sub && state.expanded_profile_groups.contains(&gid);
     let more_key = format!("prof-more-{gid}");
     let more_open = state.is_popover_open(&more_key);
 
@@ -77,25 +78,32 @@ fn build_profile_card(
         ))
         .a11y_hidden();
 
-    let mut meta_pills = row()
-        .center_y()
-        .flex_wrap()
-        .gap(6.0)
-        .child(
-            text(s.nodes_count(node_count))
-                .font(theme.ty.caption)
-                .color(t.text_muted)
-                .single_line(),
-        )
-        .child(tiny_tag_pill(
-            theme,
-            if is_sub {
-                s.subscription_tag
-            } else {
-                s.local_group_tag
-            },
-            None,
-        ));
+    let mut meta_pills = if expanded {
+        row().w_full().center_y().flex_wrap().gap(6.0)
+    } else {
+        row()
+            .w_full()
+            .h(22.0)
+            .center_y()
+            .gap(6.0)
+            .min_w(0.0)
+            .clip_rounded(0.0)
+    }
+    .child(
+        text(s.nodes_count(node_count))
+            .font(theme.ty.caption)
+            .color(t.text_muted)
+            .single_line(),
+    )
+    .child(tiny_tag_pill(
+        theme,
+        if is_sub {
+            s.subscription_tag
+        } else {
+            s.local_group_tag
+        },
+        None,
+    ));
 
     if group
         .import_mode
@@ -122,7 +130,11 @@ fn build_profile_card(
         );
     }
 
-    if let Some(rp_name) = bound_routing_profile_name(state, group) {
+    // Keep long bound-routing badges inside the expanded subscription view so narrow
+    // collapsed subscription cards stay strictly single-line and match local card height.
+    if (!is_sub || expanded)
+        && let Some(rp_name) = bound_routing_profile_name(state, group)
+    {
         meta_pills = meta_pills.child(
             tiny_tag_pill(
                 theme,
@@ -155,6 +167,32 @@ fn build_profile_card(
     }
 
     if is_sub {
+        let toggle_label = match (s.locale, expanded) {
+            (ResolvedLocale::En, true) => "Collapse",
+            (ResolvedLocale::En, false) => "Expand",
+            (ResolvedLocale::ZhTw, true) => "收合",
+            (ResolvedLocale::ZhTw, false) => "展開",
+            (ResolvedLocale::ZhCn, true) => "收起",
+            (ResolvedLocale::ZhCn, false) => "展开",
+        };
+        right_actions = right_actions.child(micro_icon_button(
+            theme,
+            format!("prof-expand-{gid}"),
+            if expanded {
+                HacGlyph::ChevronDown
+            } else {
+                HacGlyph::ChevronRight
+            },
+            toggle_label,
+            expanded,
+            false,
+            move |st: &mut HacAppState| {
+                st.close_popover();
+                if !st.expanded_profile_groups.remove(&gid) {
+                    st.expanded_profile_groups.insert(gid);
+                }
+            },
+        ));
         let is_refreshing =
             state.refreshing_all_subscriptions || state.refreshing_group_ids.contains(&gid);
         if is_refreshing {
@@ -216,6 +254,22 @@ fn build_profile_card(
         ));
     right_actions = right_actions.child(more_btn);
 
+    let icon_trigger = el()
+        .key(format!("profile-card-icon-{gid}"))
+        .role("button")
+        .label(group.name.clone())
+        .cursor(Cursor::Pointer)
+        .on_press(move |st: &mut HacAppState| {
+            st.close_popover();
+            if active {
+                st.proxy_group_filter = gid;
+                st.navigate(NavPage::Proxies);
+            } else {
+                st.dispatch(AppCommand::ActivateGroup(gid));
+            }
+        })
+        .child(icon_well);
+
     let title_trigger = row()
         .key(format!("profile-card-select-{gid}"))
         .role("button")
@@ -226,8 +280,8 @@ fn build_profile_card(
         .grow(1.0)
         .shrink()
         .min_w(0.0)
+        .h(28.0)
         .center_y()
-        .gap(12.0)
         .on_press(move |st: &mut HacAppState| {
             st.close_popover();
             if active {
@@ -237,29 +291,52 @@ fn build_profile_card(
                 st.dispatch(AppCommand::ActivateGroup(gid));
             }
         })
-        .child(icon_well)
+        .child(
+            text(group.name.clone())
+                .font(theme.ty.row_title_medium)
+                .color(if active { t.primary } else { t.text })
+                .truncate(),
+        );
+
+    let meta_trigger = el()
+        .key(format!("profile-card-meta-{gid}"))
+        .w_full()
+        .min_h(22.0)
+        .cursor(Cursor::Pointer)
+        .on_press(move |st: &mut HacAppState| {
+            st.close_popover();
+            if active {
+                st.proxy_group_filter = gid;
+                st.navigate(NavPage::Proxies);
+            } else {
+                st.dispatch(AppCommand::ActivateGroup(gid));
+            }
+        })
+        .child(meta_pills);
+
+    let top_row = row()
+        .w_full()
+        .h(28.0)
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(title_trigger)
+        .child(right_actions);
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(icon_trigger)
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .gap(4.0)
-                .child(
-                    text(group.name.clone())
-                        .font(theme.ty.row_title_medium)
-                        .color(if active { t.primary } else { t.text })
-                        .truncate(),
-                )
-                .child(meta_pills),
+                .child(top_row)
+                .child(meta_trigger),
         );
-
-    let header = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(10.0)
-        .child(title_trigger)
-        .child(right_actions);
 
     let mut card = col()
         .key(format!("profile-card-{gid}"))
@@ -273,7 +350,7 @@ fn build_profile_card(
         .border(1.0, t.card_border)
         .child(header);
 
-    if is_sub {
+    if is_sub && expanded {
         let used = group
             .upload_bytes
             .max(0)

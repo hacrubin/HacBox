@@ -1587,6 +1587,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         syncPowerStateFromManager("interactive-poll")
                         scheduleUnderlyingNetworkReconcile("interactive-poll")
                         lastReconcileMs = SystemClock.elapsedRealtime()
+                        val wakeStamp = app.coreController.monitorStamp()
                         val wakeStats = CoreBridge.getStats()
                         if (wakeStats.running) {
                             val offProxyUp = (wakeStats.proxyUplinkTotal - lastProxyUp).coerceAtLeast(0L)
@@ -1607,6 +1608,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                                 null
                             }
                             app.coreController.onMonitorTick(
+                                stamp = wakeStamp,
                                 stats = wakeStats,
                                 proxyUpRate = 0L,
                                 proxyDownRate = 0L,
@@ -1651,6 +1653,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         lastReconcileMs = nowReconcileMs
                         scheduleUnderlyingNetworkReconcile("periodic-reconcile")
                     }
+                    val monitorStamp = app.coreController.monitorStamp()
                     val stats = CoreBridge.getStats()
                     // Guard against transient empty/default snapshots so last* counters never reset to 0 and spike.
                     if (!stats.running) {
@@ -1686,6 +1689,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                         null
                     }
                     app.coreController.onMonitorTick(
+                        stamp = monitorStamp,
                         stats = stats,
                         proxyUpRate = proxyUpRate,
                         proxyDownRate = proxyDownRate,

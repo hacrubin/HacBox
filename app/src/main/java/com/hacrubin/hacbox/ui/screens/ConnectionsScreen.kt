@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -74,6 +75,7 @@ import com.hacrubin.hacbox.ui.components.PrismSegmentedControl
 import com.hacrubin.hacbox.ui.components.prismPressable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 data class QuickRouteRequest(
     val matchByApp: Boolean,
@@ -99,7 +101,7 @@ fun ConnectionsScreen(
     connectionsFlow: StateFlow<List<ActiveConnection>>,
     policyGroups: List<PolicyGroupDto> = emptyList(),
     stripGroupEmojis: Boolean = true,
-    onRefreshConnections: () -> Unit = {},
+    onRefreshConnections: suspend () -> Unit = {},
     onQuickRoute: ((QuickRouteRequest) -> Unit)? = null,
     onCloseConnection: (String) -> Unit,
     onCloseAll: () -> Unit,
@@ -113,15 +115,27 @@ fun ConnectionsScreen(
     var query by remember { mutableStateOf("") }
     var quickRouteTarget by remember { mutableStateOf<ActiveConnection?>(null) }
 
-    // Render initial snapshot immediately on frame 0 without empty flash,
-    // fetch fresh snapshot on entry, and suspend live 1s subscription automatically in background.
+    // Subscribe immediately on entry (t=0ms) so hasConnectionObservers() stays true
+    // and background monitor ticks cannot wipe freshly loaded connections, then fetch
+    // the initial snapshot on IO without blocking on the 460ms page settle delay.
     val lifecycleOwner = LocalLifecycleOwner.current
     var connections by remember { mutableStateOf(connectionsFlow.value) }
+    var initialLoading by remember { mutableStateOf(connectionsFlow.value.isEmpty()) }
     LaunchedEffect(connectionsFlow, lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            onRefreshConnections()
-            delay(PrismMotion.PageSettleBufferMs)
-            connectionsFlow.collect { connections = it }
+            val collector = launch {
+                connectionsFlow.collect { list ->
+                    connections = list
+                    if (list.isNotEmpty()) initialLoading = false
+                }
+            }
+            try {
+                onRefreshConnections()
+                initialLoading = false
+                collector.join()
+            } finally {
+                collector.cancel()
+            }
         }
     }
 
@@ -169,11 +183,19 @@ fun ConnectionsScreen(
                         .padding(top = contentTopPadding, bottom = navBarBottom + 24.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = strings.noActiveConnections,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (initialLoading && query.isBlank()) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                        )
+                    } else {
+                        Text(
+                            text = strings.noActiveConnections,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             } else {
                 val cardShape = RoundedCornerShape(20.dp)

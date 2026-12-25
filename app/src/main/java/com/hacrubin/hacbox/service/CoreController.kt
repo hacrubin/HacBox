@@ -66,6 +66,43 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+// Captured before the first native read on both monitor paths.
+internal data class MonitorStamp(val core: Long, val connections: Long, val logs: Long) {
+    fun acceptsConnections(now: MonitorStamp) = core == now.core && connections == now.connections
+    fun acceptsLogs(now: MonitorStamp) = core == now.core && logs == now.logs
+}
+
+// Both ownership changes and publishing run under the ring lock. A cancelled
+// worker which already passed delay() cannot clear the next session's job.
+internal class LogFlushScheduler(
+    private val scope: CoroutineScope,
+    private val lock: Any,
+    private val waitMs: Long = 180L,
+) {
+    private var pending: Job? = null
+
+    fun reset() = synchronized(lock) {
+        pending?.cancel()
+        pending = null
+    }
+
+    fun schedule(publish: () -> Unit) = synchronized(lock) {
+        if (pending != null) return@synchronized
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            delay(waitMs)
+            synchronized(lock) {
+                if (pending === coroutineContext[Job]) {
+                    pending = null
+                    publish()
+                }
+            }
+        }
+        pending = job
+        job.start()
+        Unit
+    }
+}
+
 private val urlTestFailurePattern = Regex(
     "(configuration|core setup|core startup|outbound selection|test URL|DNS lookup|" +
         "proxy setup|proxy connection|proxy handshake|QUIC setup|target TLS|HTTP request|HTTP response): " +
@@ -387,7 +424,9 @@ class CoreController(
             if (hasLogObservers()) {
                 appendLog(level, message)
             } else {
-                _logCount.value = CoreBridge.preInitLogCount()
+                synchronized(logLock) {
+                    if (!hasLogObservers()) _logCount.value = CoreBridge.preInitLogCount()
+                }
             }
         }
     }
@@ -422,10 +461,14 @@ class CoreController(
     private val _logCount = MutableStateFlow(0)
     val logCount: StateFlow<Int> = _logCount.asStateFlow()
 
+    private val connectionsLock = Any()
+    private val connectionsEpoch = AtomicLong(0L)
+
     private val logLock = Any()
     private val logRing = ArrayDeque<CoreLogEntry>(MAX_LOG_ENTRIES)
     private val logSeq = AtomicLong(0L)
-    private val logFlushScheduled = AtomicBoolean(false)
+    private val logSessionGen = AtomicLong(0L)
+    private val logFlush = LogFlushScheduler(scope, logLock)
     private val logObserverCount = AtomicInteger(0)
 
     @Volatile
@@ -562,16 +605,12 @@ class CoreController(
      * currently displayed state (e.g. visible egress IP card). Safe to call off main thread.
      */
     fun trimUiCaches(aggressive: Boolean) {
-        if (!hasConnectionObservers() && _connections.value.isNotEmpty()) {
-            _connections.value = emptyList()
+        synchronized(connectionsLock) {
+            if (!hasConnectionObservers()) _connections.value = emptyList()
         }
-        if (!hasLogObservers()) {
-            synchronized(logLock) {
-                if (!hasLogObservers()) {
-                    logRing.clear()
-                }
-            }
-            if (!hasLogObservers() && _logs.value.isNotEmpty()) {
+        synchronized(logLock) {
+            if (!hasLogObservers()) {
+                logRing.clear()
                 _logs.value = emptyList()
             }
         }
@@ -683,50 +722,39 @@ class CoreController(
 
     fun hasLogObservers(): Boolean = logObserverCount.get() > 0
 
+    private fun nextLogSessionLocked(): Long {
+        logFlush.reset()
+        return logSessionGen.incrementAndGet()
+    }
+
     fun attachLogObserver() {
-        val count = logObserverCount.incrementAndGet()
-        if (count == 1) {
-            scope.launch {
-                val buffered = CoreBridge.getRecentLogs()
-                if (!hasLogObservers()) return@launch
-                val snapshot = synchronized(logLock) {
-                    if (!hasLogObservers()) return@launch
-                    logRing.clear()
-                    for (entry in buffered) {
-                        if (logRing.size >= MAX_LOG_ENTRIES) {
-                            logRing.removeFirst()
-                        }
-                        logRing.addLast(
-                            CoreLogEntry(
-                                id = logSeq.incrementAndGet(),
-                                timestampMs = entry.timestampMs,
-                                level = entry.level,
-                                message = entry.message,
-                            ),
-                        )
-                    }
-                    CoreBridge.setLogStreamEnabled(true)
-                    ArrayList(logRing)
+        val gen = synchronized(logLock) {
+            if (logObserverCount.incrementAndGet() != 1) return
+            nextLogSessionLocked()
+        }
+        scope.launch {
+            val buffered = CoreBridge.getRecentLogs()
+            synchronized(logLock) {
+                if (!hasLogObservers() || logSessionGen.get() != gen) return@launch
+                logRing.clear()
+                for (entry in buffered) {
+                    if (logRing.size >= MAX_LOG_ENTRIES) logRing.removeFirst()
+                    logRing.addLast(entry.copy(id = logSeq.incrementAndGet()))
                 }
-                _logs.value = snapshot
-                _logCount.value = snapshot.size
+                CoreBridge.setLogStreamEnabled(true)
+                _logs.value = ArrayList(logRing)
+                _logCount.value = logRing.size
             }
         }
     }
 
     fun detachLogObserver() {
-        val count = logObserverCount.decrementAndGet()
-        if (count <= 0) {
-            logObserverCount.set(0)
-            synchronized(logLock) {
-                if (!hasLogObservers()) {
-                    CoreBridge.setLogStreamEnabled(false)
-                    logRing.clear()
-                }
-            }
-            if (!hasLogObservers()) {
-                _logs.value = emptyList()
-            }
+        synchronized(logLock) {
+            if (!hasLogObservers() || logObserverCount.decrementAndGet() != 0) return
+            nextLogSessionLocked()
+            CoreBridge.setLogStreamEnabled(false)
+            logRing.clear()
+            _logs.value = emptyList()
         }
     }
 
@@ -927,15 +955,43 @@ class CoreController(
         )
     }
 
+    // Both the Tools badge and dashboard stats consume the same accepted count.
+    private fun publishConnectionCountLocked(count: Int, stats: CoreStatsSnapshot = _stats.value) {
+        _activeConnectionCount.value = count
+        _stats.value = if (stats.activeConnections == count) stats else stats.copy(activeConnections = count)
+    }
+
+    private fun beginCoreEpoch(): Long = synchronized(connectionsLock) {
+        _connections.value = emptyList()
+        publishConnectionCountLocked(0)
+        coreEpoch.incrementAndGet()
+    }
+
     fun hasConnectionObservers(): Boolean = _connections.subscriptionCount.value > 0
+
+    suspend fun refreshConnectionsSuspend(): List<ActiveConnection> {
+        if (_coreState.value != CoreState.RUNNING) return emptyList()
+        val startCoreEpoch = coreEpoch.get()
+        val startConnEpoch = connectionsEpoch.get()
+        val conns = withContext(Dispatchers.IO) { CoreBridge.getConnections() }
+        synchronized(connectionsLock) {
+            if (_coreState.value != CoreState.RUNNING ||
+                coreEpoch.get() != startCoreEpoch ||
+                connectionsEpoch.get() != startConnEpoch
+            ) {
+                return emptyList()
+            }
+            if (hasConnectionObservers()) {
+                _connections.value = conns
+            }
+            publishConnectionCountLocked(conns.size)
+        }
+        return conns
+    }
 
     fun refreshConnectionsNow() {
         if (_coreState.value != CoreState.RUNNING) return
-        scope.launch {
-            val conns = CoreBridge.getConnections()
-            _connections.value = conns
-            _activeConnectionCount.value = conns.size
-        }
+        scope.launch { refreshConnectionsSuspend() }
     }
 
     private val appTrafficFlushRequested = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1748,29 +1804,53 @@ class CoreController(
     }
 
     fun closeConnection(id: String) {
+        val startCoreEpoch = coreEpoch.get()
         scope.launch {
+            if (coreEpoch.get() != startCoreEpoch || _coreState.value != CoreState.RUNNING) return@launch
             CoreBridge.closeConnection(id)
+            val afterCloseEpoch = synchronized(connectionsLock) {
+                if (coreEpoch.get() != startCoreEpoch) return@launch
+                connectionsEpoch.incrementAndGet()
+            }
             val updated = CoreBridge.getConnections()
-            _connections.value = updated
-            _activeConnectionCount.value = updated.size
+            synchronized(connectionsLock) {
+                if (_coreState.value != CoreState.RUNNING ||
+                    coreEpoch.get() != startCoreEpoch ||
+                    connectionsEpoch.get() != afterCloseEpoch
+                ) {
+                    return@launch
+                }
+                if (hasConnectionObservers()) {
+                    _connections.value = updated
+                }
+                publishConnectionCountLocked(updated.size)
+            }
         }
     }
 
     fun closeAllConnections() {
+        val startCoreEpoch = coreEpoch.get()
         scope.launch {
+            if (coreEpoch.get() != startCoreEpoch || _coreState.value != CoreState.RUNNING) return@launch
             CoreBridge.closeAllConnections()
-            _connections.value = emptyList()
-            _activeConnectionCount.value = 0
+            synchronized(connectionsLock) {
+                if (coreEpoch.get() != startCoreEpoch) return@launch
+                connectionsEpoch.incrementAndGet()
+                _connections.value = emptyList()
+                publishConnectionCountLocked(0)
+            }
         }
     }
 
     fun clearLogs() {
-        CoreBridge.clearLogs()
         synchronized(logLock) {
+            nextLogSessionLocked()
+            CoreBridge.clearLogs()
             logRing.clear()
+            if (hasLogObservers()) CoreBridge.setLogStreamEnabled(true)
+            _logs.value = emptyList()
+            _logCount.value = 0
         }
-        _logs.value = emptyList()
-        _logCount.value = 0
     }
 
     fun checkSingBoxConfig(json: String): Result<Unit> = CoreBridge.checkConfig(json)
@@ -2438,7 +2518,7 @@ class CoreController(
         appliedNativeSecret: String = "",
     ) {
         invalidateProbes()
-        val epoch = coreEpoch.incrementAndGet()
+        val epoch = beginCoreEpoch()
         val generation = CoreBridge.getCoreInstanceGen()
         if (initialRuntimeGroups != null) {
             _runtimeGroups.value = initialRuntimeGroups
@@ -2559,7 +2639,7 @@ class CoreController(
             probeRun = probeRun?.let { ProbeRun(it.generation, it.identities, it.activeId) }
             policyTests.reset()
         }
-        val epoch = coreEpoch.incrementAndGet()
+        val epoch = beginCoreEpoch()
         val stampedStatus = restoredStatus.copy(runEpoch = epoch)
         val credVer = if (stampedStatus.nativeActive) nativeCredentialSeq.incrementAndGet() else 0L
         _appliedNativeController.value = AppliedNativeController(
@@ -2583,8 +2663,8 @@ class CoreController(
 
     private fun recordLocalLog(level: Int, message: String) {
         val forwardedToLibcore = CoreBridge.appendLogInternal(level, message)
-        if (forwardedToLibcore && !hasLogObservers()) {
-            _logCount.update { (it + 1).coerceAtMost(MAX_LOG_ENTRIES) }
+        if (forwardedToLibcore) synchronized(logLock) {
+            if (!hasLogObservers()) _logCount.update { (it + 1).coerceAtMost(MAX_LOG_ENTRIES) }
         }
     }
 
@@ -2601,19 +2681,24 @@ class CoreController(
         }
         _activeProfileName.value = ""
         _connectedSinceMs.value = 0L
-        _stats.value = CoreStatsSnapshot()
         _trafficSample.value = TrafficSample()
-        _connections.value = emptyList()
-        _activeConnectionCount.value = 0
+        synchronized(connectionsLock) {
+            connectionsEpoch.incrementAndGet()
+            if (!wasAlreadyStopped) coreEpoch.incrementAndGet()
+            _connections.value = emptyList()
+            publishConnectionCountLocked(0, CoreStatsSnapshot())
+        }
         _runtimeGroups.value = emptyList()
         _trafficHistory.value = List(40) { TrafficSample() }
         if (!wasAlreadyStopped) {
-            coreEpoch.incrementAndGet()
             refreshEgressIp(force = false, delayMs = 120L, evictPools = true)
         }
     }
 
+    internal fun monitorStamp() = MonitorStamp(coreEpoch.get(), connectionsEpoch.get(), logSessionGen.get())
+
     internal fun onMonitorTick(
+        stamp: MonitorStamp,
         stats: CoreStatsSnapshot,
         proxyUpRate: Long,
         proxyDownRate: Long,
@@ -2621,7 +2706,15 @@ class CoreController(
         directDownRate: Long,
         connections: List<ActiveConnection>?,
     ) {
-        _stats.value = stats
+        synchronized(connectionsLock) {
+            if (_coreState.value != CoreState.RUNNING || !stamp.acceptsConnections(monitorStamp())) return
+            if (!hasConnectionObservers()) {
+                _connections.value = emptyList()
+            } else if (connections != null) {
+                _connections.value = connections
+            }
+            publishConnectionCountLocked(connections?.size ?: stats.activeConnections, stats)
+        }
         val sample = TrafficSample(
             uplinkRate = proxyUpRate + directUpRate,
             downlinkRate = proxyDownRate + directDownRate,
@@ -2641,17 +2734,10 @@ class CoreController(
                 list.drop(1) + sample
             }
         }
-        if (connections != null) {
-            _connections.value = connections
-            _activeConnectionCount.value = connections.size
-        } else {
-            if (_connections.value.isNotEmpty()) {
-                _connections.value = emptyList()
+        synchronized(logLock) {
+            if (!hasLogObservers() && _coreState.value == CoreState.RUNNING && stamp.acceptsLogs(monitorStamp())) {
+                _logCount.value = stats.logCount
             }
-            _activeConnectionCount.value = stats.activeConnections
-        }
-        if (stats.logCount > 0 || !hasLogObservers()) {
-            _logCount.value = stats.logCount
         }
     }
 
@@ -2673,6 +2759,7 @@ class CoreController(
     }
 
     internal fun appendLog(level: Int, message: String) {
+        val gen = logSessionGen.get()
         if (!hasLogObservers()) return
         val clean = message.trim()
         if (clean.isEmpty()) return
@@ -2682,29 +2769,22 @@ class CoreController(
             level = level,
             message = clean,
         )
-        var immediateSnapshot: List<CoreLogEntry>? = null
-        val newSize: Int
         synchronized(logLock) {
+            if (!hasLogObservers() || logSessionGen.get() != gen) return
             if (logRing.size >= MAX_LOG_ENTRIES) {
                 logRing.removeFirst()
             }
             logRing.addLast(entry)
-            newSize = logRing.size
+            _logCount.value = logRing.size
             if (_logs.value.isEmpty()) {
-                immediateSnapshot = ArrayList(logRing)
-            }
-        }
-        _logCount.value = newSize
-        if (immediateSnapshot != null) {
-            _logs.value = immediateSnapshot!!
-        } else if (logFlushScheduled.compareAndSet(false, true)) {
-            scope.launch {
-                delay(180L)
-                logFlushScheduled.set(false)
-                if (!hasLogObservers()) return@launch
-                val snapshot = synchronized(logLock) { ArrayList(logRing) }
-                _logs.value = snapshot
-                _logCount.value = snapshot.size
+                _logs.value = ArrayList(logRing)
+            } else {
+                logFlush.schedule {
+                    if (hasLogObservers() && logSessionGen.get() == gen) {
+                        _logs.value = ArrayList(logRing)
+                        _logCount.value = logRing.size
+                    }
+                }
             }
         }
     }

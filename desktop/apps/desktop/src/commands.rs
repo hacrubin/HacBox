@@ -139,7 +139,7 @@ pub enum AppCommand {
     RefreshPolicyGroups,
     SavePolicyGroup {
         group: Box<PolicyGroup>,
-        rule_outbounds: Vec<(i64, String)>,
+        rule_edits: Vec<hacbox_core_client::PolicyRuleEdit>,
     },
     DeletePolicyGroup(i64),
     ReorderPolicyGroups(Vec<i64>),

@@ -356,3 +356,92 @@ func TestGlobalModeValidatesOverrideSaveAndSubscriptionRefresh(t *testing.T) {
 		t.Fatal("rejected refresh in GLOBAL mode dropped pinned profile")
 	}
 }
+
+func TestPolicyRuleTransaction(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		t.Run(fmt.Sprintf("running=%t", running), func(t *testing.T) {
+			testPolicyRuleTransaction(t, running)
+		})
+	}
+}
+
+func testPolicyRuleTransaction(t *testing.T, running bool) {
+	s, pg, _, _ := newPolicySelectionServer(t, "")
+	add := func(ob string) model.RoutingRule {
+		r, err := s.store.SaveRule(model.RoutingRule{Outbound: ob, Domains: "rule.example", Enabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	a, b, other := add("pg:Main"), add("direct"), add("proxy")
+	if running {
+		if err := s.startCore(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := s.runtimeGen
+	pg.Tag = "PROXY"
+	pg.MemberRefs = []string{"DIRECT", "direct", "Reject", "BLOCK"}
+	edits := []store.PolicyRuleEdit{
+		{ID: a.ID, ProfileID: a.ProfileID, ExpectedOutbound: a.Outbound},
+		{ID: b.ID, ProfileID: b.ProfileID, ExpectedOutbound: "stale", Bind: true},
+	}
+	save := func() error {
+		data, err := json.Marshal(map[string]any{"group": pg, "edits": edits})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.dispatch("policy/saveWithRules", data)
+		return err
+	}
+	check := func(tag, first, second string) {
+		t.Helper()
+		disk, err := store.Open(s.dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, view := range []*store.Store{s.store, disk} {
+			if got := view.PolicyGroups()[0].Tag; got != tag {
+				t.Fatalf("group %q", got)
+			}
+			got := map[int64]string{}
+			for _, r := range view.Rules() {
+				got[r.ID] = r.Outbound
+			}
+			if got[a.ID] != first || got[b.ID] != second || got[other.ID] != "proxy" {
+				t.Fatalf("partial binding: %v", got)
+			}
+		}
+	}
+	if save() == nil {
+		t.Fatal("accepted stale second rule")
+	}
+	check("Main", "pg:Main", "direct")
+	edits[1].ExpectedOutbound = b.Outbound
+	edits[1].ProfileID = "other"
+	if save() == nil {
+		t.Fatal("accepted wrong profile")
+	}
+	check("Main", "pg:Main", "direct")
+	edits[1].ProfileID = b.ProfileID
+	pg.IncludeRegex = "^Nonexistent$"
+	if save() == nil {
+		t.Fatal("accepted missing selected node")
+	}
+	check("Main", "pg:Main", "direct")
+	if s.runtimeGen != before {
+		t.Fatal("a rejected transaction reloaded the runtime")
+	}
+	pg.IncludeRegex = ""
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	check("PROXY", "proxy", "pg:PROXY")
+	if running && s.runtimeGen != before+1 {
+		t.Fatal("group and both edits must publish in a single runtime generation")
+	}
+	if got := fmt.Sprint(s.store.PolicyGroups()[0].MemberRefs); got != "[direct block]" {
+		t.Fatal(got)
+	}
+}

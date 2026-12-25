@@ -83,13 +83,13 @@ fun LogsScreen(
     )
     val selectedLevel = levels[pagerState.currentPage.coerceIn(0, levels.lastIndex)]
 
-    // Hydrate from Go's O(1) ring buffer & enable live JNI streaming strictly while foregrounded
+    // Hydrate from Go's O(1) ring buffer & subscribe immediately while foregrounded
+    // without blocking initial display on the 460ms page settle delay.
     var logs by remember { mutableStateOf(logsFlow.value) }
     LaunchedEffect(logsFlow, lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             onAttachLogs()
             try {
-                delay(PrismMotion.PageSettleBufferMs)
                 logsFlow.collect { logs = it }
             } finally {
                 onDetachLogs()

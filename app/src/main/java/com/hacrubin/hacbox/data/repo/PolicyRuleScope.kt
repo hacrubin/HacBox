@@ -198,3 +198,62 @@ internal fun mergeSubscriptionRules(
         }
     }.mapIndexed { i, rule -> rule.copy(orderIndex = i) }
 }
+
+internal fun reservedPolicyTag(tag: String): Boolean {
+    val key = tag.trim().lowercase()
+    return key in setOf("", "direct", "block", "reject", "tailscale") ||
+        key.startsWith("node:") || key.startsWith("pg:") ||
+        (key.startsWith("node_") && (key.drop(5).toLongOrNull() ?: 0L) > 0L)
+}
+
+internal fun canonicalPolicyMembers(refs: List<String>): List<String> =
+    refs.mapNotNull { raw ->
+        val ref = raw.trim()
+        if (ref.isEmpty()) return@mapNotNull null
+        when (ref.lowercase()) {
+            "direct" -> "direct"
+            "reject", "block" -> "block"
+            else -> ref
+        }
+    }.distinct()
+
+internal fun String.referencesPolicy(tag: String): Boolean {
+    val ref = trim()
+    return tag.isNotBlank() && (ref == "pg:$tag" ||
+        (ref == tag && !ref.equals("proxy", true) && !reservedPolicyTag(ref)))
+}
+
+internal fun String.boundToPolicy(tag: String, primary: Boolean): Boolean =
+    tag.isNotBlank() && (referencesPolicy(tag) || (primary && trim().equals("proxy", true)))
+
+data class PolicyRuleEdit(
+    val expectedOutbound: String,
+    val bind: Boolean,
+    val wasPrimary: Boolean,
+    val oldTag: String,
+)
+
+internal fun policyRuleEdits(
+    rules: List<RoutingRuleEntity>,
+    oldTag: String,
+    primary: Boolean,
+    selectedIds: Set<Long>,
+): Map<Long, PolicyRuleEdit> = buildMap {
+    for (rule in rules) {
+        val bind = rule.id in selectedIds
+        if (bind != rule.outbound.boundToPolicy(oldTag, primary)) {
+            put(rule.id, PolicyRuleEdit(rule.outbound, bind, primary, oldTag))
+        }
+    }
+}
+
+internal fun PolicyRuleEdit.resolve(current: String, previousTag: String?, tag: String, primary: Boolean): String {
+    require(current == expectedOutbound && oldTag == previousTag.orEmpty() &&
+        (previousTag == null || wasPrimary == primary) && current.boundToPolicy(oldTag, primary) != bind
+    ) { "Rule binding changed. Reopen the policy editor." }
+    return when {
+        !bind -> if (primary) "direct" else "proxy"
+        primary && current.trim().equals("proxy", true) -> current
+        else -> "pg:$tag"
+    }
+}

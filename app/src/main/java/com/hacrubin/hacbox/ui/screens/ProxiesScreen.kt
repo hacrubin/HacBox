@@ -318,8 +318,8 @@ fun ProxiesScreen(
                             onOpenPolicyGroupEditor(
                                 com.hacrubin.hacbox.data.model.PolicyGroupDto(
                                     type = "selector",
-                                    sourceGroupIds = listOf(-1L),
-                                    includeAllNodes = true,
+                                    sourceGroupIds = emptyList(),
+                                    includeAllNodes = false,
                                 ),
                             )
                         },
@@ -437,8 +437,8 @@ fun ProxiesScreen(
                                 onOpenPolicyGroupEditor(
                                     com.hacrubin.hacbox.data.model.PolicyGroupDto(
                                         type = "selector",
-                                        sourceGroupIds = listOf(if (pageOriginId > 0L) pageOriginId else -1L),
-                                        includeAllNodes = true,
+                                        sourceGroupIds = emptyList(),
+                                        includeAllNodes = false,
                                         originGroupId = pageOriginId,
                                     ),
                                 )
@@ -870,8 +870,8 @@ fun ProxiesScreen(
                                                 onOpenPolicyGroupEditor(
                                                     com.hacrubin.hacbox.data.model.PolicyGroupDto(
                                                         type = "selector",
-                                                        sourceGroupIds = listOf(if (viewedOriginId > 0L) viewedOriginId else -1L),
-                                                        includeAllNodes = true,
+                                                        sourceGroupIds = emptyList(),
+                                                        includeAllNodes = false,
                                                         originGroupId = viewedOriginId,
                                                     ),
                                                 )

@@ -59,9 +59,7 @@ internal fun ProxyProfileEntity.sameProbeTarget(other: ProxyProfileEntity): Bool
         server == other.server && serverPort == other.serverPort && configJson == other.configJson
 
 internal fun renamePolicyRef(ref: String, oldTag: String, newTag: String): String {
-    val value = ref.trim()
-    val bare = value == oldTag && value != "proxy" && !value.startsWith("node:") && !value.startsWith("pg:")
-    return if (bare || value == "pg:$oldTag") "pg:$newTag" else ref
+    return if (ref.referencesPolicy(oldTag)) "pg:$newTag" else ref
 }
 
 internal fun ProxyConfig.renamePolicyTarget(
@@ -2339,7 +2337,9 @@ class HacBoxRepository(
             tag = entity.tag,
             type = entity.type,
             selected = entity.selected,
-            memberRefs = runCatching { json.decodeFromString<List<String>>(entity.memberRefsJson) }.getOrDefault(emptyList()),
+            memberRefs = canonicalPolicyMembers(
+                runCatching { json.decodeFromString<List<String>>(entity.memberRefsJson) }.getOrDefault(emptyList()),
+            ),
             sourceGroupIds = runCatching { json.decodeFromString<List<Long>>(entity.sourceGroupIdsJson) }.getOrDefault(emptyList()),
             includeAllNodes = entity.includeAllNodes,
             includeRegex = entity.includeRegex,
@@ -2364,7 +2364,7 @@ class HacBoxRepository(
             tag = dto.tag.trim(),
             type = cleanType,
             selected = dto.selected.trim(),
-            memberRefsJson = json.encodeToString(kotlinx.serialization.builtins.ListSerializer(kotlinx.serialization.serializer<String>()), dto.memberRefs),
+            memberRefsJson = json.encodeToString(kotlinx.serialization.builtins.ListSerializer(kotlinx.serialization.serializer<String>()), canonicalPolicyMembers(dto.memberRefs)),
             sourceGroupIdsJson = json.encodeToString(kotlinx.serialization.builtins.ListSerializer(kotlinx.serialization.serializer<Long>()), dto.sourceGroupIds),
             includeAllNodes = dto.includeAllNodes,
             includeRegex = dto.includeRegex,
@@ -2382,7 +2382,7 @@ class HacBoxRepository(
 
     suspend fun savePolicyGroup(
         dto: com.hacrubin.hacbox.data.model.PolicyGroupDto,
-        boundRuleIds: Set<Long>,
+        ruleEdits: Map<Long, PolicyRuleEdit>,
         bindingOriginId: Long,
         bindingProfileId: String,
     ): Result<Long> = withContext(Dispatchers.IO) {
@@ -2390,14 +2390,22 @@ class HacBoxRepository(
             val tag = dto.tag.trim()
             val originId = dto.originGroupId.coerceAtLeast(0L)
             require(tag.isNotEmpty()) { "Policy group name cannot be empty" }
-            require(!tag.equals("direct", true) && !tag.equals("block", true)) { "Reserved policy group name" }
-            val existingByTag = db.policyGroupDao().getByTagAndOrigin(tag, originId)
-            require(existingByTag == null || existingByTag.id == dto.id) { "Policy group '$tag' already exists" }
-
-            val scopedCount = db.policyGroupDao().countByOriginGroup(originId)
             var savedId = dto.id
             db.withTransaction {
-                val previous = if (dto.id > 0L) db.policyGroupDao().getById(dto.id) else null
+                val previous = if (dto.id > 0L) requireNotNull(db.policyGroupDao().getById(dto.id)) {
+                    "Policy group no longer exists"
+                } else null
+                require(previous?.tag == tag || !reservedPolicyTag(tag)) { "Reserved policy group name" }
+                val existingByTag = db.policyGroupDao().getByTagAndOrigin(tag, originId)
+                require(existingByTag == null || existingByTag.id == dto.id) { "Policy group '$tag' already exists" }
+                val scopedCount = db.policyGroupDao().countByOriginGroup(originId)
+                // Resolve compare-and-set against pre-rename rows. Unmentioned rules stay untouched.
+                val originalRules = if (ruleEdits.isEmpty()) emptyMap() else {
+                    require(originId == bindingOriginId) { "Policy scope changed" }
+                    db.routingRuleDao().getByOriginGroup(bindingOriginId)
+                        .filter { it.id in ruleEdits && it.belongsToPolicyScope(bindingOriginId, bindingProfileId) }
+                        .associateBy { it.id }
+                }
                 val orderIdx = if (dto.id <= 0L && dto.orderIndex == 0 && scopedCount > 0) scopedCount else dto.orderIndex
                 val entity = encodePolicyGroup(dto.copy(tag = tag, orderIndex = orderIdx, originGroupId = originId))
                 savedId = if (previous == null) {
@@ -2431,28 +2439,12 @@ class HacBoxRepository(
                     }
                     previous.id
                 }
-                // A subscription can inherit global groups while owning private rules,
-                // or vice versa. The group editor never rebinds the other scope.
-                if (originId != bindingOriginId) return@withTransaction
-                val targetRef = "pg:$tag"
-                val oldTag = previous?.tag
-                val primary = db.policyGroupDao().getByOriginGroup(originId).firstOrNull()
-                val isPrimaryGroup = primary?.id == savedId
-                db.routingRuleDao().getByOriginGroup(bindingOriginId).forEach { rule ->
-                    if (!rule.belongsToPolicyScope(bindingOriginId, bindingProfileId)) return@forEach
-                    val curOb = rule.outbound.trim()
-                    val isGenericProxy = curOb.equals("proxy", ignoreCase = true)
-                    val wasExplicitlyBound = curOb == targetRef || curOb == tag ||
-                        (oldTag != null && (curOb == "pg:$oldTag" || curOb == oldTag))
-                    val wasBound = wasExplicitlyBound || (isPrimaryGroup && isGenericProxy)
-                    val shouldBind = rule.id in boundRuleIds
-                    when {
-                        shouldBind && isPrimaryGroup && isGenericProxy -> Unit // preserve "proxy" for Nodes-mode parity
-                        shouldBind && curOb != targetRef ->
-                            db.routingRuleDao().update(rule.copy(outbound = targetRef))
-                        !shouldBind && wasBound ->
-                            db.routingRuleDao().update(rule.copy(outbound = if (isPrimaryGroup) "direct" else "proxy"))
-                    }
+                if (ruleEdits.isEmpty()) return@withTransaction
+                val primary = db.policyGroupDao().getByOriginGroup(originId).firstOrNull()?.id == savedId
+                for ((id, edit) in ruleEdits) {
+                    val rule = requireNotNull(originalRules[id]) { "Rule scope changed. Reopen the policy editor." }
+                    val next = edit.resolve(rule.outbound, previous?.tag, tag, primary)
+                    if (next != rule.outbound) db.routingRuleDao().update(rule.copy(outbound = next))
                 }
             }
             savedId

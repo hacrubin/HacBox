@@ -98,6 +98,7 @@ pub mod rpc_method {
     pub const POLICY_LIST: &str = "policy/list";
     pub const POLICY_RUNTIME_GROUPS: &str = "policy/runtimeGroups";
     pub const POLICY_SAVE: &str = "policy/save";
+    pub const POLICY_SAVE_WITH_RULES: &str = "policy/saveWithRules";
     pub const POLICY_DELETE: &str = "policy/delete";
     pub const POLICY_REORDER: &str = "policy/reorder";
     pub const POLICY_APPLY_TEMPLATE: &str = "policy/applyTemplate";
@@ -120,7 +121,7 @@ pub mod rpc_method {
     pub const REMOTE_MCP_ROTATE: &str = "agent/remote/rotate";
     pub const REMOTE_MCP_COPY: &str = "agent/remote/copy";
 
-    pub const ALL: [&str; 92] = [
+    pub const ALL: [&str; 93] = [
         REMOTE_MCP_STATUS,
         REMOTE_MCP_UPDATE,
         REMOTE_MCP_ROTATE,
@@ -204,6 +205,7 @@ pub mod rpc_method {
         POLICY_LIST,
         POLICY_RUNTIME_GROUPS,
         POLICY_SAVE,
+        POLICY_SAVE_WITH_RULES,
         POLICY_DELETE,
         POLICY_REORDER,
         POLICY_APPLY_TEMPLATE,

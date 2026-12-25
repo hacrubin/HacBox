@@ -43,6 +43,12 @@ func TestAgentGraphLifecycle(t *testing.T) {
 	if len(s.store.Profiles()) != 2 {
 		t.Fatal("chain rollback failed")
 	}
+	for _, ref := range []string{"proxy", "PROXY"} {
+		c.call(t, "agent/policy/save", map[string]any{"tag": "bad-alias", "memberRefs": []string{ref}}, -32602)
+	}
+	c.call(t, "agent/policy/save", map[string]any{"tag": "empty-manual", "type": "selector"}, -32602)
+	c.call(t, "agent/policy/save", map[string]any{"tag": "empty-manual-blank", "includeAllNodes": false, "memberRefs": []string{"   "}}, -32602)
+	c.call(t, "agent/policy/save", map[string]any{"tag": "empty-manual-explicit", "includeAllNodes": false, "sourceGroupIds": []int64{}, "memberRefs": []string{}}, -32602)
 	c.call(t, "agent/policy/save", map[string]any{"tag": "demo", "memberRefs": []string{"node:" + first}}, 0)
 	var id int64
 	for _, g := range s.store.PolicyGroups() {
@@ -244,4 +250,27 @@ func TestAgentPolicyRenameAndRollback(t *testing.T) {
 	c.call(t, "agent/policy/delete", map[string]any{"id": id}, -32005)
 	setRules(`{"enabled":true,"appendNodeGroups":null,"prependRules":null,"appendRules":["# note,demo","DOMAIN-KEYWORD,demo,DIRECT"]}`)
 	c.call(t, "agent/policy/delete", map[string]any{"id": id}, 0)
+}
+
+func TestAgentPolicyMemberRoundTrip(t *testing.T) {
+	s := testAgentServer(t)
+	setAgent(t, s, true, "admin")
+	c := loginAgent(t, s)
+	c.call(t, "agent/policy/save", map[string]any{"tag": "canonical", "memberRefs": []string{"DIRECT", "direct", "Reject", "block"}}, 0)
+	for _, pg := range s.store.PolicyGroups() {
+		if pg.Tag != "canonical" {
+			continue
+		}
+		if got := fmt.Sprint(pg.MemberRefs); got != "[direct block]" {
+			t.Fatal(got)
+		}
+		c.call(t, "agent/policy/save", map[string]any{"id": formatID(pg.ID), "tag": pg.Tag, "hidden": true}, 0)
+		for _, saved := range s.store.PolicyGroups() {
+			if saved.ID == pg.ID && saved.Hidden && fmt.Sprint(saved.MemberRefs) == "[direct block]" {
+				return
+			}
+		}
+		t.Fatal("partial edit lost canonical members")
+	}
+	t.Fatal("missing policy")
 }

@@ -2954,15 +2954,25 @@ func (s *Store) PolicyGroups() []model.PolicyGroup {
 	return out
 }
 
+type PolicyRuleEdit struct {
+	ID               int64  `json:"id"`
+	ProfileID        string `json:"profileId"`
+	ExpectedOutbound string `json:"expectedOutbound"`
+	Bind             bool   `json:"bind"`
+}
+
 func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) {
+	return s.SavePolicyGroupWithRules(g, nil)
+}
+
+// Compare against the original rule destinations before applying a group rename.
+// No change is inferred from a missing ID: it may be a concurrent insertion.
+func (s *Store) SavePolicyGroupWithRules(g model.PolicyGroup, edits []PolicyRuleEdit) (model.PolicyGroup, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g.Tag = strings.TrimSpace(g.Tag)
 	if g.Tag == "" {
 		return model.PolicyGroup{}, errors.New("policy group name cannot be empty")
-	}
-	if strings.EqualFold(g.Tag, "direct") || strings.EqualFold(g.Tag, "block") {
-		return model.PolicyGroup{}, errors.New("reserved policy group name")
 	}
 	if inc := strings.TrimSpace(g.IncludeRegex); inc != "" {
 		if _, err := regexp.Compile(inc); err != nil {
@@ -2989,8 +2999,11 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 	if g.IdleTimeoutSec <= 0 {
 		g.IdleTimeoutSec = 1800
 	}
-	if g.MemberRefs == nil {
-		g.MemberRefs = []string{}
+	g.MemberRefs = topology.CanonicalPolicyMembers(g.MemberRefs)
+	if topology.ReservedPolicyTag(g.Tag) && !slices.ContainsFunc(s.data.PolicyGroups, func(old model.PolicyGroup) bool {
+		return old.ID == g.ID && old.Tag == g.Tag
+	}) {
+		return model.PolicyGroup{}, errors.New("reserved policy group name")
 	}
 	if g.SourceGroupIds == nil {
 		g.SourceGroupIds = []int64{}
@@ -3001,6 +3014,39 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 		}
 		if existing.Tag == g.Tag && existing.OriginGroupId == g.OriginGroupId && existing.ID != g.ID {
 			return model.PolicyGroup{}, errors.New("policy group with this name already exists")
+		}
+	}
+	updates := make(map[int]string, len(edits))
+	if len(edits) > 0 {
+		oldTag := ""
+		for _, old := range s.data.PolicyGroups {
+			if old.ID == g.ID {
+				oldTag = old.Tag
+				break
+			}
+		}
+		index := make(map[int64]int, len(s.data.Rules))
+		for i, r := range s.data.Rules {
+			index[r.ID] = i
+		}
+		for _, edit := range edits {
+			i, ok := index[edit.ID]
+			if !ok {
+				return model.PolicyGroup{}, errors.New("bound rule no longer exists")
+			}
+			r := s.data.Rules[i]
+			if _, dup := updates[i]; dup || r.OriginGroupId != g.OriginGroupId || r.Outbound != edit.ExpectedOutbound ||
+				(r.OriginGroupId == 0 && effectiveRuleProfileID(r) != edit.ProfileID) {
+				return model.PolicyGroup{}, errors.New("rule binding changed; reopen the policy editor")
+			}
+			if edit.Bind {
+				updates[i] = "pg:" + g.Tag
+			} else {
+				if !topology.IsPolicyRef(r.Outbound, oldTag) {
+					return model.PolicyGroup{}, errors.New("rule no longer belongs to this policy")
+				}
+				updates[i] = "proxy"
+			}
 		}
 	}
 	prev := clonePersistedData(s.data)
@@ -3029,6 +3075,9 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 			return model.PolicyGroup{}, errors.New("policy group not found")
 		}
 	}
+	for i, outbound := range updates {
+		s.data.Rules[i].Outbound = outbound
+	}
 	if err := s.commitLocked(prev); err != nil {
 		return model.PolicyGroup{}, err
 	}
@@ -3036,10 +3085,9 @@ func (s *Store) SavePolicyGroup(g model.PolicyGroup) (model.PolicyGroup, error) 
 }
 
 func (s *Store) renamePolicyGroupRefsLocked(origin int64, oldTag, newTag string) {
-	oldRef, newRef := "pg:"+oldTag, "pg:"+newTag
+	newRef := "pg:" + newTag
 	rewrite := func(ref string) string {
-		value := strings.TrimSpace(ref)
-		if value == oldRef || (value == oldTag && value != "proxy" && !strings.HasPrefix(value, "node:") && !strings.HasPrefix(value, "pg:")) {
+		if topology.IsPolicyRef(ref, oldTag) {
 			return newRef
 		}
 		return ref

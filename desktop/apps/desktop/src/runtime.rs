@@ -1997,39 +1997,12 @@ impl RuntimeController {
                 }
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),
             },
-            AppCommand::SavePolicyGroup {
-                group,
-                rule_outbounds,
-            } => match self.core.policy_save(&group) {
-                Ok(mut snap) => {
-                    // A rejected policy must leave its rules untouched. Apply only
-                    // outbound changes to rules returned by the successful save.
-                    for (id, outbound) in rule_outbounds {
-                        let Some(mut rule) = snap
-                            .rules
-                            .iter()
-                            .find(|rule| {
-                                rule.id == id
-                                    && rule.origin_group_id.unwrap_or_default()
-                                        == group.origin_group_id.unwrap_or_default()
-                            })
-                            .cloned()
-                        else {
-                            continue;
-                        };
-                        rule.outbound = outbound;
-                        match self.core.rule_save(&rule) {
-                            Ok(updated) => snap = updated,
-                            Err(err) => {
-                                self.toast(ToastTone::Error, err.to_string());
-                                break;
-                            }
-                        }
-                    }
-                    self.publish_snapshot(snap);
+            AppCommand::SavePolicyGroup { group, rule_edits } => {
+                match self.core.policy_save_with_rules(&group, &rule_edits) {
+                    Ok(snap) => self.publish_snapshot(snap),
+                    Err(e) => self.toast(ToastTone::Error, e.to_string()),
                 }
-                Err(e) => self.toast(ToastTone::Error, e.to_string()),
-            },
+            }
             AppCommand::DeletePolicyGroup(id) => match self.core.policy_delete(id) {
                 Ok(snap) => self.publish_snapshot(snap),
                 Err(e) => self.toast(ToastTone::Error, e.to_string()),

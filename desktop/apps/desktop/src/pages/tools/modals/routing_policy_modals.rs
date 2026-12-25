@@ -940,6 +940,25 @@ pub(super) fn view_overrides_modal(
     );
 }
 
+fn append_policy_options(opts: &mut Vec<(String, String)>, state: &HacAppState) {
+    if state.settings.policy_groups_enabled.unwrap_or(false) {
+        let mut seen = HashSet::new();
+        for pg in &state.policy_groups {
+            if seen.insert(&pg.tag) {
+                opts.push((format!("pg:{}", pg.tag), pg.tag.clone()));
+            }
+        }
+    }
+}
+
+fn matches_route_option(active: &str, option: &str) -> bool {
+    if let Some(tag) = option.strip_prefix("pg:") {
+        PolicyGroupDraft::references_policy(active, tag)
+    } else {
+        active.eq_ignore_ascii_case(option)
+    }
+}
+
 fn format_rule_outbound_label(state: &HacAppState, s: &'static UiStrings, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("direct") {
@@ -1123,6 +1142,7 @@ pub(super) fn view_policy_group_modal(
                         } else {
                             d.member_refs.push(node_ref.clone());
                         }
+                        d.source_touched = true;
                     }
                 },
             ));
@@ -1200,6 +1220,7 @@ pub(super) fn view_policy_group_modal(
             .as_deref()
             .filter(|id| !id.trim().is_empty())
             .unwrap_or("default");
+        let original_ids: HashSet<_> = draft.initial_rules.iter().map(|r| r.id).collect();
         let mut rule_rows: Vec<El> = Vec::new();
         for r in &state.rules {
             let r_pid = r
@@ -1214,6 +1235,9 @@ pub(super) fn view_policy_group_modal(
                 continue;
             }
             let rid = r.id;
+            if !original_ids.contains(&rid) {
+                continue;
+            }
             let checked = draft.bound_rule_ids.contains(&rid);
             let preview = rule_match_preview(r);
             let localized = s.preset_rule_name(r.name.trim());
@@ -1307,22 +1331,62 @@ pub(super) fn view_policy_group_modal(
     };
 
     let node_source = if draft.node_source.is_empty() {
-        "current_sub"
+        "manual"
     } else {
         draft.node_source.as_str()
     };
-    let source_options = vec![
-        PrismSelectOption::new("current_sub", s.pg_source_current_sub),
-        PrismSelectOption::new("sub", s.pg_source_specific_sub),
-        PrismSelectOption::new("all", s.pg_source_all_subs),
-        PrismSelectOption::new("manual", s.pg_source_manual),
-    ];
-
     let manual_node_count = draft
         .member_refs
         .iter()
         .filter(|r| r.starts_with("node:"))
         .count();
+    let active_gid = draft
+        .origin_group_id
+        .filter(|&id| id > 0)
+        .unwrap_or_else(|| state.active_outbound_group_id());
+    let active_sub_count = state
+        .profiles
+        .iter()
+        .filter(|p| p.group_id == active_gid && !p.protocol.eq_ignore_ascii_case("CUSTOM"))
+        .count();
+    let all_sub_count = state
+        .profiles
+        .iter()
+        .filter(|p| !p.protocol.eq_ignore_ascii_case("CUSTOM"))
+        .count();
+    let specific_sub_count = state
+        .profiles
+        .iter()
+        .filter(|p| {
+            (draft.source_group_ids.contains(&p.group_id)
+                || (draft.source_group_ids.contains(&-1) && p.group_id == active_gid))
+                && !p.protocol.eq_ignore_ascii_case("CUSTOM")
+        })
+        .count();
+    let fmt_src = |base: &str, count: usize, show_zero: bool| -> String {
+        if !show_zero && count == 0 {
+            base.to_string()
+        } else if is_en {
+            format!("{base} · {count}")
+        } else {
+            format!("{base} · {count} 个")
+        }
+    };
+    let source_options = vec![
+        PrismSelectOption::new(
+            "manual",
+            fmt_src(s.pg_source_manual, manual_node_count, false),
+        ),
+        PrismSelectOption::new(
+            "current_sub",
+            fmt_src(s.pg_source_current_sub, active_sub_count, true),
+        ),
+        PrismSelectOption::new(
+            "sub",
+            fmt_src(s.pg_source_specific_sub, specific_sub_count, false),
+        ),
+        PrismSelectOption::new("all", fmt_src(s.pg_source_all_subs, all_sub_count, true)),
+    ];
     let bound_rule_count = draft.bound_rule_ids.len();
 
     let pg_tag_lbl = if is_en {
@@ -1363,6 +1427,21 @@ pub(super) fn view_policy_group_modal(
                             2 => "fallback".to_string(),
                             _ => "selector".to_string(),
                         };
+                        if !d.source_touched {
+                            if idx == 0 {
+                                d.node_source = "manual".to_string();
+                                d.include_all_nodes = false;
+                                d.source_group_ids.clear();
+                            } else if let Some(oid) = d.origin_group_id.filter(|&id| id > 0) {
+                                d.node_source = "sub".to_string();
+                                d.include_all_nodes = true;
+                                d.source_group_ids = vec![oid];
+                            } else {
+                                d.node_source = "current_sub".to_string();
+                                d.include_all_nodes = true;
+                                d.source_group_ids = vec![-1];
+                            }
+                        }
                     }
                 },
             )),
@@ -1391,6 +1470,7 @@ pub(super) fn view_policy_group_modal(
                         }
                         d.node_source = val.to_string();
                         d.include_all_nodes = val != "manual";
+                        d.source_touched = true;
                     }
                 },
                 |st: &mut HacAppState| st.close_popover(),
@@ -1399,7 +1479,7 @@ pub(super) fn view_policy_group_modal(
     ];
 
     if node_source == "sub" {
-        let chips: Vec<El> = state
+        let mut chips: Vec<El> = state
             .groups
             .iter()
             .map(|g| {
@@ -1413,20 +1493,38 @@ pub(super) fn view_policy_group_modal(
                     active,
                     move |st: &mut HacAppState| {
                         if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
-                            d.source_group_ids.retain(|&id| id > 0);
                             if let Some(pos) = d.source_group_ids.iter().position(|&id| id == gid) {
                                 d.source_group_ids.remove(pos);
                             } else {
                                 d.source_group_ids.push(gid);
                             }
+                            d.source_touched = true;
                         }
                     },
                 )
             })
             .collect();
-        if !chips.is_empty() {
-            body.push(chip_row(chips));
-        }
+        chips.insert(
+            0,
+            filter_chip(
+                theme,
+                "modal-pg-src-active",
+                s.pg_source_current_sub,
+                None,
+                draft.source_group_ids.contains(&-1),
+                |st: &mut HacAppState| {
+                    if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
+                        if d.source_group_ids.contains(&-1) {
+                            d.source_group_ids.retain(|&id| id != -1);
+                        } else {
+                            d.source_group_ids.push(-1);
+                        }
+                        d.source_touched = true;
+                    }
+                },
+            ),
+        );
+        body.push(chip_row(chips));
     }
 
     // Drill-in card: Select Nodes (manual) or Pinned Nodes (dynamic, 1:1 Android) + Bound Rules
@@ -1477,21 +1575,22 @@ pub(super) fn view_policy_group_modal(
     ));
     body.push(prism_modal_form_group(theme, nav_rows));
 
-    // Include Outbounds toggle chips (DIRECT, BLOCK, other Policy Groups)
+    // Include Outbounds toggle chips (direct, block, other Policy Groups)
     let mut outbound_chips: Vec<El> = vec![
         filter_chip(
             theme,
             "modal-pg-ref-direct",
             s.pg_member_direct,
             None,
-            draft.member_refs.iter().any(|r| r == "DIRECT"),
+            draft.member_refs.iter().any(|r| r == "direct"),
             |st: &mut HacAppState| {
                 if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
-                    if let Some(pos) = d.member_refs.iter().position(|r| r == "DIRECT") {
+                    if let Some(pos) = d.member_refs.iter().position(|r| r == "direct") {
                         d.member_refs.remove(pos);
                     } else {
-                        d.member_refs.push("DIRECT".to_string());
+                        d.member_refs.push("direct".to_string());
                     }
+                    d.source_touched = true;
                 }
             },
         ),
@@ -1500,14 +1599,15 @@ pub(super) fn view_policy_group_modal(
             "modal-pg-ref-block",
             s.pg_member_block,
             None,
-            draft.member_refs.iter().any(|r| r == "BLOCK"),
+            draft.member_refs.iter().any(|r| r == "block"),
             |st: &mut HacAppState| {
                 if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
-                    if let Some(pos) = d.member_refs.iter().position(|r| r == "BLOCK") {
+                    if let Some(pos) = d.member_refs.iter().position(|r| r == "block") {
                         d.member_refs.remove(pos);
                     } else {
-                        d.member_refs.push("BLOCK".to_string());
+                        d.member_refs.push("block".to_string());
                     }
+                    d.source_touched = true;
                 }
             },
         ),
@@ -1521,7 +1621,10 @@ pub(super) fn view_policy_group_modal(
         }
         let target = pg.tag.clone();
         let gref = format!("pg:{target}");
-        let active = draft.member_refs.iter().any(|r| r == &gref || r == &target);
+        let active = draft
+            .member_refs
+            .iter()
+            .any(|r| PolicyGroupDraft::references_policy(r, &target));
         outbound_chips.push(filter_chip(
             theme,
             format!("modal-pg-ref-grp-{}", pg.id),
@@ -1531,10 +1634,12 @@ pub(super) fn view_policy_group_modal(
             move |st: &mut HacAppState| {
                 if let ActiveModal::PolicyGroupEditor(ref mut d) = st.modal {
                     if active {
-                        d.member_refs.retain(|r| r != &gref && r != &target);
+                        d.member_refs
+                            .retain(|r| !PolicyGroupDraft::references_policy(r, &target));
                     } else {
                         d.member_refs.push(gref.clone());
                     }
+                    d.source_touched = true;
                 }
             },
         ));
@@ -1550,6 +1655,29 @@ pub(super) fn view_policy_group_modal(
             )
             .child(chip_row(outbound_chips)),
     );
+    if node_source == "manual" && draft.member_refs.is_empty() {
+        body.push(
+            text(if is_en {
+                "Select at least one node or extra outbound (e.g. Direct, Reject, or another group)."
+            } else {
+                "请至少选择一个节点或附加出站（如直连、拦截或其他策略组）。"
+            })
+            .key("modal-pg-manual-empty-hint")
+            .font(theme.ty.caption)
+            .color(t.text_muted),
+        );
+    } else if node_source == "sub" && !draft.source_group_ids.iter().any(|&id| id > 0 || id == -1) {
+        body.push(
+            text(if is_en {
+                "Select at least one subscription."
+            } else {
+                "请至少选择一个订阅。"
+            })
+            .key("modal-pg-sub-empty-hint")
+            .font(theme.ty.caption)
+            .color(t.text_muted),
+        );
+    }
 
     // Collapsible Advanced section
     let adv_toggle = row()
@@ -1774,7 +1902,7 @@ pub(super) fn view_policy_group_modal(
             Some(HacGlyph::Check),
             PrismButtonVariant::Primary,
             PrismButtonSize::Md,
-            draft.sources().is_none(),
+            !draft.can_save(),
             |st: &mut HacAppState| {
                 let ActiveModal::PolicyGroupEditor(d) = st.modal.clone() else {
                     return;
@@ -1787,6 +1915,17 @@ pub(super) fn view_policy_group_modal(
                             "Group name is required"
                         } else {
                             "请输入策略组名称"
+                        },
+                    );
+                    return;
+                }
+                if !d.can_save() {
+                    st.push_toast(
+                        ToastTone::Warning,
+                        if st.strings().locale == ResolvedLocale::En {
+                            "Select at least one node or extra outbound"
+                        } else {
+                            "请至少选择一个节点或附加出站"
                         },
                     );
                     return;
@@ -1812,7 +1951,6 @@ pub(super) fn view_policy_group_modal(
                         ..Default::default()
                     }
                 };
-                let old_tag = pg.tag.clone();
 
                 pg.tag = tag.clone();
                 pg.group_type = if d.group_type.trim().is_empty() {
@@ -1852,31 +1990,9 @@ pub(super) fn view_policy_group_modal(
                     .clamp(60, 86_400);
                 pg.interrupt_exist_connections = d.interrupt_exist_connections;
 
-                let bound_set: HashSet<_> = d.bound_rule_ids.into_iter().collect();
-                let mut rule_outbounds = Vec::new();
-                for rule in &st.rules {
-                    if rule.origin_group_id.unwrap_or_default()
-                        != pg.origin_group_id.unwrap_or_default()
-                    {
-                        continue;
-                    }
-                    let was_bound = !old_tag.is_empty()
-                        && (rule.outbound == old_tag
-                            || rule.outbound.strip_prefix("pg:") == Some(old_tag.as_str()));
-                    let want_bound = bound_set.contains(&rule.id);
-                    // The core updates unchanged bindings as part of a rename.
-                    if was_bound != want_bound {
-                        let outbound = if want_bound {
-                            tag.clone()
-                        } else {
-                            "PROXY".into()
-                        };
-                        rule_outbounds.push((rule.id, outbound));
-                    }
-                }
                 st.dispatch(AppCommand::SavePolicyGroup {
                     group: Box::new(pg),
-                    rule_outbounds,
+                    rule_edits: d.rule_edits(),
                 });
                 st.close_modal();
             },
@@ -2124,11 +2240,7 @@ pub(super) fn view_routing_rule_modal(
     {
         outbound_opts.push(("TAILSCALE".to_string(), "Tailscale".to_string()));
     }
-    if state.settings.policy_groups_enabled.unwrap_or(false) {
-        for pg in &state.policy_groups {
-            outbound_opts.push((pg.tag.clone(), pg.tag.clone()));
-        }
-    }
+    append_policy_options(&mut outbound_opts, state);
     for p in &state.profiles {
         if p.protocol.eq_ignore_ascii_case("CHAIN") {
             outbound_opts.push((format!("chain:{}", p.id), format!("[CHAIN] {}", p.name)));
@@ -2140,7 +2252,7 @@ pub(super) fn view_routing_rule_modal(
             .into_iter()
             .enumerate()
             .map(|(idx, (val, label))| {
-                let selected = active_outbound.eq_ignore_ascii_case(&val);
+                let selected = matches_route_option(active_outbound, &val);
                 filter_chip(
                     theme,
                     format!("modal-rule-out-{idx}"),
@@ -3772,11 +3884,7 @@ pub(super) fn view_quick_route_modal(
         ("DIRECT".to_string(), s.outbound_direct.to_string()),
         ("BLOCK".to_string(), s.outbound_block.to_string()),
     ];
-    if state.settings.policy_groups_enabled.unwrap_or(false) {
-        for pg in &state.policy_groups {
-            out_opts.push((pg.tag.clone(), pg.tag.clone()));
-        }
-    }
+    append_policy_options(&mut out_opts, state);
     body.push(
         col()
             .w_full()
@@ -3791,7 +3899,7 @@ pub(super) fn view_quick_route_modal(
                     .into_iter()
                     .enumerate()
                     .map(|(idx, (val, label))| {
-                        let sel = active_out.eq_ignore_ascii_case(&val);
+                        let sel = matches_route_option(active_out, &val);
                         filter_chip(
                             theme,
                             format!("modal-quick-route-out-{idx}"),
@@ -3883,4 +3991,14 @@ pub(super) fn view_quick_route_modal(
         footer,
         layer,
     );
+}
+
+#[test]
+fn policy_route_options_keep_builtin_and_tag_identity_separate() {
+    assert!(matches_route_option("proxy", "PROXY"));
+    assert!(!matches_route_option("PROXY", "pg:PROXY"));
+    assert!(matches_route_option("pg:PROXY", "pg:PROXY"));
+    assert!(!matches_route_option("pg:Proxy", "pg:PROXY"));
+    assert!(!matches_route_option("node:42", "pg:node:42"));
+    assert!(matches_route_option("Pool", "pg:Pool"));
 }

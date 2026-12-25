@@ -443,3 +443,39 @@ func TestPhase2ZeroBloatProtocolsValidateWithSingBox(t *testing.T) {
 	defer cancel()
 	_ = inst.Close()
 }
+
+func TestEmptyExplicitManualGroupFailsClosedToBlock(t *testing.T) {
+	profiles := []topology.ProfileInput{
+		{
+			ID: 5, GroupID: 1, Name: "Active-Node", Protocol: "VLESS",
+			Config: topology.ProxyConfig{
+				Protocol: "VLESS", Server: "198.51.100.5", ServerPort: 443,
+				UUID: "11111111-1111-1111-1111-111111111115",
+			},
+		},
+	}
+	res, err := topology.Compile(topology.CompileRequest{
+		ActiveProfileID:     5,
+		ActiveGroupID:       1,
+		PolicyGroupsEnabled: true,
+		OutboundMode:        "RULE",
+		Profiles:            profiles,
+		PolicyGroups: []topology.PolicyGroupInput{
+			{ID: 1, Tag: "ManualEmpty", Type: "selector", IncludeAllNodes: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	var got []string
+	for _, raw := range res.Outbounds {
+		if raw["tag"] == "ManualEmpty" {
+			if list, ok := raw["outbounds"].([]string); ok {
+				got = list
+			}
+		}
+	}
+	if len(got) != 1 || got[0] != "block" {
+		t.Fatalf("empty explicit manual group must fail closed to [block], got %v", got)
+	}
+}

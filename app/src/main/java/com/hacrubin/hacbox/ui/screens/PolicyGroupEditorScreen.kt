@@ -1,5 +1,9 @@
 package com.hacrubin.hacbox.ui.screens
 
+import com.hacrubin.hacbox.data.repo.PolicyRuleEdit
+import com.hacrubin.hacbox.data.repo.boundToPolicy
+import com.hacrubin.hacbox.data.repo.canonicalPolicyMembers
+import com.hacrubin.hacbox.data.repo.policyRuleEdits
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -84,6 +88,43 @@ import dev.chrisbanes.haze.hazeSource
 private const val POLICY_DEFAULT_INFO_EXCLUDE_REGEX =
     "(?i)剩余|流量|到期|过期|重置|官网|网址|订阅|通知|公告|客服|群组|expire|traffic|reset"
 
+internal fun policySourceMode(initial: PolicyGroupDto): String = when {
+    initial.sourceGroupIds.any { it > 0L } -> "subs"
+    -1L in initial.sourceGroupIds -> "active"
+    !initial.includeAllNodes -> "manual"
+    initial.id == 0L -> if (initial.type == "urltest" || initial.type == "fallback") "active" else "manual"
+    else -> "all"
+}
+
+internal fun policySources(
+    mode: String,
+    ids: List<Long>,
+    initial: PolicyGroupDto,
+): Pair<Boolean, List<Long>>? = when (mode) {
+    "active" -> {
+        val unchanged = initial.id > 0 && initial.sourceGroupIds == listOf(-1L)
+        (if (unchanged) initial.includeAllNodes else true) to listOf(-1L)
+    }
+    "subs" -> ids.filter { it > 0L || it == -1L }.distinct().takeIf { it.isNotEmpty() }?.let {
+        val unchanged = initial.id > 0 && it == initial.sourceGroupIds
+        (if (unchanged) initial.includeAllNodes else true) to it
+    }
+    "all" -> true to emptyList()
+    else -> false to emptyList()
+}
+
+internal fun policyRegexesForSave(
+    includeAll: Boolean,
+    sourceIds: List<Long>,
+    includeRegex: String,
+    excludeRegex: String,
+): Pair<String, String> =
+    if (includeAll || sourceIds.isNotEmpty()) {
+        includeRegex.trim() to excludeRegex.trim()
+    } else {
+        "" to ""
+    }
+
 /**
  * Full-page secondary Policy Group editor mirroring [ProfileEditorScreen]:
  * PrismGroupedCard + PrismDropdownRow (zero segmented tab clutter), labeled PrismTextField,
@@ -97,7 +138,7 @@ fun PolicyGroupEditorScreen(
     subscriptionGroups: List<ProxyGroupEntity>,
     allProfiles: List<ProxyProfileEntity>,
     scopedRules: List<RoutingRuleEntity>,
-    onSave: (PolicyGroupDto, Set<Long>) -> Unit,
+    onSave: (PolicyGroupDto, Map<Long, PolicyRuleEdit>) -> Unit,
     onBack: () -> Unit,
 ) {
     val strings = LocalStrings.current
@@ -109,41 +150,28 @@ fun PolicyGroupEditorScreen(
 
     var tag by remember(initial) { mutableStateOf(initial.tag) }
     var type by remember(initial) { mutableStateOf(initial.type.ifBlank { "selector" }) }
-    var sourceMode by remember(initial) {
-        val m = when {
-            !initial.includeAllNodes && initial.sourceGroupIds.isEmpty() -> "manual"
-            initial.sourceGroupIds.contains(-1L) -> "active"
-            initial.sourceGroupIds.any { it > 0L } -> "subs"
-            initial.id == 0L -> "active"
-            else -> "all"
-        }
-        mutableStateOf(m)
-    }
+    var sourceMode by remember(initial) { mutableStateOf(policySourceMode(initial)) }
+    var sourceModeTouched by remember(initial) { mutableStateOf(initial.id != 0L) }
     val selectedSourceIds = remember(initial) {
-        mutableStateListOf<Long>().apply { addAll(initial.sourceGroupIds.filter { it > 0L }) }
+        mutableStateListOf<Long>().apply { addAll(initial.sourceGroupIds.filter { it > 0L || it == -1L }.distinct()) }
     }
     val selectedMemberRefs = remember(initial) {
-        mutableStateListOf<String>().apply { addAll(initial.memberRefs) }
+        mutableStateListOf<String>().apply { addAll(canonicalPolicyMembers(initial.memberRefs)) }
     }
     val scopedPolicyGroups = remember(allPolicyGroups, initial.originGroupId) {
         allPolicyGroups.filter { it.originGroupId == initial.originGroupId }
     }
-    val isPrimaryGroup = remember(scopedPolicyGroups, initial.id, initial.tag) {
+    val isPrimaryGroup = remember(initial) {
         val primary = scopedPolicyGroups.firstOrNull() ?: return@remember false
         (initial.id > 0L && primary.id == initial.id) ||
             (initial.tag.isNotBlank() && primary.tag == initial.tag)
     }
-    val selectedRuleIds = remember(initial, scopedRules, isPrimaryGroup) {
-        val initTag = initial.tag.trim()
-        val ids = if (initTag.isNotEmpty()) {
-            scopedRules.filter { r ->
-                val ob = r.outbound.trim()
-                ob == "pg:$initTag" || ob == initTag || (isPrimaryGroup && ob.equals("proxy", ignoreCase = true))
-            }.map { it.id }
-        } else {
-            emptyList()
+    // A Room emission during editing must not turn an unseen binding into an explicit removal.
+    val editorRules = remember(initial) { scopedRules }
+    val selectedRuleIds = remember(initial) {
+        mutableStateListOf<Long>().apply {
+            addAll(editorRules.filter { it.outbound.boundToPolicy(initial.tag.trim(), isPrimaryGroup) }.map { it.id })
         }
-        mutableStateListOf<Long>().apply { addAll(ids) }
     }
     var includeRegex by remember(initial) { mutableStateOf(initial.includeRegex) }
     var excludeRegex by remember(initial) {
@@ -186,7 +214,9 @@ fun PolicyGroupEditorScreen(
     val selectedExtraLabels = extraOutboundOptions
         .filter { (ref, _) -> ref in selectedMemberRefs }
         .map { it.second }
-    val canSave = tag.trim().isNotEmpty()
+    val manualMembersMissing = sourceMode == "manual" && selectedMemberRefs.isEmpty()
+    val canSave = tag.trim().isNotEmpty() && !manualMembersMissing &&
+        (sourceMode != "subs" || selectedSourceIds.isNotEmpty())
     val advChevronRot by animateFloatAsState(
         targetValue = if (advancedOpen) 180f else 0f,
         animationSpec = PrismMotion.PressSpring,
@@ -195,6 +225,7 @@ fun PolicyGroupEditorScreen(
 
     fun toggleRef(ref: String) {
         if (ref in selectedMemberRefs) selectedMemberRefs.remove(ref) else selectedMemberRefs.add(ref)
+        sourceModeTouched = true
     }
 
     fun typeDisplayLabel(t: String): String = when (t) {
@@ -203,26 +234,54 @@ fun PolicyGroupEditorScreen(
         else -> if (isEnglish) "Manual" else "手动选择"
     }
 
-    fun sourceDisplayLabel(m: String): String = when (m) {
-        "subs" -> if (isEnglish) "Selected Subs" else "指定订阅"
-        "all" -> if (isEnglish) "All Subs" else "全部订阅"
-        "manual" -> if (isEnglish) "Manual Nodes" else "手动节点"
-        else -> if (isEnglish) "Active Sub" else "当前订阅"
+    val effectiveActiveGroupId = remember(
+        initial.originGroupId,
+        settings.selectedProfileId,
+        settings.selectedGroupId,
+        allProfiles,
+    ) {
+        initial.originGroupId.takeIf { it > 0L }
+            ?: allProfiles.firstOrNull { it.id == settings.selectedProfileId }?.groupId
+            ?: settings.selectedGroupId
+    }
+
+    fun sourceNodeCount(m: String): Int = when (m) {
+        "manual" -> pinnedNodeCount
+        "all" -> selectableProfiles.size
+        "subs" -> {
+            val targetIds = selectedSourceIds.mapTo(mutableSetOf()) { if (it == -1L) effectiveActiveGroupId else it }
+            selectableProfiles.count { it.groupId in targetIds }
+        }
+        else -> {
+            selectableProfiles.count { it.groupId == effectiveActiveGroupId }
+        }
+    }
+
+    fun sourceDisplayLabel(m: String): String {
+        val base = when (m) {
+            "subs" -> if (isEnglish) "Selected Subs" else "指定订阅"
+            "all" -> if (isEnglish) "All Subs" else "全部订阅"
+            "manual" -> if (isEnglish) "Manual Nodes" else "手动节点"
+            else -> if (isEnglish) "Active Sub" else "当前订阅"
+        }
+        val count = sourceNodeCount(m)
+        return when {
+            m == "manual" && count == 0 -> base
+            isEnglish -> "$base · $count"
+            else -> "$base · $count 个"
+        }
     }
 
     fun submit() {
         val cleanTag = tag.trim()
-        if (cleanTag.isEmpty()) return
-        val (finalIncludeAll, finalSourceIds) = when (sourceMode) {
-            "active" -> true to listOf(-1L)
-            "subs" -> if (selectedSourceIds.isNotEmpty()) {
-                true to selectedSourceIds.toList()
-            } else {
-                true to listOf(-1L)
-            }
-            "all" -> true to emptyList()
-            else -> false to emptyList()
-        }
+        if (cleanTag.isEmpty() || (sourceMode == "manual" && selectedMemberRefs.isEmpty())) return
+        val (finalIncludeAll, finalSourceIds) = policySources(sourceMode, selectedSourceIds, initial) ?: return
+        val (finalIncludeRegex, finalExcludeRegex) = policyRegexesForSave(
+            finalIncludeAll,
+            finalSourceIds,
+            includeRegex,
+            excludeRegex,
+        )
         HacHaptics.actionConfirm(view)
         onSave(
             initial.copy(
@@ -231,15 +290,15 @@ fun PolicyGroupEditorScreen(
                 memberRefs = selectedMemberRefs.toList(),
                 sourceGroupIds = finalSourceIds,
                 includeAllNodes = finalIncludeAll,
-                includeRegex = if (finalIncludeAll) includeRegex.trim() else "",
-                excludeRegex = if (finalIncludeAll) excludeRegex.trim() else "",
+                includeRegex = finalIncludeRegex,
+                excludeRegex = finalExcludeRegex,
                 url = url.trim(),
                 intervalSec = (intervalSec.toIntOrNull() ?: 600).coerceAtLeast(30),
                 toleranceMs = (toleranceMs.toIntOrNull() ?: 50).coerceAtLeast(0),
                 idleTimeoutSec = (idleTimeoutSec.toIntOrNull() ?: 1800).coerceAtLeast(60),
                 interruptExistConnections = interruptExist,
             ),
-            selectedRuleIds.toSet(),
+            policyRuleEdits(editorRules, initial.tag.trim(), isPrimaryGroup, selectedRuleIds.toSet()),
         )
     }
 
@@ -287,7 +346,22 @@ fun PolicyGroupEditorScreen(
                                     PrismMenuAction(
                                         title = typeDisplayLabel(key),
                                         selected = type == key,
-                                        onClick = { type = key },
+                                        onClick = {
+                                            type = key
+                                            if (!sourceModeTouched) {
+                                                if (key == "selector") {
+                                                    sourceMode = "manual"
+                                                } else if (initial.originGroupId > 0L) {
+                                                    sourceMode = "subs"
+                                                    if (initial.originGroupId !in selectedSourceIds) {
+                                                        selectedSourceIds.clear()
+                                                        selectedSourceIds.add(initial.originGroupId)
+                                                    }
+                                                } else {
+                                                    sourceMode = "active"
+                                                }
+                                            }
+                                        },
                                     )
                                 }
                             },
@@ -303,20 +377,25 @@ fun PolicyGroupEditorScreen(
                                     PrismMenuAction(
                                         title = sourceDisplayLabel(key),
                                         selected = sourceMode == key,
-                                        onClick = { sourceMode = key },
+                                        onClick = {
+                                            if (key == "subs" && sourceMode != key) selectedSourceIds.remove(-1L)
+                                            sourceMode = key
+                                            sourceModeTouched = true
+                                        },
                                     )
                                 }
                             },
                         )
-                        if (sourceMode == "subs" && subscriptionGroups.isNotEmpty()) {
+                        if (sourceMode == "subs") {
                             PrismHairlineDivider()
-                            val chosenNames = subscriptionGroups
-                                .filter { it.id in selectedSourceIds }
-                                .map { it.name }
+                            val chosenNames = buildList {
+                                if (-1L in selectedSourceIds) add(if (isEnglish) "Active" else "当前订阅")
+                                addAll(subscriptionGroups.filter { it.id in selectedSourceIds }.map { it.name })
+                            }
                             PrismSettingRow(
                                 title = if (isEnglish) "Subscriptions" else "已选订阅",
                                 valueText = when {
-                                    chosenNames.isEmpty() -> if (isEnglish) "Active" else "当前订阅"
+                                    chosenNames.isEmpty() -> if (isEnglish) "Select a subscription" else "请选择订阅"
                                     chosenNames.size == 1 -> chosenNames.first()
                                     else -> if (isEnglish) "${chosenNames.size} selected" else "${chosenNames.size} 个"
                                 },
@@ -338,6 +417,18 @@ fun PolicyGroupEditorScreen(
                                 },
                             )
                         }
+                    }
+                    if (manualMembersMissing) {
+                        Text(
+                            text = if (isEnglish) {
+                                "Select at least one node or extra outbound (e.g. Direct, Reject, or another group)."
+                            } else {
+                                "请至少选择一个节点或附加出站（如直连、拦截或其他策略组）。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
                     }
                 }
 
@@ -367,7 +458,7 @@ fun PolicyGroupEditorScreen(
                                 },
                                 onClick = { outboundsPickerOpen = true },
                             )
-                            if (scopedRules.isNotEmpty()) {
+                            if (editorRules.isNotEmpty()) {
                                 PrismHairlineDivider()
                                 PrismSettingRow(
                                     title = if (isEnglish) "Bound Rules" else "关联路由规则",
@@ -378,7 +469,7 @@ fun PolicyGroupEditorScreen(
                                             if (isEnglish) "None" else "未绑定"
                                         }
                                         1 -> {
-                                            val r = scopedRules.firstOrNull { it.id == selectedRuleIds.first() }
+                                            val r = editorRules.firstOrNull { it.id == selectedRuleIds.first() }
                                             r?.let { strings.presetRuleDisplayName(it.name) }
                                                 ?: (if (isEnglish) "1 rule" else "1 条")
                                         }
@@ -567,6 +658,15 @@ fun PolicyGroupEditorScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                PickerCheckRow(
+                    title = if (isEnglish) "Active" else "当前订阅",
+                    selected = -1L in selectedSourceIds,
+                    onClick = {
+                        HacHaptics.tabTick(view)
+                        if (!selectedSourceIds.remove(-1L)) selectedSourceIds.add(-1L)
+                        sourceModeTouched = true
+                    },
+                )
                 subscriptionGroups.forEach { sg ->
                     val on = sg.id in selectedSourceIds
                     PickerCheckRow(
@@ -575,6 +675,7 @@ fun PolicyGroupEditorScreen(
                         onClick = {
                             HacHaptics.tabTick(view)
                             if (on) selectedSourceIds.remove(sg.id) else selectedSourceIds.add(sg.id)
+                            sourceModeTouched = true
                         },
                     )
                 }
@@ -640,7 +741,7 @@ fun PolicyGroupEditorScreen(
                         .weight(1f, fill = false),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    items(scopedRules, key = { it.id }) { r ->
+                    items(editorRules, key = { it.id }) { r ->
                         val on = r.id in selectedRuleIds
                         val isDefaultProxy = r.outbound.equals("proxy", ignoreCase = true)
                         val curTarget = when {

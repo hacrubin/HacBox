@@ -351,8 +351,10 @@ fn view_titlebar(
                         move |st: &mut HacAppState| {
                             st.open_policy_group_editor(PolicyGroupDraft {
                                 group_type: "selector".into(),
-                                include_all_nodes: true,
-                                source_group_ids: vec![-1],
+                                include_all_nodes: false,
+                                node_source: "manual".into(),
+                                source_touched: false,
+                                source_group_ids: Vec::new(),
                                 origin_group_id: st.policy_origin_for_group(active_group_id),
                                 ..Default::default()
                             });
@@ -3697,30 +3699,67 @@ mod tests {
         click_key(&mut rt, "proxies-add-policy");
         rt.update(|s, _| s.modal_edits.pg_tag.text = "Extra".into());
         rt.frame(0.05);
+        // P1-02: empty manual group must refuse saving until at least one member/outbound is selected.
+        assert!(rt.find("modal-pg-manual-empty-hint").is_some());
+        let _ = drain_commands(&rx);
+        click_key(&mut rt, "modal-pg-save");
+        assert!(
+            !drain_commands(&rx)
+                .iter()
+                .any(|cmd| matches!(cmd, AppCommand::SavePolicyGroup { .. })),
+            "empty manual policy group must not dispatch SavePolicyGroup"
+        );
+        assert!(matches!(rt.state.modal, ActiveModal::PolicyGroupEditor(_)));
         let shows_foreign_group = rt.find("modal-pg-ref-grp-2").is_some();
         click_key(&mut rt, "modal-pg-ref-grp-1");
         click_key(&mut rt, "modal-pg-save");
         let saved = drain_commands(&rx)
             .into_iter()
             .find_map(|cmd| match cmd {
-                AppCommand::SavePolicyGroup {
-                    group,
-                    rule_outbounds,
-                } => {
-                    assert!(rule_outbounds.is_empty());
+                AppCommand::SavePolicyGroup { group, rule_edits } => {
+                    assert!(rule_edits.is_empty());
                     Some(group)
                 }
                 _ => None,
             })
             .unwrap();
-        assert_eq!(saved.source_group_ids, [-1]);
+        assert!(saved.source_group_ids.is_empty());
+        assert!(!saved.include_all_nodes);
         assert_eq!(saved.origin_group_id, Some(gid));
         assert_eq!(saved.member_refs, ["pg:Pool"]);
         assert!(!shows_foreign_group);
         assert_eq!(
             PolicyGroupDraft::from_policy_group(&saved, &[]).node_source,
-            "current_sub"
+            "manual"
         );
+        // Switching an untouched new group to urltest auto-selects dynamic subscription scope,
+        // and once the user explicitly toggles a subscription chip, switching to fallback preserves it (P1-03).
+        click_key(&mut rt, "titlebar-proxies-add-menu");
+        click_key(&mut rt, "proxies-add-policy");
+        click_key(&mut rt, "modal-pg-type-seg-1");
+        let other_gid = rt
+            .state
+            .groups
+            .iter()
+            .find(|g| g.id != gid)
+            .map(|g| g.id)
+            .unwrap();
+        click_key(&mut rt, &format!("modal-pg-src-grp-{other_gid}"));
+        click_key(&mut rt, &format!("modal-pg-src-grp-{gid}"));
+        click_key(&mut rt, "modal-pg-type-seg-2");
+        rt.update(|s, _| s.modal_edits.pg_tag.text = "FallbackOther".into());
+        rt.frame(0.05);
+        click_key(&mut rt, "modal-pg-save");
+        let saved_auto = drain_commands(&rx)
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                AppCommand::SavePolicyGroup { group, .. } => Some(group),
+                _ => None,
+            })
+            .unwrap();
+        assert!(saved_auto.include_all_nodes);
+        assert_eq!(saved_auto.group_type, "fallback");
+        assert_eq!(saved_auto.source_group_ids, [other_gid]);
         assert!(rt.key_warnings().unwrap().is_empty());
     }
 
@@ -3736,6 +3775,7 @@ mod tests {
             id: 1,
             tag: "Pool".into(),
             origin_group_id: Some(gid),
+            member_refs: vec!["DIRECT".into()],
             ..Default::default()
         };
         state.policy_groups = vec![group.clone()];
@@ -3772,8 +3812,9 @@ mod tests {
                 .any(|cmd| matches!(cmd, AppCommand::SaveRoutingRule(_)))
         );
         assert!(commands.iter().any(|cmd| matches!(cmd,
-            AppCommand::SavePolicyGroup { rule_outbounds, .. }
-            if rule_outbounds == &[(1, "PROXY".into()), (3, "Pool".into())]
+            AppCommand::SavePolicyGroup { rule_edits, .. }
+            if rule_edits.iter().map(|e| (e.id, e.expected_outbound.as_str(), e.bind)).collect::<Vec<_>>()
+                == [(1, "pg:Pool", false), (3, "PROXY", true)]
         )));
     }
 
