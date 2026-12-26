@@ -5,8 +5,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,7 +25,15 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hacrubin.hacbox.ui.theme.LocalPrismSurfaces
@@ -29,10 +41,164 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
+internal const val TW_FLAG_EMOJI = "\uD83C\uDDF9\uD83C\uDDFC"
+private const val TW_INLINE_BADGE_ID = "hacbox_tw_badge"
+
 /**
- * Crisp 3:2 rectangular rounded country flag icon drawn cleanly via GPU Canvas for 33 common
- * global & proxy regions (zero font/ROM rendering gaps or emoji padding), falling back smoothly
- * to the native regional indicator flag emoji for any other valid ISO-3166 alpha-2 code.
+ * Replaces raw `TW` regional-indicator flag emojis with neutral `"TW"` text for plain-text
+ * surfaces (notifications, Quick Settings tile, subtitles) without mutating persisted data.
+ */
+fun neutralizeRegionFlagsForDisplay(raw: String): String {
+    if (!raw.contains(TW_FLAG_EMOJI)) return raw
+    val out = StringBuilder(raw.length)
+    var index = 0
+    while (index < raw.length) {
+        val pos = raw.indexOf(TW_FLAG_EMOJI, index)
+        if (pos < 0) {
+            out.append(raw, index, raw.length)
+            break
+        }
+        out.append(raw, index, pos)
+        if (out.isNotEmpty()) {
+            val prevCp = Character.codePointBefore(out, out.length)
+            if (Character.isLetterOrDigit(prevCp)) {
+                out.append(' ')
+            }
+        }
+        out.append("TW")
+        index = pos + TW_FLAG_EMOJI.length
+        if (index < raw.length) {
+            val nextCp = raw.codePointAt(index)
+            if (Character.isLetterOrDigit(nextCp)) {
+                out.append(' ')
+            }
+        }
+    }
+    return out.toString()
+}
+
+/**
+ * Strips a leading `TW` regional-indicator flag emoji when [countryCode] is already `"TW"`
+ * so layouts placing [CountryFlagIcon] beside the title do not duplicate the `TW` badge.
+ */
+fun stripMatchingLeadingTwFlag(raw: String, countryCode: String): String {
+    if (!countryCode.trim().equals("TW", ignoreCase = true)) return raw
+    val trimmed = raw.trimStart()
+    return if (trimmed.startsWith(TW_FLAG_EMOJI)) {
+        trimmed.removePrefix(TW_FLAG_EMOJI).trimStart().ifEmpty { raw }
+    } else {
+        raw
+    }
+}
+
+/**
+ * Drop-in display [Text] that keeps zero overhead for normal text and replaces any embedded `TW`
+ * regional-indicator flag emoji with a crisp neutral rounded `TW` region badge inline.
+ */
+@Composable
+fun FlagSafeText(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
+    fontWeight: FontWeight? = null,
+    maxLines: Int = Int.MAX_VALUE,
+    softWrap: Boolean = true,
+    overflow: TextOverflow = TextOverflow.Clip,
+    style: TextStyle = LocalTextStyle.current,
+) {
+    if (!text.contains(TW_FLAG_EMOJI)) {
+        Text(
+            text = text,
+            modifier = modifier,
+            color = color,
+            fontWeight = fontWeight,
+            maxLines = maxLines,
+            softWrap = softWrap,
+            overflow = overflow,
+            style = style,
+        )
+        return
+    }
+
+    val surfaces = LocalPrismSurfaces.current
+    val resolvedFontSizeSp = if (style.fontSize != TextUnit.Unspecified) style.fontSize.value else 14f
+    val badgeShape = remember { RoundedCornerShape(3.5.dp) }
+    val annotated = remember(text) {
+        buildAnnotatedString {
+            var index = 0
+            while (index < text.length) {
+                val pos = text.indexOf(TW_FLAG_EMOJI, index)
+                if (pos < 0) {
+                    append(text.substring(index))
+                    break
+                }
+                if (pos > index) {
+                    append(text.substring(index, pos))
+                }
+                appendInlineContent(TW_INLINE_BADGE_ID, "TW")
+                index = pos + TW_FLAG_EMOJI.length
+            }
+        }
+    }
+    val inlineContent = remember(resolvedFontSizeSp, surfaces.isDark, surfaces.block) {
+        mapOf(
+            TW_INLINE_BADGE_ID to InlineTextContent(
+                placeholder = Placeholder(
+                    width = (resolvedFontSizeSp * 1.55f).coerceIn(18f, 34f).sp,
+                    height = (resolvedFontSizeSp * 1.02f).coerceIn(12f, 22f).sp,
+                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                ),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 1.dp, vertical = 0.5.dp)
+                        .clip(badgeShape)
+                        .background(surfaces.block)
+                        .border(
+                            width = 0.6.dp,
+                            color = if (surfaces.isDark) {
+                                Color.White.copy(alpha = 0.14f)
+                            } else {
+                                Color.Black.copy(alpha = 0.12f)
+                            },
+                            shape = badgeShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "TW",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = (resolvedFontSizeSp * 0.60f).coerceIn(7.5f, 12f).sp,
+                        lineHeight = (resolvedFontSizeSp * 0.68f).coerceIn(8.5f, 13f).sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            },
+        )
+    }
+
+    Text(
+        text = annotated,
+        modifier = modifier,
+        color = color,
+        fontWeight = fontWeight,
+        maxLines = maxLines,
+        softWrap = softWrap,
+        overflow = overflow,
+        inlineContent = inlineContent,
+        style = style,
+    )
+}
+
+/**
+ * Crisp 3:2 rectangular rounded country flag icon drawn cleanly via GPU Canvas for 32 common
+ * global & proxy regions (zero font/ROM rendering gaps or emoji padding), rendering a neutral
+ * rounded `"TW"` region badge for Taiwan and falling back smoothly to the native regional
+ * indicator flag emoji for any other valid ISO-3166 alpha-2 code.
  */
 @Composable
 fun CountryFlagIcon(
@@ -45,6 +211,7 @@ fun CountryFlagIcon(
     val surfaces = LocalPrismSurfaces.current
     val code = remember(countryCode) { countryCode.trim().uppercase() }
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val isNeutralBadge = code == "TW"
 
     Box(
         modifier = modifier
@@ -52,14 +219,18 @@ fun CountryFlagIcon(
             .clip(shape)
             .background(surfaces.block)
             .then(
-                if (!surfaces.isDark) {
-                    Modifier.border(
+                when {
+                    !surfaces.isDark -> Modifier.border(
                         width = 0.6.dp,
                         color = Color.Black.copy(alpha = 0.10f),
                         shape = shape,
                     )
-                } else {
-                    Modifier
+                    isNeutralBadge -> Modifier.border(
+                        width = 0.6.dp,
+                        color = Color.White.copy(alpha = 0.14f),
+                        shape = shape,
+                    )
+                    else -> Modifier
                 },
             ),
         contentAlignment = Alignment.Center,
@@ -70,6 +241,19 @@ fun CountryFlagIcon(
                     glyph = HacGlyph.Proxies,
                     size = height * 0.62f,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                )
+            }
+
+            isNeutralBadge -> {
+                Text(
+                    text = "TW",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = (height.value * 0.44f).coerceIn(7f, 11f).sp,
+                    lineHeight = (height.value * 0.50f).coerceIn(8f, 12f).sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
 
@@ -90,18 +274,20 @@ fun CountryFlagIcon(
     }
 }
 
-private val VECTOR_FLAG_CODES = setOf(
-    "CN", "HK", "MO", "TW", "JP", "KR", "SG", "US", "GB", "DE",
+internal val VECTOR_FLAG_CODES = setOf(
+    "CN", "HK", "MO", "JP", "KR", "SG", "US", "GB", "DE",
     "FR", "NL", "IT", "RU", "CA", "AU", "CH", "SE", "NO", "FI",
     "PL", "UA", "TR", "IN", "VN", "TH", "ID", "MY", "AE", "LU",
     "IE", "ES", "BR",
 )
 
-private fun isoToFlagEmoji(code: String): String {
-    if (code.length != 2) return ""
-    val a = code[0]
-    val b = code[1]
-    if (a !in 'A'..'Z' || b !in 'A'..'Z') return code
+internal fun isoToFlagEmoji(code: String): String {
+    val normalized = code.trim().uppercase()
+    if (normalized.length != 2) return ""
+    if (normalized == "TW") return "TW"
+    val a = normalized[0]
+    val b = normalized[1]
+    if (a !in 'A'..'Z' || b !in 'A'..'Z') return normalized
     val first = Character.toChars(0x1F1E6 + (a - 'A'))
     val second = Character.toChars(0x1F1E6 + (b - 'A'))
     return String(first) + String(second)
@@ -149,16 +335,6 @@ private fun DrawScope.drawVectorFlag(code: String) {
             drawFivePointStar(Offset(cx, h * 0.19f), h * 0.065f, Color(0xFFFFDE00))
             drawFivePointStar(Offset(cx - h * 0.18f, h * 0.24f), h * 0.042f, Color(0xFFFFDE00))
             drawFivePointStar(Offset(cx + h * 0.18f, h * 0.24f), h * 0.042f, Color(0xFFFFDE00))
-        }
-
-        "TW" -> {
-            drawRect(Color(0xFFFE0000))
-            drawRect(Color(0xFF000095), size = Size(w * 0.5f, h * 0.5f))
-            val cx = w * 0.25f
-            val cy = h * 0.25f
-            drawMultiRayStar(Offset(cx, cy), h * 0.155f, h * 0.085f, 12, Color.White)
-            drawCircle(Color(0xFF000095), radius = h * 0.082f, center = Offset(cx, cy))
-            drawCircle(Color.White, radius = h * 0.068f, center = Offset(cx, cy))
         }
 
         "JP" -> {

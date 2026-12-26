@@ -1778,7 +1778,7 @@ fun PrismPopoverMenu(
                                             )
                                             Spacer(Modifier.width(10.dp))
                                         }
-                                        Text(
+                                        FlagSafeText(
                                             text = action.title,
                                             style = MaterialTheme.typography.bodyMedium.copy(
                                                 fontSize = 14.sp,

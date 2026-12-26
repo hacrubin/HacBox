@@ -44,6 +44,7 @@ import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.ui.components.FlCard
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.PrismDialog
 import com.hacrubin.hacbox.ui.components.PrismDropdownRow
@@ -1414,7 +1415,7 @@ fun ProfileEditorScreen(
                                     text = node.protocolEnum.shortTag,
                                     tone = if (node.protocolEnum == ProxyProtocol.CHAIN) PillTone.PRIMARY else PillTone.INSET,
                                 )
-                                Text(
+                                FlagSafeText(
                                     text = com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji(node.name, settings.stripGroupEmojis),
                                     style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
                                     maxLines = 1,

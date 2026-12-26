@@ -56,6 +56,7 @@ import com.hacrubin.hacbox.data.model.OverrideConfigDto
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
@@ -644,7 +645,7 @@ fun OverrideScreen(
                                     },
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
+                                    FlagSafeText(
                                         text = p.name,
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal,

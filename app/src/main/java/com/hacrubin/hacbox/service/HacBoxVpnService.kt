@@ -43,6 +43,7 @@ import com.hacrubin.hacbox.data.model.ServiceMode
 import com.hacrubin.hacbox.data.model.ExternalControllerSettings
 import com.hacrubin.hacbox.data.model.RuleSetSource
 import com.hacrubin.hacbox.data.parser.MissingRuleSetsException
+import com.hacrubin.hacbox.ui.components.neutralizeRegionFlagsForDisplay
 import com.hacrubin.hacbox.data.parser.SingBoxConfigBuilder
 import com.hacrubin.hacbox.data.repo.RuleSetManager
 import com.hacrubin.hacbox.data.repo.checkOverrideRuleSets
@@ -1054,7 +1055,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         cachedProxyLabel = strings.outboundProxyLabel
         cachedDirectLabel = strings.outboundDirectLabel
         cachedDisconnectLabel = strings.statusStopping.trimEnd('…', '.')
-        activeNotificationTitle = sessionTitle
+        activeNotificationTitle = neutralizeRegionFlagsForDisplay(sessionTitle)
         lastUnderlyingIpv6 = underlyingIpv6Available
         activeCoreIpv6Mode = effectiveSettings.ipv6Mode
         CoreBridge.setEagerConnectionOwnerLookup(hasPackageRules)

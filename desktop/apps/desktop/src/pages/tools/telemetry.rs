@@ -13,7 +13,7 @@ use hacbox_core_client::{ActiveConnection, AppTrafficRankItem, CoreLogEntry, Per
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
     ResolvedLocale, SegmentOption, StatusTone, ToastTone, TrafficStackedBarChartSpec,
-    TrafficStackedBarEntry, UiStrings, app_icon_tile, empty_state, format_bytes,
+    TrafficStackedBarEntry, UiStrings, app_icon_tile, empty_state, flag_text_inline, format_bytes,
     format_timestamp_hms, hac_icon, hairline_divider, hairline_divider_inset, prism_card,
     prism_embedded_header, prism_group_label, prism_grouped_card, prism_pill_button,
     prism_popover_menu, prism_segmented_control, prism_sticky_page_for, prism_toolbar,
@@ -654,13 +654,14 @@ pub fn view_traffic_stats(
                 .min_w(0.0)
                 .center_y()
                 .gap(6.0)
-                .child(
-                    text(item.label.clone())
-                        .font(theme.ty.body_medium)
-                        .color(t.text)
-                        .truncate()
-                        .shrink(),
-                );
+                .child(flag_text_inline(
+                    theme,
+                    &item.label,
+                    theme.ty.body_medium,
+                    t.text,
+                    16.0,
+                    11.0,
+                ));
             if let Some(ref proto) = item.protocol_badge {
                 title_left = title_left.child(tiny_tag_pill(theme, proto, None));
             }

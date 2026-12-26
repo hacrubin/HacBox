@@ -81,6 +81,7 @@ import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.service.CoreController
 import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.FlCard
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacIcon
 import com.hacrubin.hacbox.ui.components.LocalPrismPageSettledState
@@ -1566,7 +1567,7 @@ private fun NodeTrafficRow(
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
+                FlagSafeText(
                     text = name,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Medium,

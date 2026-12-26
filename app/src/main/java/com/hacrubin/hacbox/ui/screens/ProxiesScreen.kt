@@ -63,6 +63,7 @@ import com.hacrubin.hacbox.data.db.ProxyGroupEntity
 import com.hacrubin.hacbox.data.db.ProxyProfileEntity
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.ProxySortMode
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
@@ -618,7 +619,7 @@ fun ProxiesScreen(
                                                     .background(MaterialTheme.colorScheme.primary),
                                             )
                                         }
-                                        Text(
+                                        FlagSafeText(
                                             text = profile.name,
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
@@ -677,7 +678,7 @@ fun ProxiesScreen(
                                     val subText = if (isChainProfile) chainSubText else "${profile.server}:${profile.serverPort}"
                                     if (subText.isNotBlank()) {
                                         Spacer(Modifier.height(2.dp))
-                                        Text(
+                                        FlagSafeText(
                                             text = subText,
                                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
                                             color = if (hasMissingHop) {

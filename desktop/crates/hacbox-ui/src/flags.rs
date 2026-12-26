@@ -4,6 +4,7 @@
 //! 62 supported countries/regions, rasterized once via pure-Rust `rune-svg` into a bounded
 //! CPU `Pixels` cache (`CpuFirst::Only`, zero GPU init).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -15,12 +16,15 @@ use rune::{
 use crate::format::normalize_country_code;
 use crate::theme::HacTheme;
 
+const TW_FLAG_EMOJI: &str = "\u{1F1F9}\u{1F1FC}";
+
 /// Canonical ISO-2 country codes with dedicated vector SVG flag artwork (`UK` aliases `GB`).
+/// `"TW"` intentionally renders as a neutral rounded `"TW"` region badge instead of a flag SVG.
 pub const SUPPORTED_FLAG_CODES: &[&str] = &[
-    "CN", "HK", "TW", "JP", "KR", "SG", "US", "GB", "DE", "FR", "NL", "IT", "RU", "UA", "CA", "AU",
-    "CH", "SE", "FI", "NO", "TR", "IN", "PL", "ID", "VN", "TH", "BR", "ES", "MY", "AE", "PH", "IL",
-    "AR", "IE", "AT", "BE", "DK", "LU", "PT", "GR", "CZ", "HU", "RO", "BG", "MX", "CL", "CO", "NZ",
-    "ZA", "NG", "EG", "MO", "IS", "EE", "LV", "LT", "PE", "SA", "BD", "PK", "KZ", "QA",
+    "CN", "HK", "JP", "KR", "SG", "US", "GB", "DE", "FR", "NL", "IT", "RU", "UA", "CA", "AU", "CH",
+    "SE", "FI", "NO", "TR", "IN", "PL", "ID", "VN", "TH", "BR", "ES", "MY", "AE", "PH", "IL", "AR",
+    "IE", "AT", "BE", "DK", "LU", "PT", "GR", "CZ", "HU", "RO", "BG", "MX", "CL", "CO", "NZ", "ZA",
+    "NG", "EG", "MO", "IS", "EE", "LV", "LT", "PE", "SA", "BD", "PK", "KZ", "QA",
 ];
 
 const MAX_FLAG_CACHE: usize = 192;
@@ -44,6 +48,13 @@ fn supported_flag_pair([a, b]: [char; 2]) -> Option<&'static str> {
         .find(|code| code.as_bytes() == pair)
 }
 
+fn recognized_region_flag_pair(pair: [char; 2]) -> Option<&'static str> {
+    if pair == ['T', 'W'] {
+        return Some("TW");
+    }
+    supported_flag_pair(pair)
+}
+
 pub(crate) fn first_supported_flag(name: &str) -> Option<&'static str> {
     if !name
         .chars()
@@ -54,9 +65,36 @@ pub(crate) fn first_supported_flag(name: &str) -> Option<&'static str> {
     parse_flag_text_segments(name)
         .into_iter()
         .find_map(|part| match part {
-            FlagTextSegment::Flag(pair) => supported_flag_pair(pair),
+            FlagTextSegment::Flag(pair) => recognized_region_flag_pair(pair),
             FlagTextSegment::Text(_) => None,
         })
+}
+
+/// Replaces any raw `TW` regional-indicator flag emoji with neutral `"TW"` text for plain-text
+/// surfaces (native tray menus, tooltips, etc.) without mutating stored node/group names.
+pub fn neutralize_region_flag_text(input: &str) -> Cow<'_, str> {
+    if !input.contains(TW_FLAG_EMOJI) {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(TW_FLAG_EMOJI) {
+        out.push_str(&rest[..pos]);
+        if let Some(prev) = out.chars().next_back()
+            && prev.is_alphanumeric()
+        {
+            out.push(' ');
+        }
+        out.push_str("TW");
+        rest = &rest[pos + TW_FLAG_EMOJI.len()..];
+        if let Some(next) = rest.chars().next()
+            && next.is_alphanumeric()
+        {
+            out.push(' ');
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// Returns whether `country_code` has dedicated vector flag artwork.
@@ -73,9 +111,6 @@ pub fn flag_svg_markup(country_code: &str) -> Option<&'static str> {
         }
         "HK" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#DE2910"/><g transform="translate(18,12)" fill="#FFFFFF"><ellipse cx="0" cy="-4.2" rx="2.1" ry="4.1" transform="rotate(0)"/><ellipse cx="0" cy="-4.2" rx="2.1" ry="4.1" transform="rotate(72)"/><ellipse cx="0" cy="-4.2" rx="2.1" ry="4.1" transform="rotate(144)"/><ellipse cx="0" cy="-4.2" rx="2.1" ry="4.1" transform="rotate(216)"/><ellipse cx="0" cy="-4.2" rx="2.1" ry="4.1" transform="rotate(288)"/><circle cx="0" cy="0" r="1.4" fill="#DE2910"/></g></svg>"##
-        }
-        "TW" => {
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#FE0000"/><rect width="18" height="12" fill="#000095"/><circle cx="9" cy="6" r="3.2" fill="#FFFFFF"/><circle cx="9" cy="6" r="2.2" fill="#000095"/><circle cx="9" cy="6" r="1.7" fill="#FFFFFF"/></svg>"##
         }
         "JP" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="36" height="24" viewBox="0 0 36 24"><rect width="36" height="24" fill="#FFFFFF"/><circle cx="18" cy="12" r="6.5" fill="#BC002D"/></svg>"##
@@ -337,7 +372,7 @@ pub fn country_flag_svg(theme: &HacTheme, country_code: &str, width: f32, height
         .center()
         .child(
             text(fallback_label)
-                .font(rune::TextStyle::new((h * 0.42).clamp(8.0, 11.0), 700.0).mono())
+                .font(rune::TextStyle::new((h * 0.48).clamp(6.5, 11.0), 700.0).mono())
                 .color(t.text_muted)
                 .single_line(),
         )

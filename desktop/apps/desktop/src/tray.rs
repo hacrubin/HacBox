@@ -9,7 +9,7 @@ use hacbox_core_client::{
 };
 use hacbox_linux_runtime::evaluate_sni_tray_host;
 use hacbox_platform::PlatformKind;
-use hacbox_ui::{Locale, strings};
+use hacbox_ui::{Locale, neutralize_region_flag_text, strings};
 use hacbox_updater::{AutoCheckTrigger, DesktopUpdatePhase, DesktopUpdateState};
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
@@ -248,9 +248,9 @@ impl TraySnapshot {
         let s = strings(Locale::from_code(&self.language));
         if self.connected {
             let node = if self.active_profile_name.is_empty() {
-                s.status_connected
+                std::borrow::Cow::Borrowed(s.status_connected)
             } else {
-                self.active_profile_name.as_str()
+                neutralize_region_flag_text(&self.active_profile_name)
             };
             format!("HacBox — {node} ({})", self.outbound_mode)
         } else {
@@ -308,10 +308,15 @@ pub fn build_tray_menu(snap: &TraySnapshot) -> Vec<TrayItem> {
         snap.quick_nodes
             .iter()
             .map(|n| {
+                let display_name = neutralize_region_flag_text(&n.name);
                 let label = if n.latency_ms > 0 {
-                    format!("{}  ({}ms)", truncate_label(&n.name, 22), n.latency_ms)
+                    format!(
+                        "{}  ({}ms)",
+                        truncate_label(&display_name, 22),
+                        n.latency_ms
+                    )
                 } else {
-                    truncate_label(&n.name, 22)
+                    truncate_label(&display_name, 22)
                 };
                 TrayItem::check(
                     format!("node:{}", n.id),

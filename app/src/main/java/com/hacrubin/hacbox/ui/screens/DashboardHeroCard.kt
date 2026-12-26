@@ -77,6 +77,7 @@ import com.hacrubin.hacbox.service.CoreController
 import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.CountryFlagIcon
 import com.hacrubin.hacbox.ui.components.FlCard
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
@@ -655,7 +656,7 @@ fun OutboundModeAndNodeCard(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
-                                        Text(
+                                        FlagSafeText(
                                             text = activePolicyGroup.displayName,
                                             style = MaterialTheme.typography.titleSmall.copy(
                                                 fontSize = 14.5.sp,
@@ -687,7 +688,7 @@ fun OutboundModeAndNodeCard(
                                                 .clip(CircleShape)
                                                 .background(dotColor),
                                         )
-                                        Text(
+                                        FlagSafeText(
                                             text = activePolicyGroup.resolvedName,
                                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -795,7 +796,7 @@ fun OutboundModeAndNodeCard(
                                 }
                                 Spacer(Modifier.width(11.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
+                                    FlagSafeText(
                                         text = selectedProfile.name,
                                         style = MaterialTheme.typography.titleSmall.copy(
                                             fontSize = 14.5.sp,

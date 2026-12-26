@@ -66,6 +66,7 @@ import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.ui.components.FlCard
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
@@ -977,7 +978,7 @@ private fun PolicyAccordionCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
+                        FlagSafeText(
                             text = group.displayName,
                             style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.5.sp),
                             fontWeight = FontWeight.SemiBold,
@@ -996,7 +997,7 @@ private fun PolicyAccordionCard(
                                     .clip(CircleShape)
                                     .background(dotColor),
                             )
-                            Text(
+                            FlagSafeText(
                                 text = group.chainText,
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.5.sp),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1197,7 +1198,7 @@ private fun PolicyCandidateCard(
                                     .background(primary),
                             )
                         }
-                        Text(
+                        FlagSafeText(
                             text = candidate.displayName,
                             style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,

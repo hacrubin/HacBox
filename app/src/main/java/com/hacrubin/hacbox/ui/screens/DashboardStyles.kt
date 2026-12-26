@@ -79,6 +79,7 @@ import com.hacrubin.hacbox.service.CoreController
 import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.CountryFlagIcon
 import com.hacrubin.hacbox.ui.components.CountryLandmarkArt
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
@@ -92,6 +93,7 @@ import com.hacrubin.hacbox.ui.components.QuietLatencyText
 import com.hacrubin.hacbox.ui.components.TrafficBeatChart
 import com.hacrubin.hacbox.ui.components.inferCountryCodeFromNodeName
 import com.hacrubin.hacbox.ui.components.resolveLandmarkCountryCode
+import com.hacrubin.hacbox.ui.components.stripMatchingLeadingTwFlag
 import com.hacrubin.hacbox.ui.components.prismCombinedPressable
 import com.hacrubin.hacbox.ui.components.prismPressable
 import com.hacrubin.hacbox.ui.components.prismRowClickable
@@ -291,7 +293,7 @@ internal fun LandmarkDashboardBody(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Text(
+                                FlagSafeText(
                                     text = headlineTitle,
                                     style = MaterialTheme.typography.headlineMedium.copy(
                                         fontSize = 24.sp,
@@ -960,8 +962,8 @@ internal fun FocusDashboardBody(
                                                 height = 19.dp,
                                                 cornerRadius = 4.dp,
                                             )
-                                            Text(
-                                                text = activePolicyGroup.displayName,
+                                            FlagSafeText(
+                                                text = stripMatchingLeadingTwFlag(activePolicyGroup.displayName, nodeCountryCode),
                                                 style = MaterialTheme.typography.titleSmall.copy(fontSize = 14.5.sp),
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = MaterialTheme.colorScheme.onSurface,
@@ -969,8 +971,8 @@ internal fun FocusDashboardBody(
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f, fill = false),
                                             )
-                                            Text(
-                                                text = activePolicyGroup.resolvedName,
+                                            FlagSafeText(
+                                                text = stripMatchingLeadingTwFlag(activePolicyGroup.resolvedName, nodeCountryCode),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -1041,8 +1043,11 @@ internal fun FocusDashboardBody(
                                             height = 19.dp,
                                             cornerRadius = 4.dp,
                                         )
-                                        Text(
-                                            text = selectedProfile?.name ?: strings.noNodeSelectedHint,
+                                        FlagSafeText(
+                                            text = stripMatchingLeadingTwFlag(
+                                                selectedProfile?.name ?: strings.noNodeSelectedHint,
+                                                nodeCountryCode,
+                                            ),
                                             style = MaterialTheme.typography.titleSmall.copy(fontSize = 14.5.sp),
                                             fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.onSurface,
@@ -1627,8 +1632,8 @@ internal fun CompactDashboardBody(
                                     cornerRadius = 3.dp,
                                 )
                             }
-                            Text(
-                                text = nodeTitle,
+                            FlagSafeText(
+                                text = stripMatchingLeadingTwFlag(nodeTitle, nodeCountry),
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,

@@ -3,6 +3,7 @@ package com.hacrubin.hacbox.ui.components
 import androidx.compose.ui.graphics.vector.PathParser
 import com.hacrubin.hacbox.data.repo.EgressIpInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -71,5 +72,21 @@ class CountryLandmarkArtTest {
         assertEquals("CN", resolveLandmarkCountryCode(cnDirect, "香港A01", useProxyExit = false, lastDirectCountryCode = ""))
         // Cold-start disconnected with no known direct country yet stays blank instead of showing proxy node.
         assertEquals("", resolveLandmarkCountryCode(null, "香港A01", useProxyExit = false, lastDirectCountryCode = ""))
+    }
+
+    @Test
+    fun taiwanUsesNeutralBadgeWhileKeepingLandmarkInference() {
+        assertFalse("TW must render as neutral region badge, not vector flag", "TW" in VECTOR_FLAG_CODES)
+        assertEquals("TW", isoToFlagEmoji("TW"))
+        assertEquals("TW", isoToFlagEmoji(" tw "))
+        assertEquals("TW", inferCountryCodeFromNodeName("${TW_FLAG_EMOJI} 专线 01"))
+        assertEquals("TW", panoramicSceneFor("TW").key)
+
+        assertEquals("🇭🇰 香港 01", neutralizeRegionFlagsForDisplay("🇭🇰 香港 01"))
+        assertEquals("TW 台湾 01", neutralizeRegionFlagsForDisplay("${TW_FLAG_EMOJI} 台湾 01"))
+        assertEquals("TW 台湾01", neutralizeRegionFlagsForDisplay("${TW_FLAG_EMOJI}台湾01"))
+        assertEquals("🇭🇰→TW 专线", neutralizeRegionFlagsForDisplay("🇭🇰→${TW_FLAG_EMOJI} 专线"))
+        assertEquals("台湾 01", stripMatchingLeadingTwFlag("${TW_FLAG_EMOJI} 台湾 01", "TW"))
+        assertEquals("${TW_FLAG_EMOJI} 台湾 01", stripMatchingLeadingTwFlag("${TW_FLAG_EMOJI} 台湾 01", "HK"))
     }
 }

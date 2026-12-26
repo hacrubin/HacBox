@@ -13,6 +13,7 @@ import com.hacrubin.hacbox.HacBoxApp
 import com.hacrubin.hacbox.data.model.CoreState
 import com.hacrubin.hacbox.data.model.OutboundMode
 import com.hacrubin.hacbox.data.model.ServiceMode
+import com.hacrubin.hacbox.ui.components.neutralizeRegionFlagsForDisplay
 import com.hacrubin.hacbox.ui.i18n.resolveStrings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -166,17 +167,18 @@ class HacBoxTileService : TileService() {
         standbyLabel: String,
     ) {
         val tile = qsTile ?: return
+        val safeName = neutralizeRegionFlagsForDisplay(nodeName)
         when (state) {
             CoreState.RUNNING -> {
                 tile.state = Tile.STATE_ACTIVE
-                tile.label = nodeName.ifBlank { "HacBox" }
+                tile.label = safeName.ifBlank { "HacBox" }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     tile.subtitle = connectedLabel.ifBlank { "HacBox" }
                 }
             }
             CoreState.STARTING -> {
                 tile.state = Tile.STATE_ACTIVE
-                tile.label = nodeName.ifBlank { "HacBox" }
+                tile.label = safeName.ifBlank { "HacBox" }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     tile.subtitle = connectingLabel.ifBlank { "HacBox" }
                 }

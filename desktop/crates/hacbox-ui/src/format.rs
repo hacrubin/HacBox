@@ -246,11 +246,15 @@ pub fn format_country_code(code: &str) -> String {
     }
 }
 
-/// Converts a 2-letter ISO country code into its Unicode regional indicator flag emoji, or `"🌐"`.
+/// Converts a 2-letter ISO country code into its Unicode regional indicator flag emoji,
+/// returning neutral `"TW"` for Taiwan and `"🌐"` for invalid codes.
 pub fn country_code_to_flag_emoji(code: &str) -> String {
     let Some([a, b]) = normalize_country_code(code) else {
         return "🌐".to_owned();
     };
+    if [a, b] == ['T', 'W'] {
+        return "TW".to_owned();
+    }
     let base = 0x1F1E6_u32;
     let ca = char::from_u32(base + (a as u32 - 'A' as u32)).unwrap_or('?');
     let cb = char::from_u32(base + (b as u32 - 'A' as u32)).unwrap_or('?');

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use hacbox_core_client::ProxyGroup;
 use hacbox_ui::{
     HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
-    ResolvedLocale, UiStrings, empty_state, format_bytes, format_timestamp_date,
+    ResolvedLocale, UiStrings, empty_state, flag_text_inline, format_bytes, format_timestamp_date,
     format_timestamp_datetime, hac_icon, prism_pill_button, prism_popover_menu,
     prism_ring_spinner_paced, profile_traffic_bar, tiny_tag_pill,
 };
@@ -291,12 +291,14 @@ fn build_profile_card(
                 st.dispatch(AppCommand::ActivateGroup(gid));
             }
         })
-        .child(
-            text(group.name.clone())
-                .font(theme.ty.row_title_medium)
-                .color(if active { t.primary } else { t.text })
-                .truncate(),
-        );
+        .child(flag_text_inline(
+            theme,
+            &group.name,
+            theme.ty.row_title_medium,
+            if active { t.primary } else { t.text },
+            16.0,
+            11.0,
+        ));
 
     let meta_trigger = el()
         .key(format!("profile-card-meta-{gid}"))

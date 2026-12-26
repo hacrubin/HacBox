@@ -89,6 +89,7 @@ import com.hacrubin.hacbox.data.model.GroupType
 import com.hacrubin.hacbox.data.repo.HacBoxRepository
 import com.hacrubin.hacbox.service.FormatUtils
 import com.hacrubin.hacbox.ui.components.FlCard
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
@@ -429,7 +430,7 @@ fun ProfilesScreen(
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
+                            FlagSafeText(
                                 text = group.name,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
@@ -1447,7 +1448,7 @@ private fun ManageAndReorderProfilesSheet(
                         }
                         Spacer(Modifier.width(11.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
+                            FlagSafeText(
                                 text = group.name,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Medium,

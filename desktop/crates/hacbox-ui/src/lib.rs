@@ -42,7 +42,8 @@ pub use editors::{
 };
 pub use flags::{
     FlagTextSegment, SUPPORTED_FLAG_CODES, country_flag_svg, flag_svg_markup, flag_text_inline,
-    is_supported_flag, parse_flag_text_segments, strip_matching_leading_flag,
+    is_supported_flag, neutralize_region_flag_text, parse_flag_text_segments,
+    strip_matching_leading_flag,
 };
 pub use format::{
     LatencyLevel, country_code_to_flag_emoji, format_bytes, format_bytes_f64, format_country_code,
@@ -254,6 +255,7 @@ mod tests {
         assert_eq!(format_country_code("hk"), "HK");
         assert_eq!(format_country_code("invalid"), "--");
         assert_eq!(country_code_to_flag_emoji("JP"), "🇯🇵");
+        assert_eq!(country_code_to_flag_emoji("TW"), "TW");
         assert_eq!(country_code_to_flag_emoji("bad"), "🌐");
 
         assert_eq!(protocol_short_tag("HYSTERIA2"), "HY2");
@@ -1019,11 +1021,26 @@ mod tests {
             assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         }
 
-        // 4. All 62 country vector flags + UK->GB alias + inline flag text parsing.
-        assert_eq!(SUPPORTED_FLAG_CODES.len(), 62);
+        // 4. All 61 country vector flags + neutral TW badge + UK->GB alias + inline flag text parsing.
+        assert_eq!(SUPPORTED_FLAG_CODES.len(), 61);
         assert!(is_supported_flag("UK"));
         assert!(is_supported_flag("AR"));
+        assert!(!is_supported_flag("TW"));
+        assert!(flag_svg_markup("TW").is_none());
         assert!(!is_supported_flag("ZZ"));
+        assert_eq!(neutralize_region_flag_text("🇭🇰 香港 01"), "🇭🇰 香港 01");
+        assert_eq!(
+            neutralize_region_flag_text("\u{1F1F9}\u{1F1FC} 台湾 01"),
+            "TW 台湾 01"
+        );
+        assert_eq!(
+            neutralize_region_flag_text("\u{1F1F9}\u{1F1FC}台湾01"),
+            "TW 台湾01"
+        );
+        assert_eq!(
+            neutralize_region_flag_text("🇭🇰→\u{1F1F9}\u{1F1FC} 专线"),
+            "🇭🇰→TW 专线"
+        );
         assert_eq!(
             parse_flag_text_segments("🇭🇰 香港 01 [S]"),
             vec![
@@ -1061,6 +1078,10 @@ mod tests {
             "🇭🇰 香港 01 [S]"
         );
         assert_eq!(strip_matching_leading_flag("🇭🇰", "HK"), "");
+        assert_eq!(
+            strip_matching_leading_flag("\u{1F1F9}\u{1F1FC} 台湾 01", "TW"),
+            "台湾 01"
+        );
         for code in SUPPORTED_FLAG_CODES.iter().copied().chain(["UK"]) {
             let svg = flag_svg_markup(code).expect("supported flag markup");
             let (w, h, rgba) = svg_rgba_with_options(svg.as_bytes(), &SvgRasterOptions::new(36))
@@ -1115,8 +1136,28 @@ mod tests {
                         )
                         .child(rune::el().key("flag-inline-trailing").size(24.0, 24.0)),
                 )
+                .child(
+                    rune::row()
+                        .key("flag-inline-tw-row")
+                        .w(140.0)
+                        .center_y()
+                        .gap(6.0)
+                        .child(country_flag_svg(&th, "TW", 36.0, 24.0))
+                        .child(
+                            flag_text_inline(
+                                &th,
+                                "\u{1F1F9}\u{1F1FC} 台湾超高速专线-01",
+                                th.ty.row_title,
+                                th.tokens.text,
+                                15.0,
+                                10.0,
+                            )
+                            .key("flag-inline-tw-item")
+                            .grow(1.0),
+                        ),
+                )
         };
-        let mut flag_rt = Runtime::new((), flag_view, (240.0, 120.0), Env::new(false, 1.0));
+        let mut flag_rt = Runtime::new((), flag_view, (240.0, 160.0), Env::new(false, 1.0));
         flag_rt.frame(0.0);
         let elems = flag_rt.elements();
         let col_row_rect = elems
@@ -1640,6 +1681,14 @@ mod tests {
         }
         assert_eq!(infer_country_code_from_node_name("🇺🇰 01"), Some("GB"));
         assert_eq!(infer_country_code_from_node_name("🇿🇿 🇲🇽 01"), Some("MX"));
+        assert_eq!(
+            infer_country_code_from_node_name("\u{1F1F9}\u{1F1FC} 专线 01"),
+            Some("TW")
+        );
+        assert_eq!(
+            strip_matching_leading_flag("\u{1F1F9}\u{1F1FC} 01", "TW"),
+            "01"
+        );
         assert_eq!(strip_matching_leading_flag(" 🇬🇧 01", "UK"), "01");
         assert_eq!(strip_matching_leading_flag("🇺🇰", "GB"), "");
         assert_eq!(strip_matching_leading_flag("🇯🇵", "GB"), "🇯🇵");

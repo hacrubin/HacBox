@@ -68,6 +68,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.hacrubin.hacbox.data.model.PolicyGroupDto
 import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.PrismDialog
 import com.hacrubin.hacbox.ui.components.PrismDialogActionMode
@@ -483,7 +484,7 @@ private fun TagChip(text: String) {
             .background(LocalPrismSurfaces.current.block, RoundedCornerShape(7.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
-        Text(
+        FlagSafeText(
             text = text,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

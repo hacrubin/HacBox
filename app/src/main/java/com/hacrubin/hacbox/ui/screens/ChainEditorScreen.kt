@@ -57,6 +57,7 @@ import com.hacrubin.hacbox.data.model.ProxyConfig
 import com.hacrubin.hacbox.data.model.ProxyProtocol
 import com.hacrubin.hacbox.data.model.stripLeadingGroupEmoji
 import com.hacrubin.hacbox.ui.components.FlCard
+import com.hacrubin.hacbox.ui.components.FlagSafeText
 import com.hacrubin.hacbox.ui.components.HacGlyph
 import com.hacrubin.hacbox.ui.components.HacHaptics
 import com.hacrubin.hacbox.ui.components.HacIcon
@@ -824,7 +825,7 @@ private fun ChainHopCard(
             }
             Spacer(Modifier.width(14.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
+                FlagSafeText(
                     text = displayName,
                     style = MaterialTheme.typography.titleSmall.copy(
                         fontSize = 14.5.sp,
@@ -958,7 +959,7 @@ private fun ChainPickerItemRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 badge()
-                Text(
+                FlagSafeText(
                     text = title,
                     style = MaterialTheme.typography.titleSmall.copy(
                         fontSize = 13.5.sp,
