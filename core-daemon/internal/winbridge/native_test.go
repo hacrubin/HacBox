@@ -39,7 +39,7 @@ func TestNativeContracts(t *testing.T) {
 	if !m.permits(42, 41, "/opt/editor") || m.permits(41, 41, "/opt/editor") || m.permits(42, 41, "/opt/other") {
 		t.Fatal("shared cgroup membership affected owner selection")
 	}
-	if binary.Size(hookConfig{}) != 160 || binary.Size(originalTarget{}) != 40 || binary.Size(processID{}) != 32 || binary.Size(routeKey{}) != 16 {
+	if binary.Size(hookConfig{}) != 168 || binary.Size(originalTarget{}) != 40 || binary.Size(processID{}) != 32 || binary.Size(routeKey{}) != 16 {
 		t.Fatal("hook layouts drifted")
 	}
 	dest := originalTarget{Port: 0xbb01, Addr: [16]byte{192, 0, 2, 5}, Cookie: 1}

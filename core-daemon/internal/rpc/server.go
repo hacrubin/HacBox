@@ -327,6 +327,7 @@ type Server struct {
 	activeWinBridgeEntries   []model.PerAppEntry
 	activeSysProxy           bool
 	activeSysProxyTarget     string
+	sessionProxyVerified     bool // Linux service: confirmed by the desktop session.
 	activeSysProxyBypass     []string
 	connectedSinceMs         int64
 	tunActive                bool
@@ -443,10 +444,9 @@ func NewServer(dataDir, rulesetDir, userSID string) (*Server, error) {
 	}
 	_ = rsm.EnsureBundled()
 
+	// The native controller verifies and installs its dashboard when enabled.
+	// Avoid scanning the entire bundle before the first RPC.
 	exe, _ := os.Executable()
-	if dashSrc := engine.ResolveBundledDashboardDir(rulesetDir, exe); dashSrc != "" {
-		engine.EnsureBundledDashboard(filepath.Join(dataDir, "runtime"), dashSrc)
-	}
 	if err := userfile.RestoreOwnership(dataDir); err != nil {
 		eng.LogHub().AppendSystem(3, "restore desktop file ownership: "+err.Error())
 	}
@@ -551,6 +551,17 @@ func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
 		}
 	}
 	defer cc.cancelBackground()
+	// Only the spawning desktop requests this notification. Keep legacy stdio
+	// streams and authenticated service transports unchanged.
+	if os.Getenv("HACBOX_STDIO_READY") == "1" {
+		frame, err := marshalNotificationFrame("event/stdioReady", struct{}{})
+		if err != nil {
+			return err
+		}
+		if err := cc.writeRaw(frame, true); err != nil {
+			return err
+		}
+	}
 	s.addClient(cc)
 	err := s.serveStream(cc, r)
 	s.removeClient(cc)
@@ -1820,6 +1831,8 @@ func (s *Server) statusWithPrivilege(settings model.AppSettings, rev uint64, pri
 	sysProxyActive := s.state == model.StateRunning && settings.SystemProxyEnabled
 	if s.manageSysProxyInCore() {
 		sysProxyActive = s.sysProxyOps().isActive()
+	} else if runtime.GOOS == "linux" {
+		sysProxyActive = sysProxyActive && s.activeSysProxy && s.sessionProxyVerified
 	}
 	winBridgeActive := s.isWinBridgeActive()
 	winBridgeStandby := s.isWinBridgeStandby()
@@ -2297,6 +2310,7 @@ func (s *Server) clearPreservedSysProxyOnStartFailureLocked(preserved bool) {
 			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
 		}
 	}
+	s.sessionProxyVerified = false
 	s.activeSysProxy = false
 	s.activeSysProxyTarget = ""
 	s.activeSysProxyBypass = nil
@@ -2353,6 +2367,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		if err := s.sysProxyOps().disable(s.userSID); err != nil {
 			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
 		}
+		s.sessionProxyVerified = false
 		s.activeSysProxy = false
 		s.activeSysProxyTarget = ""
 		s.activeSysProxyBypass = nil
@@ -2593,6 +2608,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	}
 	if settings.SystemProxyEnabled && !opts.preserveSystemProxy && s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, effectiveBypass, s.userSID); err != nil {
+			s.sessionProxyVerified = false
 			s.activeSysProxy = false
 			s.activeSysProxyTarget = ""
 			s.activeSysProxyBypass = nil
@@ -2621,6 +2637,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	s.activeNativeDashReady = nativeDashReady
 	s.lastError = controllerWarning
 	s.controllerEpoch++
+	s.sessionProxyVerified = false
 	s.activeWinBridge = useWinBridge
 	s.activeWinBridgeEntries = activeBridgeEntries
 	s.connectedSinceMs = model.NowMs()
@@ -2691,6 +2708,7 @@ func (s *Server) stopCoreLocked() error {
 		s.winBridge.Stop()
 	}
 	if s.state == model.StateStopped {
+		s.sessionProxyVerified = false
 		s.activeSysProxy = false
 		s.activeSysProxyTarget = ""
 		s.activeSysProxyBypass = nil
@@ -2720,6 +2738,7 @@ func (s *Server) stopCoreLocked() error {
 	s.activeController = controller.Settings{}
 	s.activeNativeDashReady = false
 	s.activeWinBridge = false
+	s.sessionProxyVerified = false
 	s.activeSysProxy = false
 	s.activeSysProxyTarget = ""
 	s.activeSysProxyBypass = nil
@@ -3880,7 +3899,34 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		return s.stateSnapshot(), nil
 
+	case "core/reportSystemProxy":
+		if runtime.GOOS != "linux" || s.manageSysProxyInCore() || sender == nil || !sender.authed || sender.isAgent {
+			return nil, errAgentNeedsDesktop
+		}
+		var p struct {
+			Target          string `json:"target"`
+			ControllerEpoch uint64 `json:"controllerEpoch"`
+			Active          bool   `json:"active"`
+		}
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		s.opMu.Lock()
+		if s.state != model.StateRunning || !s.activeSysProxy || p.ControllerEpoch != s.controllerEpoch ||
+			p.Target != s.activeSysProxyTarget || p.Active == s.sessionProxyVerified {
+			s.opMu.Unlock()
+			return nil, nil
+		}
+		s.sessionProxyVerified = p.Active
+		st := s.commitStatusLocked()
+		s.opMu.Unlock()
+		s.broadcastStatus(st)
+		return nil, nil
+
 	case "core/reclaimSystemProxy":
+		if runtime.GOOS == "linux" && !s.manageSysProxyInCore() {
+			return nil, errAgentNeedsDesktop
+		}
 		s.opMu.Lock()
 		running := s.engine.IsRunning()
 		settings := s.store.Settings()
@@ -4116,7 +4162,9 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			candidate.PerAppEnabled && (candidate.PerAppBypassMode != prev.PerAppBypassMode ||
 				!slices.Equal(candidate.PerAppEntries, prev.PerAppEntries) ||
 				!slices.Equal(candidate.TunAppBundles, prev.TunAppBundles)))
-		if ctrlChanged || perAppChanged {
+		// A live OS proxy must never point at a port the core hasn't bound.
+		proxyPortChanged := candidate.MixedPort != prev.MixedPort && (prev.SystemProxyEnabled || candidate.SystemProxyEnabled)
+		if ctrlChanged || perAppChanged || proxyPortChanged {
 			p.ReloadIfRun = true
 		}
 
@@ -4267,6 +4315,7 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 				})
 				err = errors.Join(err, rollbackErr)
 			} else if running {
+				s.sessionProxyVerified = false
 				s.activeSysProxy = updated.SystemProxyEnabled
 				if updated.SystemProxyEnabled && updated.MixedPort > 0 {
 					s.activeSysProxyTarget = fmt.Sprintf("127.0.0.1:%d", updated.MixedPort)
@@ -4304,7 +4353,10 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			go appbundle.ResyncActiveLocalTools(s.dataDir, updated.MixedPort)
 		}
 		snap := s.stateSnapshot()
-		if prev.AgentControl != updated.AgentControl {
+		// A delegated proxy is applied by the observing desktop. A status
+		// notification alone doesn't carry the updated proxy settings.
+		proxyChanged := prev.SystemProxyEnabled != updated.SystemProxyEnabled || prev.MixedPort != updated.MixedPort
+		if prev.AgentControl != updated.AgentControl || (proxyChanged && !s.manageSysProxyInCore()) {
 			// The caller already receives this revision in the RPC response.
 			s.broadcastExcept(sender, "event/stateSync", snap)
 		}
@@ -7313,6 +7365,7 @@ func (s *Server) stopRunningCoreOnlyLocked() {
 	s.tunActive = false
 	s.activeWinBridge = false
 	s.activeWinBridgeEntries = nil
+	s.sessionProxyVerified = false
 	s.activeSysProxy = false
 	s.activeSysProxyTarget = ""
 	s.activeSysProxyBypass = nil

@@ -3,11 +3,23 @@
 package elevate
 
 import (
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/godbus/dbus/v5"
 )
+
+func TestRunningServiceRejectsSelfRemoval(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("service request tests run as the desktop user")
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("HACBOX_SYSTEMD_SERVICE", "1")
+	if err := RequestUninstallService(""); err == nil || !strings.Contains(err.Error(), "desktop session") {
+		t.Fatalf("expected service removal to require a separate process, got %v", err)
+	}
+}
 
 func TestParseCapEffNetAdmin(t *testing.T) {
 	statusWithout := "Name:\thacbox-core\nCapInh:\t0000000000000000\nCapEff:\t0000000000000000\n"

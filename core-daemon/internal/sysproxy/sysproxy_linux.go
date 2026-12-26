@@ -30,6 +30,9 @@ type linuxProxyState struct {
 	SOCKSPort     int
 	IgnoreHosts   []string
 	AutoConfigURL string
+	// KDE accepts multiple endpoint syntaxes and distinguishes missing keys.
+	KDE           map[string]string
+	restoreManual bool
 }
 
 func (s linuxProxyState) primaryEndpoint() string {
@@ -271,6 +274,9 @@ func (b *gnomeProxyBackend) get(ctx context.Context, schema, key string) (string
 }
 
 func (b *gnomeProxyBackend) set(ctx context.Context, schema, key, value string) error {
+	if key == "host" && value == "" {
+		value = "''" // GVariant empty string
+	}
 	out, err := exec.CommandContext(ctx, b.bin, "set", schema, key, value).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("gsettings set %s %s: %w (%s)", schema, key, err, strings.TrimSpace(string(out)))
@@ -314,7 +320,10 @@ func (b *gnomeProxyBackend) Read(ctx context.Context) (linuxProxyState, error) {
 	if err != nil {
 		return linuxProxyState{}, err
 	}
-	ignoreRaw, _ := b.get(ctx, "org.gnome.system.proxy", "ignore-hosts")
+	ignoreRaw, err := b.get(ctx, "org.gnome.system.proxy", "ignore-hosts")
+	if err != nil {
+		return linuxProxyState{}, err
+	}
 	pacRaw, _ := b.get(ctx, "org.gnome.system.proxy", "autoconfig-url")
 	return linuxProxyState{
 		Backend:       "gnome",
@@ -335,7 +344,13 @@ func (b *gnomeProxyBackend) Apply(ctx context.Context, state linuxProxyState) er
 	if mode == "" {
 		mode = "none"
 	}
-	if mode == "manual" {
+	// Switch off the managed endpoint before restoring inactive fields.
+	if state.restoreManual && mode != "manual" {
+		if err := b.set(ctx, "org.gnome.system.proxy", "mode", mode); err != nil {
+			return err
+		}
+	}
+	if mode == "manual" || state.restoreManual {
 		if err := b.set(ctx, "org.gnome.system.proxy.http", "host", state.HTTPHost); err != nil {
 			return err
 		}
@@ -357,6 +372,9 @@ func (b *gnomeProxyBackend) Apply(ctx context.Context, state linuxProxyState) er
 		if err := b.set(ctx, "org.gnome.system.proxy", "ignore-hosts", formatGSettingsIgnoreHosts(state.IgnoreHosts)); err != nil {
 			return err
 		}
+		if mode != "manual" {
+			return nil
+		}
 	} else if mode == "auto" && state.AutoConfigURL != "" {
 		if err := b.set(ctx, "org.gnome.system.proxy", "autoconfig-url", state.AutoConfigURL); err != nil {
 			return err
@@ -373,11 +391,15 @@ type kdeProxyBackend struct {
 
 func (b *kdeProxyBackend) Name() string { return b.name }
 
+const missingKDEKey = "__hacbox_unset__"
+
+var kdeProxyKeys = []string{"httpProxy", "httpsProxy", "socksProxy", "NoProxyFor", "ReversedException", "ProxyType"}
+
 func (b *kdeProxyBackend) readKey(ctx context.Context, key string) (string, error) {
 	if b.readBin == "" {
 		return readKDEConfigFileKey(key), nil
 	}
-	out, err := exec.CommandContext(ctx, b.readBin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key).CombinedOutput()
+	out, err := exec.CommandContext(ctx, b.readBin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, "--default", missingKDEKey).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("%s %s: %w (%s)", b.readBin, key, err, strings.TrimSpace(string(out)))
 	}
@@ -385,7 +407,12 @@ func (b *kdeProxyBackend) readKey(ctx context.Context, key string) (string, erro
 }
 
 func (b *kdeProxyBackend) writeKey(ctx context.Context, key, val string) error {
-	out, err := exec.CommandContext(ctx, b.writeBin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, val).CombinedOutput()
+	return b.runWrite(ctx, key, "--", val)
+}
+
+func (b *kdeProxyBackend) runWrite(ctx context.Context, key string, args ...string) error {
+	opts := []string{"--file", "kioslaverc", "--group", "Proxy Settings", "--key", key}
+	out, err := exec.CommandContext(ctx, b.writeBin, append(opts, args...)...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %s: %w (%s)", b.writeBin, key, err, strings.TrimSpace(string(out)))
 	}
@@ -395,11 +422,11 @@ func (b *kdeProxyBackend) writeKey(ctx context.Context, key, val string) error {
 func readKDEConfigFileKey(key string) string {
 	cfgDir, err := os.UserConfigDir()
 	if err != nil || cfgDir == "" {
-		return ""
+		return missingKDEKey
 	}
 	raw, err := os.ReadFile(filepath.Join(cfgDir, "kioslaverc"))
 	if err != nil {
-		return ""
+		return missingKDEKey
 	}
 	inGroup := false
 	for _, line := range strings.Split(string(raw), "\n") {
@@ -415,7 +442,7 @@ func readKDEConfigFileKey(key string) string {
 			return strings.TrimSpace(v)
 		}
 	}
-	return ""
+	return missingKDEKey
 }
 
 func parseKDEProxyEndpoint(raw string) (string, int) {
@@ -454,10 +481,17 @@ func parseKDEProxyEndpoint(raw string) (string, int) {
 }
 
 func (b *kdeProxyBackend) Read(ctx context.Context) (linuxProxyState, error) {
-	typeRaw, err := b.readKey(ctx, "ProxyType")
-	if err != nil {
-		return linuxProxyState{}, err
+	raw := make(map[string]string)
+	for _, key := range kdeProxyKeys {
+		value, err := b.readKey(ctx, key)
+		if err != nil {
+			return linuxProxyState{}, err
+		}
+		if value != missingKDEKey {
+			raw[key] = value
+		}
 	}
+	typeRaw := raw["ProxyType"]
 	mode := "none"
 	switch strings.TrimSpace(typeRaw) {
 	case "", "0":
@@ -469,11 +503,12 @@ func (b *kdeProxyBackend) Read(ctx context.Context) (linuxProxyState, error) {
 	default:
 		mode = "other"
 	}
-	httpRaw, _ := b.readKey(ctx, "httpProxy")
-	httpsRaw, _ := b.readKey(ctx, "httpsProxy")
-	socksRaw, _ := b.readKey(ctx, "socksProxy")
-	noProxyRaw, _ := b.readKey(ctx, "NoProxyFor")
+	httpRaw, httpsRaw, socksRaw := raw["httpProxy"], raw["httpsProxy"], raw["socksProxy"]
+	noProxyRaw := raw["NoProxyFor"]
 	pacRaw, _ := b.readKey(ctx, "Proxy Config Script")
+	if pacRaw == missingKDEKey {
+		pacRaw = ""
+	}
 
 	httpHost, httpPort := parseKDEProxyEndpoint(httpRaw)
 	httpsHost, httpsPort := parseKDEProxyEndpoint(httpsRaw)
@@ -489,6 +524,7 @@ func (b *kdeProxyBackend) Read(ctx context.Context) (linuxProxyState, error) {
 	}
 	return linuxProxyState{
 		Backend:       b.name,
+		KDE:           raw,
 		Mode:          mode,
 		HTTPHost:      httpHost,
 		HTTPPort:      httpPort,
@@ -502,6 +538,22 @@ func (b *kdeProxyBackend) Read(ctx context.Context) (linuxProxyState, error) {
 }
 
 func (b *kdeProxyBackend) Apply(ctx context.Context, state linuxProxyState) error {
+	if state.restoreManual {
+		for _, key := range kdeProxyKeys {
+			value, exists := state.KDE[key]
+			if !exists {
+				if err := b.runWrite(ctx, key, "--delete"); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := b.writeKey(ctx, key, value); err != nil {
+				return err
+			}
+		}
+		notifyKDEProxyChanged()
+		return nil
+	}
 	switch state.Mode {
 	case "manual":
 		httpVal := fmt.Sprintf("http://%s", net.JoinHostPort(state.HTTPHost, strconv.Itoa(state.HTTPPort)))

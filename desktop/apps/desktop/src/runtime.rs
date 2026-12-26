@@ -21,20 +21,24 @@ use hacbox_core_client::{
     SnapshotVersionGuard, StateSnapshot, SystemProxyCheck, VersionedPayloadMeta,
     decode_state_snapshot_envelope, extract_snapshot_meta, extract_status_meta, rpc_method,
 };
+#[cfg(target_os = "windows")]
+use hacbox_platform::SessionEndHost;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use hacbox_platform::SystemProxyHost;
 use hacbox_platform::{
     AppPaths, AutostartHost, PlatformKind, PlatformServices, SystemProxyWatcher, UpdateApplier,
     UpdateApplyOutcome, default_platform_services,
 };
-#[cfg(target_os = "windows")]
-use hacbox_platform::{SessionEndHost, SystemProxyHost};
 use hacbox_ui::{ResolvedLocale, ToastTone, decode_qr_first_from_bytes};
 use hacbox_updater::{AutoCheckTrigger, CheckOptions, DesktopUpdater, DesktopUpdaterConfig};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use hacbox_win_runtime::UserSessionSysProxy;
 use hacbox_win_runtime::{
     LightweightAction, LightweightController, LightweightMode, LightweightResult,
     PROXY_CHANGED_EXIT_CODE, PROXY_NOT_APPLIED_EXIT_CODE, WindowsNativeUpdateApplier,
 };
 #[cfg(target_os = "windows")]
-use hacbox_win_runtime::{UserSessionSysProxy, Win32SessionEndWatcher, Win32SystemProxyWatcher};
+use hacbox_win_runtime::{Win32SessionEndWatcher, Win32SystemProxyWatcher};
 use rune::AppHandle;
 use serde_json::Value;
 
@@ -748,8 +752,10 @@ pub struct RuntimeController {
     tray: Arc<TrayController>,
     autostart: Arc<dyn AutostartHost>,
     paths: AppPaths,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     sys_proxy: Arc<UserSessionSysProxy>,
+    #[cfg(target_os = "linux")]
+    service_session_proxy: AtomicBool,
     #[cfg(target_os = "windows")]
     session_watcher: Arc<Win32SessionEndWatcher>,
     sys_proxy_watcher: Arc<dyn SystemProxyWatcher>,
@@ -953,7 +959,7 @@ impl RuntimeController {
             auto_reconnect: true,
         });
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         let sys_proxy = {
             let core_bin = paths.core_binary_path.clone();
             let data_dir = paths.data_dir.clone();
@@ -1068,8 +1074,10 @@ impl RuntimeController {
             tray: Arc::clone(&tray),
             autostart,
             paths,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             sys_proxy: Arc::clone(&sys_proxy),
+            #[cfg(target_os = "linux")]
+            service_session_proxy: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             session_watcher: Arc::clone(&session_watcher),
             sys_proxy_watcher: Arc::clone(&sys_proxy_watcher),
@@ -1335,18 +1343,32 @@ impl RuntimeController {
         *self.latest_snapshot.lock().unwrap() = Some(snap.clone());
         self.tray.update_from_core(&snap);
 
-        #[cfg(target_os = "windows")]
-        if self.manages_windows_sys_proxy() {
+        // A detached user core also speaks the service protocol. Only systemd
+        // delegates proxy writes to the Linux desktop session.
+        #[cfg(target_os = "linux")]
+        let was_delegated = self.service_session_proxy.swap(
+            snap.status.running_as_service && self.core.mode() == CoreTransportMode::Service,
+            Ordering::AcqRel,
+        );
+        #[cfg(target_os = "linux")]
+        if was_delegated
+            && !self.manages_session_sys_proxy()
+            && Self::expected_sys_proxy_target(&snap).is_none()
+        {
+            self.sys_proxy.sync_from_snapshot(&snap);
+        }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if self.manages_session_sys_proxy() {
             if force_resync {
                 self.sys_proxy.force_resync(&snap);
             } else {
                 self.sys_proxy.sync_from_snapshot(&snap);
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = force_resync;
 
-        if self.uses_core_managed_sys_proxy() {
+        if cfg!(target_os = "linux") || self.uses_core_managed_sys_proxy() {
             if Self::expected_sys_proxy_target(&snap).is_some() {
                 self.schedule_readonly_sys_proxy_check();
             } else if !snap.settings.system_proxy_enabled || snap.status.state == CoreState::Stopped
@@ -1408,13 +1430,32 @@ impl RuntimeController {
                 self.publication
                     .publish(extract_status_meta(Some(&status)), || {
                         #[cfg(target_os = "windows")]
-                        if self.manages_windows_sys_proxy() {
+                        if self.manages_session_sys_proxy() {
                             self.sys_proxy.observe_core_status(&status);
                         }
                         let (egress_trigger, core_managed_check) = {
                             let mut guard = self.latest_snapshot.lock().unwrap();
                             if let Some(ref mut cached) = *guard {
+                                #[cfg(target_os = "linux")]
+                                let transition = cached.status.state != status.state
+                                    || cached.status.controller_epoch != status.controller_epoch
+                                    || cached.status.system_proxy_waiting
+                                        != status.system_proxy_waiting;
                                 cached.status = status.clone();
+                                // Commands from another client can emit only coreState.
+                                #[cfg(target_os = "linux")]
+                                if transition
+                                    && self.manages_session_sys_proxy()
+                                    && matches!(
+                                        status.state,
+                                        CoreState::Running | CoreState::Stopped
+                                    )
+                                {
+                                    self.sys_proxy.sync_from_snapshot(cached);
+                                    if Self::expected_sys_proxy_target(cached).is_some() {
+                                        self.schedule_readonly_sys_proxy_check();
+                                    }
+                                }
                             }
                             let check_action = if self.uses_core_managed_sys_proxy() {
                                 if let Some(ref cached) = *guard {
@@ -1552,7 +1593,7 @@ impl RuntimeController {
                 });
             }
             CoreEvent::CoreDisconnected { message } => {
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 self.sys_proxy.cancel_pending();
                 self.app_handle.update(move |st, _| {
                     st.core_connected = false;
@@ -1619,14 +1660,14 @@ impl RuntimeController {
             }
             LightweightMode::Core => {
                 let snap = self.latest_snapshot.lock().unwrap().clone();
-                #[cfg(target_os = "windows")]
-                if self.manages_windows_sys_proxy()
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                if self.manages_session_sys_proxy()
                     && let Some(ref s) = snap
                     && !self.sys_proxy.ready_for_background(s)
                 {
                     return LightweightResult::Blocked;
                 }
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 let _ = snap;
                 if !self.core.prepare_background() {
                     return LightweightResult::Blocked;
@@ -3394,8 +3435,8 @@ impl RuntimeController {
                 self.apply_system_proxy_setting(enabled, auto_connect, disconnect_if_last);
             }
             AppCommand::ReclaimSystemProxy => {
-                #[cfg(target_os = "windows")]
-                if self.manages_windows_sys_proxy() {
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                if self.manages_session_sys_proxy() {
                     let current = self.latest_snapshot.lock().unwrap().clone();
                     let Some(mut snap) = current else {
                         return;
@@ -3419,6 +3460,8 @@ impl RuntimeController {
                         }
                     }
                     self.sys_proxy.reclaim(&snap);
+                    #[cfg(target_os = "linux")]
+                    self.schedule_readonly_sys_proxy_check();
                     return;
                 }
                 match self.core.core_reclaim_system_proxy() {
@@ -3487,8 +3530,7 @@ impl RuntimeController {
             AppCommand::UninstallService => {
                 let this = Arc::clone(self);
                 thread::spawn(move || {
-                    let result = this.core.privilege_uninstall().and_then(|status| {
-                        this.app_handle.update(move |st, _| st.privilege = status);
+                    let result = this.core.privilege_uninstall().and_then(|()| {
                         this.core.reconnect()?;
                         this.core.get_state()
                     });
@@ -4280,16 +4322,12 @@ impl RuntimeController {
         self.toast_timer.shutdown();
         self.egress_probe_seq.fetch_add(1, Ordering::AcqRel);
         let detached = self.detached_for_core_mode.load(Ordering::Acquire);
-        #[cfg(target_os = "windows")]
-        {
-            // Clear WinINet synchronously BEFORE any async RPC or process teardown so OS
-            // shutdown/logoff can never leave a stale local proxy behind — EXCEPT when
-            // detaching into `LightweightMode::Core` or running under `--data-dir` isolation!
-            if should_clear_proxy_on_shutdown(detached, !self.manages_windows_sys_proxy()) {
-                self.sys_proxy.clear_sync();
-            }
-            self.session_watcher.stop();
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if should_clear_proxy_on_shutdown(detached, !self.manages_session_sys_proxy()) {
+            self.sys_proxy.clear_sync();
         }
+        #[cfg(target_os = "windows")]
+        self.session_watcher.stop();
         self.tray.destroy();
         if !detached {
             self.core.shutdown();
@@ -4656,16 +4694,21 @@ impl RuntimeController {
     }
 
     #[cfg(target_os = "windows")]
-    fn manages_windows_sys_proxy(&self) -> bool {
+    fn manages_session_sys_proxy(&self) -> bool {
         should_manage_windows_sys_proxy(self.isolated_run, self.core.mode())
     }
 
+    #[cfg(target_os = "linux")]
+    fn manages_session_sys_proxy(&self) -> bool {
+        self.service_session_proxy.load(Ordering::Acquire)
+    }
+
     fn uses_core_managed_sys_proxy(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
-            !self.manages_windows_sys_proxy()
+            !self.manages_session_sys_proxy()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             true
         }
@@ -4723,14 +4766,26 @@ impl RuntimeController {
                     guard.as_ref().and_then(Self::expected_sys_proxy_target)
                 };
                 if let Some(target) = expected {
-                    // On Windows production mode, wait briefly for our own UserSessionSysProxy
-                    // write queue to drain before reading back OS state.
-                    #[cfg(target_os = "windows")]
-                    if this.manages_windows_sys_proxy() {
+                    // Read back only after the session helper has finished writing.
+                    #[cfg(target_os = "linux")]
+                    let service = this.core.ready_service_generation().zip(
+                        this.latest_snapshot
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|s| s.status.controller_epoch),
+                    );
+                    #[cfg(any(target_os = "windows", target_os = "linux"))]
+                    if this.manages_session_sys_proxy() {
                         let wait_start = Instant::now();
                         while !this.sys_proxy.is_idle()
                             && !this.shutdown_started.load(Ordering::Acquire)
-                            && wait_start.elapsed() < Duration::from_millis(1_500)
+                            && wait_start.elapsed()
+                                < Duration::from_millis(if cfg!(target_os = "linux") {
+                                    10_000
+                                } else {
+                                    1_500
+                                })
                         {
                             thread::sleep(Duration::from_millis(50));
                         }
@@ -4759,13 +4814,24 @@ impl RuntimeController {
                                 == Some(target.as_str())
                         };
                         if still_matches && !this.shutdown_started.load(Ordering::Acquire) {
-                            #[cfg(target_os = "windows")]
-                            if this.manages_windows_sys_proxy() {
+                            #[cfg(any(target_os = "windows", target_os = "linux"))]
+                            if this.manages_session_sys_proxy() {
                                 this.sys_proxy.note_external_check(&target, check);
+                                #[cfg(target_os = "linux")]
+                                if let Some((generation, epoch)) = service
+                                    && this.sys_proxy.state() == check
+                                {
+                                    this.core.report_service_proxy(
+                                        generation,
+                                        epoch,
+                                        &target,
+                                        check == SystemProxyCheck::Active,
+                                    );
+                                }
                             } else {
                                 this.report_sys_proxy_check(check);
                             }
-                            #[cfg(not(target_os = "windows"))]
+                            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                             this.report_sys_proxy_check(check);
                         }
                     }

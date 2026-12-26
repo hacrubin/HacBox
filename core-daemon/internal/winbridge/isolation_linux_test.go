@@ -44,6 +44,23 @@ func requireLoopbackNamespace(t *testing.T) {
 	}
 }
 
+func testSubvolume(t *testing.T, path string, args ...string) {
+	t.Helper()
+	bin, err := exec.LookPath("btrfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := append([]string{"subvolume"}, args...)
+	if out, err := exec.Command(bin, append(cmd, path)...).CombinedOutput(); err != nil {
+		t.Fatalf("create test subvolume: %v: %s", err, out)
+	}
+	t.Cleanup(func() {
+		if out, err := exec.Command(bin, "subvolume", "delete", path).CombinedOutput(); err != nil {
+			t.Errorf("delete test subvolume: %v: %s", err, out)
+		}
+	})
+}
+
 func runIsolatedHooks(t *testing.T, v4only bool) {
 	group, err := os.MkdirTemp(cgroupRoot, "hb-test-")
 	if err != nil {
@@ -216,7 +233,16 @@ func runIsolatedHooks(t *testing.T, v4only bool) {
 	}
 	// Launch after publication with procfs discovery paused. Reusing this
 	// test binary's inode would (correctly) trip the daemon exclusion.
-	cli := filepath.Join(t.TempDir(), "short-cli")
+	dir := t.TempDir()
+	// Opt in on a Btrfs test volume to exercise equal inode numbers across
+	// subvolumes. The two executable copies must have opposite outcomes.
+	var twin string
+	if os.Getenv("HACBOX_TEST_BTRFS") == "1" {
+		twin = filepath.Join(dir, "snapshot", "short-cli")
+		dir = filepath.Join(dir, "selected")
+		testSubvolume(t, dir, "create")
+	}
+	cli := filepath.Join(dir, "short-cli")
 	src, err := os.Open(exe)
 	if err != nil {
 		t.Fatal(err)
@@ -229,6 +255,13 @@ func runIsolatedHooks(t *testing.T, v4only bool) {
 	_, copyErr := io.Copy(out, src)
 	if err := errors.Join(copyErr, out.Close()); err != nil {
 		t.Fatal(err)
+	}
+	if twin != "" {
+		testSubvolume(t, filepath.Dir(twin), "snapshot", dir)
+		var a, b syscall.Stat_t
+		if syscall.Stat(cli, &a) != nil || syscall.Stat(twin, &b) != nil || a.Dev == b.Dev || a.Ino != b.Ino {
+			t.Fatal("expected equal inode numbers on distinct Btrfs subvolumes")
+		}
 	}
 	t.Setenv("PATH", filepath.Dir(cli))
 	alias := filepath.Join(filepath.Dir(cli), "other-cli")
@@ -262,6 +295,14 @@ func runIsolatedHooks(t *testing.T, v4only bool) {
 			}
 			if output, err := cold.CombinedOutput(); err != nil {
 				t.Fatalf("first connection: %v: %s", err, output)
+			}
+			if entry.MatchMode == model.MatchModeExactPath && twin != "" {
+				other := exec.CommandContext(ctx, twin, "-test.run=^TestBridgeHelper$")
+				other.SysProcAttr = child.SysProcAttr
+				other.Env = append(child.Env, "HACBOX_BRIDGE_EXCLUDED=1")
+				if output, err := other.CombinedOutput(); err != nil {
+					t.Fatalf("unselected snapshot: %v: %s", err, output)
+				}
 			}
 			if entry.MatchMode == model.MatchModeProcessName {
 				other := exec.CommandContext(ctx, alias, "-test.run=^TestBridgeHelper$")

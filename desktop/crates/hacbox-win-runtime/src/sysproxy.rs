@@ -33,13 +33,18 @@ impl ProxyTarget {
     }
 
     pub fn from_snapshot(snap: &StateSnapshot) -> Self {
+        let port = if snap.status.mixed_port > 0 {
+            snap.status.mixed_port
+        } else {
+            snap.settings.mixed_port
+        };
         if snap.status.state != CoreState::Running
             || !snap.settings.system_proxy_enabled
-            || snap.settings.mixed_port == 0
+            || port == 0
         {
             return Self::off();
         }
-        let target = format!("127.0.0.1:{}", snap.settings.mixed_port);
+        let target = format!("127.0.0.1:{port}");
         let bypass = extract_direct_bypass_arg(snap);
         let key = format!("{target}|{bypass}");
         Self {
@@ -990,8 +995,8 @@ impl SysProxyEngine {
 #[cfg(test)]
 type TestHelperRunner = Arc<dyn Fn(&[String]) -> Result<(), HelperError> + Send + Sync>;
 
-/// Production Windows user-session WinINet proxy manager wrapping `SysProxyEngine` with
-/// hidden-window child execution (`CREATE_NO_WINDOW`) and lock-free I/O dispatch.
+/// Runs the core proxy helper in the interactive Windows or Linux session.
+/// The desktop decides whether the connected service delegates proxy writes.
 pub struct UserSessionSysProxy {
     core_binary_path: Arc<dyn Fn() -> PathBuf + Send + Sync>,
     on_check: Option<Arc<dyn Fn(SystemProxyCheckState) + Send + Sync>>,
@@ -1008,7 +1013,7 @@ impl UserSessionSysProxy {
         data_dir: Option<PathBuf>,
         on_check: Option<Arc<dyn Fn(SystemProxyCheckState) + Send + Sync>>,
     ) -> Arc<Self> {
-        let enabled = cfg!(windows);
+        let enabled = cfg!(any(windows, target_os = "linux"));
         Arc::new(Self {
             core_binary_path,
             on_check,
@@ -1079,7 +1084,7 @@ impl UserSessionSysProxy {
     }
 
     pub fn ready_for_background(self: &Arc<Self>, snap: &StateSnapshot) -> bool {
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "linux")) {
             return true;
         }
         // Wait for any in-flight queue work to drain first.
@@ -1498,6 +1503,48 @@ mod tests {
         s.status.state = state;
         s.status.system_proxy_waiting = Some(waiting);
         s
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_session_helper_tracks_live_port_and_clears_on_stop() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hb-session-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("helper");
+        fs::write(&helper, "#!/bin/sh\necho \"$@\" >> \"$0.log\"\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let proxy =
+            UserSessionSysProxy::new(Arc::new(move || helper.clone()), Some(dir.clone()), None);
+        let drain = || {
+            let started = Instant::now();
+            while !proxy.is_idle() {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut s = snap(CoreState::Running, true, 2081, false);
+        s.status.mixed_port = 2080;
+        proxy.sync_from_snapshot(&s);
+        drain();
+        assert_eq!(proxy.state(), SystemProxyCheckState::Active);
+        s.status.mixed_port = 2081;
+        proxy.sync_from_snapshot(&s);
+        drain();
+        proxy.note_external_check("127.0.0.1:2081", SystemProxyCheckState::External);
+        proxy.reclaim(&s);
+        drain();
+        s.status.state = CoreState::Stopped;
+        proxy.sync_from_snapshot(&s);
+        drain();
+        let calls = fs::read_to_string(dir.join("helper.log")).unwrap();
+        assert!(calls.starts_with("--sync-sysproxy 127.0.0.1:2080"));
+        assert_eq!(calls.matches("--set-sysproxy 127.0.0.1:2081").count(), 2);
+        assert!(calls.contains("--clear-sysproxy --sync-sysproxy 127.0.0.1:2081"));
+        assert_eq!(proxy.state(), SystemProxyCheckState::Off);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

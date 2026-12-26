@@ -331,6 +331,10 @@ func RequestInstallService(coreExecPath, dataDir, rulesetDir string) error {
 }
 
 func RequestUninstallService(coreExecPath string) error {
+	// The unit cannot remove its own read-only files or outlive disable --now.
+	if IsRunningAsService() {
+		return errors.New("request service removal from the Linux desktop session")
+	}
 	if os.Geteuid() == 0 {
 		return UninstallServiceDirect()
 	}
@@ -368,11 +372,13 @@ func RequestUninstallService(coreExecPath string) error {
 	for time.Now().Before(deadline) {
 		installed, running := queryLinuxServiceState()
 		if !installed && !running {
-			return nil
+			if _, err := os.Stat(LinuxInstalledBinPath); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	return nil
+	return errors.New("systemd service removal did not complete")
 }
 
 func validateUnitPathArg(label, p string) error {

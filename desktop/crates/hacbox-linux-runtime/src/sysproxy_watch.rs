@@ -1,4 +1,4 @@
-//! Event-driven Linux desktop system proxy watcher (GNOME `gsettings monitor` +
+//! Event-driven Linux desktop system proxy watcher (GNOME `dconf watch` / `gsettings monitor` +
 //! KDE `kioslaverc` `inotify`).
 //!
 //! Strictly read-only and zero-CPU while idle: listens for desktop-environment proxy
@@ -189,12 +189,18 @@ mod imp {
         coalescer: Arc<ChangeCoalescer>,
     ) -> (Arc<Mutex<Option<Child>>>, Option<JoinHandle<()>>) {
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let mut child = match Command::new("gsettings")
-            .args(["monitor", "org.gnome.system.proxy"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+        // The parent GSettings schema misses http/https/socks host and
+        // port edits. Watch the whole proxy subtree with a single process.
+        let monitor = |program: &str, args: &[&str]| {
+            Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        };
+        let mut child = match monitor("dconf", &["watch", "/system/proxy/"])
+            .or_else(|_| monitor("gsettings", &["monitor", "org.gnome.system.proxy"]))
         {
             Ok(ch) => ch,
             Err(_) => return (child_slot, None),

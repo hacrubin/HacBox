@@ -214,6 +214,9 @@ func (s *linuxSession) start(path string, v6 netip.Addr) error {
 		return fmt.Errorf("read SO_NETNS_COOKIE: %w", err)
 	}
 	s.config.UDPIdleMillis = uint32(udpIdle / time.Millisecond)
+	if err := s.config.configureBtrfs(); err != nil {
+		s.cfg.warn(fmt.Errorf("cannot identify Btrfs executables for eBPF: %w", err))
+	}
 	if err := s.bindFamily(0, netip.MustParseAddr("127.0.0.1")); err != nil {
 		return err
 	}

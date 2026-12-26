@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -28,21 +29,23 @@ const (
 // OwnershipRecord persists per-user Linux desktop proxy ownership across crashes,
 // forced termination, power loss, port switches, and fresh application restarts.
 type OwnershipRecord struct {
-	Backend         string   `json:"backend,omitempty"`
-	Target          string   `json:"target"`
-	PendingTarget   string   `json:"pendingTarget,omitempty"`
-	Bypass          []string `json:"bypass,omitempty"`
-	DataDir         string   `json:"dataDir,omitempty"`
-	PrevMode        string   `json:"prevMode,omitempty"`
-	PrevHTTPHost    string   `json:"prevHttpHost,omitempty"`
-	PrevHTTPPort    int      `json:"prevHttpPort,omitempty"`
-	PrevHTTPSHost   string   `json:"prevHttpsHost,omitempty"`
-	PrevHTTPSPort   int      `json:"prevHttpsPort,omitempty"`
-	PrevSOCKSHost   string   `json:"prevSocksHost,omitempty"`
-	PrevSOCKSPort   int      `json:"prevSocksPort,omitempty"`
-	PrevIgnoreHosts []string `json:"prevIgnoreHosts,omitempty"`
-	PrevAutoConfig  string   `json:"prevAutoConfig,omitempty"`
-	UpdatedAtUnixMs int64    `json:"updatedAtUnixMs"`
+	Backend         string            `json:"backend,omitempty"`
+	Target          string            `json:"target"`
+	PendingTarget   string            `json:"pendingTarget,omitempty"`
+	Bypass          []string          `json:"bypass,omitempty"`
+	DataDir         string            `json:"dataDir,omitempty"`
+	HasSnapshot     bool              `json:"hasSnapshot,omitempty"`
+	PrevKDE         map[string]string `json:"prevKDE,omitempty"`
+	PrevMode        string            `json:"prevMode,omitempty"`
+	PrevHTTPHost    string            `json:"prevHttpHost,omitempty"`
+	PrevHTTPPort    int               `json:"prevHttpPort,omitempty"`
+	PrevHTTPSHost   string            `json:"prevHttpsHost,omitempty"`
+	PrevHTTPSPort   int               `json:"prevHttpsPort,omitempty"`
+	PrevSOCKSHost   string            `json:"prevSocksHost,omitempty"`
+	PrevSOCKSPort   int               `json:"prevSocksPort,omitempty"`
+	PrevIgnoreHosts []string          `json:"prevIgnoreHosts,omitempty"`
+	PrevAutoConfig  string            `json:"prevAutoConfig,omitempty"`
+	UpdatedAtUnixMs int64             `json:"updatedAtUnixMs"`
 }
 
 func (r *OwnershipRecord) ownsEndpoint(addr string) bool {
@@ -340,7 +343,9 @@ func buildOwnershipRecord(
 	priorEndpoint := prior.primaryEndpoint()
 	continuousActive := existing != nil && prior.Mode == "manual" && priorEndpoint != "" && existing.ownsEndpoint(priorEndpoint)
 	continuousDisabled := existing != nil && existing.Target != "" && allowInheritWhenDisabled && prior.Mode == "none"
-	if continuousActive || continuousDisabled {
+	if (continuousActive || continuousDisabled) && existing.Backend == prior.Backend {
+		rec.HasSnapshot = existing.HasSnapshot
+		rec.PrevKDE = existing.PrevKDE
 		rec.PrevMode = existing.PrevMode
 		rec.PrevHTTPHost = existing.PrevHTTPHost
 		rec.PrevHTTPPort = existing.PrevHTTPPort
@@ -362,7 +367,11 @@ func buildOwnershipRecord(
 	}
 
 	rec.PrevMode = prior.Mode
-	if prior.Mode == "manual" && priorEndpoint != "" && priorEndpoint != target {
+	// Disabled and PAC desktops retain manual fields. Capture them before
+	// replacing them, but never restore our own orphaned live endpoint.
+	if priorEndpoint != target {
+		rec.HasSnapshot = true
+		rec.PrevKDE = prior.KDE
 		rec.PrevHTTPHost = prior.HTTPHost
 		rec.PrevHTTPPort = prior.HTTPPort
 		rec.PrevHTTPSHost = prior.HTTPSHost
@@ -370,7 +379,8 @@ func buildOwnershipRecord(
 		rec.PrevSOCKSHost = prior.SOCKSHost
 		rec.PrevSOCKSPort = prior.SOCKSPort
 		rec.PrevIgnoreHosts = append([]string(nil), prior.IgnoreHosts...)
-	} else if prior.Mode == "auto" {
+	}
+	if prior.Mode == "auto" {
 		rec.PrevAutoConfig = prior.AutoConfigURL
 	}
 	return rec
@@ -448,6 +458,49 @@ func clearOwnershipIfMatchesLocked(owner string, rec *OwnershipRecord, live linu
 	}
 }
 
+// Restore each protocol as a pair. A user can change just the SOCKS
+// endpoint or exception list without taking over the primary HTTP proxy.
+func (r *OwnershipRecord) restoreSnapshot(live linuxProxyState) linuxProxyState {
+	s := linuxProxyState{
+		Backend: live.Backend, Mode: r.PrevMode, restoreManual: true,
+		HTTPHost: r.PrevHTTPHost, HTTPPort: r.PrevHTTPPort,
+		HTTPSHost: r.PrevHTTPSHost, HTTPSPort: r.PrevHTTPSPort,
+		SOCKSHost: r.PrevSOCKSHost, SOCKSPort: r.PrevSOCKSPort,
+		IgnoreHosts: r.PrevIgnoreHosts, AutoConfigURL: live.AutoConfigURL,
+		KDE: maps.Clone(r.PrevKDE),
+	}
+	keep := func(key string) {
+		if value, ok := live.KDE[key]; ok {
+			if s.KDE == nil {
+				s.KDE = make(map[string]string)
+			}
+			s.KDE[key] = value
+		} else {
+			delete(s.KDE, key)
+		}
+	}
+	if !r.ownsEndpoint(net.JoinHostPort(live.HTTPHost, strconv.Itoa(live.HTTPPort))) {
+		s.HTTPHost, s.HTTPPort = live.HTTPHost, live.HTTPPort
+		keep("httpProxy")
+	}
+	if !r.ownsEndpoint(net.JoinHostPort(live.HTTPSHost, strconv.Itoa(live.HTTPSPort))) {
+		s.HTTPSHost, s.HTTPSPort = live.HTTPSHost, live.HTTPSPort
+		keep("httpsProxy")
+	}
+	if !r.ownsEndpoint(net.JoinHostPort(live.SOCKSHost, strconv.Itoa(live.SOCKSPort))) {
+		s.SOCKSHost, s.SOCKSPort = live.SOCKSHost, live.SOCKSPort
+		keep("socksProxy")
+	}
+	if !stringSlicesEqualCI(live.IgnoreHosts, r.Bypass) {
+		s.IgnoreHosts = live.IgnoreHosts
+		keep("NoProxyFor")
+	}
+	if live.KDE["ReversedException"] != "false" {
+		keep("ReversedException")
+	}
+	return s
+}
+
 func restoreOrClearProxyLocked(ctx context.Context, owner string) error {
 	live, err := activeOwnDriver.readState(ctx)
 	if err != nil {
@@ -472,10 +525,16 @@ func restoreOrClearProxyLocked(ctx context.Context, owner string) error {
 		return nil
 	}
 
-	recMatches := rec != nil && (owner == "" || rec.ownsEndpoint(owner))
+	recMatches := rec.ownsEndpoint(liveEndpoint) && (rec.Backend == "" || rec.Backend == live.Backend)
+	if rec != nil && !recMatches {
+		clearOwnershipIfMatchesLocked(owner, rec, live)
+		return nil
+	}
 	var restored linuxProxyState
 	restored.Backend = live.Backend
 	switch {
+	case recMatches && rec.HasSnapshot:
+		restored = rec.restoreSnapshot(live)
 	case recMatches && rec.PrevMode == "manual" && rec.PrevHTTPHost != "" && rec.PrevHTTPPort > 0 &&
 		net.JoinHostPort(rec.PrevHTTPHost, strconv.Itoa(rec.PrevHTTPPort)) != liveEndpoint:
 		restored.Mode = "manual"

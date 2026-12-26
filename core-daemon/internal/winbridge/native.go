@@ -34,6 +34,9 @@ type hookConfig struct {
 	TCP              [2]uint32
 	UDP              [2][udpSlots]uint32
 	UDPIdleMillis    uint32
+	BtrfsRootDelta   int16
+	BtrfsAnonDev     uint16
+	_                uint32
 }
 type executableID struct {
 	Inode         uint64

@@ -515,7 +515,7 @@ impl CoreClient {
                 child: None,
             });
         }
-        self.spawn_reader_thread(gen_id, reader, events_accepted.clone(), true);
+        self.spawn_reader_thread(gen_id, reader, events_accepted.clone(), true, None);
 
         let auth_res = self.send_raw_call::<AuthResponse>(
             rpc_method::AUTH,
@@ -682,6 +682,13 @@ impl CoreClient {
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
 
+        let (ready_tx, ready_rx) = if cfg!(target_os = "linux") {
+            cmd.env("HACBOX_STDIO_READY", "1");
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let mut child = cmd
             .spawn()
             .map_err(|e| CoreClientError::Transport(format!("failed to spawn hacbox-core: {e}")))?;
@@ -713,10 +720,12 @@ impl CoreClient {
             });
         }
 
-        self.spawn_reader_thread(gen_id, Box::new(stdout), events_accepted, false);
+        self.spawn_reader_thread(gen_id, Box::new(stdout), events_accepted, false, ready_tx);
         self.spawn_stderr_thread(stderr);
 
-        if let Err(err) = self.send_raw_call::<Value>(rpc_method::PING, json!({}), 5_000) {
+        if let Err(err) =
+            self.send_bound_call::<Value>(rpc_method::PING, json!({}), 5_000, None, ready_rx)
+        {
             self.disconnect_generation(gen_id, true, CoreClientError::Transport(err.to_string()));
             return Err(err);
         }
@@ -729,6 +738,7 @@ impl CoreClient {
         reader: Box<dyn io::Read + Send>,
         events_accepted: Arc<AtomicBool>,
         is_service: bool,
+        mut ready: Option<mpsc::Sender<()>>,
     ) {
         let client = Arc::clone(self);
         thread::spawn(move || {
@@ -747,6 +757,18 @@ impl CoreClient {
                             Ok(f) => f,
                             Err(_) => continue,
                         };
+                        // A legacy core answers the queued ping without announcing readiness.
+                        let announces_ready = !is_service
+                            && frame.id.is_none()
+                            && frame.method.as_deref() == Some("event/stdioReady");
+                        if (announces_ready || frame.id.is_some())
+                            && let Some(tx) = ready.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        if announces_ready {
+                            continue;
+                        }
                         if let Some(id) = frame.id {
                             let pending = {
                                 let mut st = client.state.lock().unwrap();
@@ -1012,7 +1034,7 @@ impl CoreClient {
         params: Value,
         timeout_ms: u64,
     ) -> CoreResult<T> {
-        self.send_bound_call(method, params, timeout_ms, None)
+        self.send_bound_call(method, params, timeout_ms, None, None)
     }
 
     // Check ownership and capture the writer under the same lock. A reconnect
@@ -1023,6 +1045,7 @@ impl CoreClient {
         params: Value,
         timeout_ms: u64,
         service: Option<u64>,
+        startup: Option<mpsc::Receiver<()>>,
     ) -> CoreResult<T> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
@@ -1065,6 +1088,21 @@ impl CoreClient {
             return Err(CoreClientError::Transport(combined));
         }
 
+        // Queue the ping immediately, but don't charge process startup to its
+        // response deadline. EOF is delivered through the pending call below.
+        if let Some(ready) = startup
+            && matches!(
+                ready.recv_timeout(Duration::from_millis(
+                    crate::methods::DEFAULT_RPC_TIMEOUT_MS
+                )),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        {
+            self.state.lock().unwrap().pending.remove(&id);
+            return Err(CoreClientError::Transport(
+                "Core startup timed out before stdio was ready".into(),
+            ));
+        }
         match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
             Ok(Ok(val)) => Ok(serde_json::from_value(val)?),
             Ok(Err(err)) => Err(err),
@@ -1218,11 +1256,24 @@ impl CoreClient {
             json!({}),
             default_timeout_ms(method),
             Some(generation),
+            None,
         )?;
         if self.ready_service_generation() != Some(generation) {
             return Err(CoreClientError::NotConnected);
         }
         decode_state_snapshot_envelope(raw)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn report_service_proxy(&self, generation: u64, epoch: i64, target: &str, active: bool) {
+        // A check belongs to one connection. Never reconnect just to report it.
+        let _ = self.send_bound_call::<Value>(
+            "core/reportSystemProxy",
+            json!({"controllerEpoch": epoch, "target": target, "active": active}),
+            2_500,
+            Some(generation),
+            None,
+        );
     }
 
     pub fn service_state(&self, generation: u64) -> CoreResult<StateSnapshot> {
@@ -1712,8 +1763,12 @@ impl CoreClient {
     /// core as the desktop user and follow the normal privilege handoff so a
     /// detached background core cannot take precedence over the new service.
     pub fn install_linux_service(&self) -> CoreResult<()> {
+        self.request_linux_service("--request-install-service")
+    }
+
+    fn request_linux_service(&self, action: &str) -> CoreResult<()> {
         let output = Command::new(&self.config.core_binary_path)
-            .arg("--request-install-service")
+            .arg(action)
             .arg("--data-dir")
             .arg(&self.config.data_dir)
             .arg("--ruleset-dir")
@@ -1728,8 +1783,14 @@ impl CoreClient {
         Ok(())
     }
 
-    pub fn privilege_uninstall(self: &Arc<Self>) -> CoreResult<PrivilegeStatus> {
-        self.call(rpc_method::PRIVILEGE_UNINSTALL, json!({}), None)
+    pub fn privilege_uninstall(self: &Arc<Self>) -> CoreResult<()> {
+        if self.config.platform == PlatformKind::Linux {
+            // The service stops during removal. Its RPC connection cannot
+            // carry the result, so wait for the independent desktop helper.
+            return self.request_linux_service("--request-uninstall-service");
+        }
+        self.call_raw(rpc_method::PRIVILEGE_UNINSTALL, json!({}), None)?;
+        Ok(())
     }
 
     pub fn backup_export(self: &Arc<Self>) -> CoreResult<String> {
@@ -1945,6 +2006,97 @@ mod tests {
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_stdio_handshake(behavior: &str) -> CoreResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("stdio-ready");
+        let core = dir.join("core");
+        // Read the queued ping first, as an old core would. Keep stdin open
+        // after the reply so the test can distinguish a timeout from EOF.
+        let script = format!(
+            r#"#!/bin/sh
+[ "$HACBOX_STDIO_READY" = 1 ] || exit 2
+read -r request || exit 3
+case "$request" in *ping*) ;; *) exit 4 ;; esac
+ready() {{ echo '{{"jsonrpc":"2.0","method":"event/stdioReady","params":{{}}}}'; }}
+pong() {{ echo '{{"jsonrpc":"2.0","id":1,"result":{{"pong":true}}}}'; }}
+{behavior}
+while read -r line; do :; done
+"#
+        );
+        std::fs::write(&core, script).unwrap();
+        std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let client = CoreClient::new(CoreClientConfig {
+            data_dir: dir.clone(),
+            ruleset_dir: dir.clone(),
+            core_binary_path: core,
+            platform: PlatformKind::Linux,
+            auto_reconnect: false,
+        });
+        let result = client.spawn_stdio_core();
+        assert!(client.state.lock().unwrap().pending.is_empty());
+        if result.is_err() {
+            assert!(client.state.lock().unwrap().transport.is_none());
+        }
+        client.disconnect_transport(true, CoreClientError::NotConnected);
+        std::fs::remove_dir_all(dir).unwrap();
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_cold_start_does_not_consume_ping_deadline() {
+        linux_stdio_handshake("sleep 5.3; ready; pong").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ready_is_not_pong_and_does_not_extend_ping_deadline() {
+        let start = std::time::Instant::now();
+        let result = linux_stdio_handshake("ready; ready");
+        assert!(matches!(result, Err(CoreClientError::Timeout { method }) if method == "ping"));
+        assert!(start.elapsed() < Duration::from_secs(15));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_legacy_pong_and_early_exit_do_not_wait_for_ready() {
+        let start = std::time::Instant::now();
+        linux_stdio_handshake("pong").unwrap();
+        assert!(linux_stdio_handshake("exit 1").is_err());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_service_removal_uses_desktop_helper_and_propagates_cancellation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("uninstall");
+        let helper = dir.join("test core");
+        let client = CoreClient::new(CoreClientConfig {
+            data_dir: dir.clone(),
+            ruleset_dir: dir.clone(),
+            core_binary_path: helper.clone(),
+            platform: PlatformKind::Linux,
+            auto_reconnect: false,
+        });
+        for (code, success) in [(1, false), (0, true)] {
+            let script = format!(
+                "#!/bin/sh
+[ \"$1\" = --request-uninstall-service ] || exit 2
+exit {code}
+"
+            );
+            std::fs::write(&helper, script).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(client.privilege_uninstall().is_ok(), success);
+            assert_eq!(client.state.lock().unwrap().privilege_changed, success);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

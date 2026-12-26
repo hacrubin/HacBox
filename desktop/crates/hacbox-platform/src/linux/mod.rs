@@ -127,9 +127,8 @@ impl PrivilegeUiHost for LinuxPrivilegeUiHost {
     }
 
     fn requires_user_session_sysproxy(&self) -> bool {
-        // Core daemon handles Linux gsettings/kwriteconfig directly (and drops credentials
-        // to the desktop user on wake/shutdown when running as root systemd service).
-        false
+        // A systemd service cannot write the user's GNOME or KDE session.
+        true
     }
 }
 

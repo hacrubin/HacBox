@@ -219,3 +219,81 @@ func TestLinuxRecoverStaleProxyClearsDeadOwnedAndDefersWhenStarting(t *testing.T
 		t.Fatalf("expected ownership record removed, got rec=%+v err=%v", rec, err)
 	}
 }
+
+func TestInactiveProxyFieldsSurviveSwitchAndRecovery(t *testing.T) {
+	for _, mode := range []string{"none", "auto"} {
+		t.Run(mode, func(t *testing.T) {
+			before := linuxProxyState{
+				Backend: "gnome", Mode: mode,
+				HTTPPort: 8080, HTTPSHost: "test.invalid", HTTPSPort: 8443,
+				SOCKSHost: "localhost", SOCKSPort: 1080, IgnoreHosts: []string{"example.org"},
+			}
+			state, _ := withMockLinuxSysProxy(t, before)
+			for _, port := range []int{2080, 2081} {
+				if err := Enable("127.0.0.1", port, []string{"localhost"}, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Enabling manual mode leaves the existing PAC URL untouched.
+			state.AutoConfigURL = "https://example.org/proxy.pac"
+			before.AutoConfigURL = state.AutoConfigURL
+			activeServer = ""
+			if err := RecoverStaleProxy(context.Background(), currentDataDir(), true); err != nil {
+				t.Fatal(err)
+			}
+			before.restoreManual = true
+			if !reflect.DeepEqual(*state, before) {
+				t.Fatalf("got %+v, want %+v", *state, before)
+			}
+		})
+	}
+}
+
+func TestKDEProxySnapshotPreservesMissingKeysAndLiveEdits(t *testing.T) {
+	state, _ := withMockLinuxSysProxy(t, linuxProxyState{
+		Backend: "kde6", Mode: "none",
+		KDE: map[string]string{"httpProxy": "http://localhost 8118", "ReversedException": "true", "httpsProxy": ""},
+	})
+	if err := Enable("127.0.0.1", 2080, []string{"localhost"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	state.SOCKSPort = 9999
+	state.IgnoreHosts = []string{"test.invalid"}
+	state.KDE = map[string]string{
+		"ProxyType": "1", "ReversedException": "false", "httpProxy": "http://127.0.0.1:2080",
+		"socksProxy": "socks://127.0.0.1:9999", "NoProxyFor": "test.invalid",
+	}
+	if err := Disable(""); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"httpProxy": "http://localhost 8118", "httpsProxy": "", "ReversedException": "true",
+		"socksProxy": "socks://127.0.0.1:9999", "NoProxyFor": "test.invalid",
+	}
+	if !state.restoreManual || !reflect.DeepEqual(state.KDE, want) {
+		t.Fatalf("restored KDE keys: %#v", state.KDE)
+	}
+}
+
+func TestProxySnapshotNeverRestoresOverAnotherOwner(t *testing.T) {
+	state, _ := withMockLinuxSysProxy(t, linuxProxyState{Backend: "gnome", Mode: "none"})
+	if err := Enable("127.0.0.1", 2080, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	state.HTTPPort = 9090
+	if err := Clear(""); err != nil || state.Mode != "manual" || state.HTTPPort != 9090 {
+		t.Fatalf("changed third-party proxy: %+v (%v)", state, err)
+	}
+}
+
+func TestLegacyRecordWithoutSnapshotDoesNotClearDormantKeys(t *testing.T) {
+	state, _ := withMockLinuxSysProxy(t, linuxProxyState{
+		Backend: "kde6", Mode: "manual", HTTPHost: "127.0.0.1", HTTPPort: 2080,
+	})
+	if err := saveOwnershipRecordFile(&OwnershipRecord{Backend: "kde6", Target: "127.0.0.1:2080", PrevMode: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Clear(""); err != nil || state.Mode != "none" || state.restoreManual {
+		t.Fatalf("unexpected legacy restore: %+v (%v)", state, err)
+	}
+}

@@ -14,8 +14,27 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/btf"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 )
+
+func TestBtrfsLayout(t *testing.T) {
+	root := &btf.Struct{Members: []btf.Member{{Name: "anon_dev", Offset: 8 * 24}}}
+	for _, tc := range []struct{ vfs, ptr, want int }{{48, 0, -48}, {0, 64, 64}} {
+		inode := &btf.Struct{Members: []btf.Member{
+			{Name: "vfs_inode", Offset: btf.Bits(tc.vfs * 8)},
+			{Name: "root", Offset: btf.Bits(tc.ptr * 8)},
+		}}
+		var cfg hookConfig
+		if err := cfg.setBtrfsLayout(inode, root); err != nil || int(cfg.BtrfsRootDelta) != tc.want || cfg.BtrfsAnonDev != 24 {
+			t.Fatalf("unexpected offsets: %d %d (%v)", cfg.BtrfsRootDelta, cfg.BtrfsAnonDev, err)
+		}
+	}
+	var cfg hookConfig
+	if cfg.setBtrfsLayout(&btf.Struct{}, root) == nil || cfg.BtrfsRootDelta != 0 {
+		t.Fatal("missing layout must not enable a guessed Btrfs offset")
+	}
+}
 
 func TestBridgeObject(t *testing.T) {
 	spec, err := loadBridge()
@@ -36,7 +55,7 @@ func TestBridgeObject(t *testing.T) {
 	if spec.Maps["executables"].KeySize != uint32(binary.Size(executableID{})) || spec.Maps["owners"].KeySize != uint32(binary.Size(processID{})) || spec.Maps["routes"].KeySize != uint32(binary.Size(routeKey{})) {
 		t.Fatal("key layout does not match eBPF object")
 	}
-	for name, size := range map[string]int{"config": 160, "executables": 4, "owners": 4, "routes": 40, "datagrams": 40} {
+	for name, size := range map[string]int{"config": binary.Size(hookConfig{}), "executables": 4, "owners": 4, "routes": 40, "datagrams": 40} {
 		if int(spec.Maps[name].ValueSize) != size {
 			t.Fatalf("%s: %d, want %d", name, spec.Maps[name].ValueSize, size)
 		}

@@ -22,7 +22,7 @@ struct bpf_sock_addr {
     struct bpf_sock *sk;
 };
 
-struct super_block { u32 s_dev; } CORE;
+struct super_block { u32 s_dev; unsigned long s_magic; } CORE;
 struct inode { unsigned long i_ino; struct super_block *i_sb; } CORE;
 struct qstr { const u8 *name; } CORE;
 struct dentry { struct qstr d_name; } CORE;
@@ -40,6 +40,7 @@ struct task_struct {
 static void *(*lookup)(void *, const void *) = (void *)1;
 static long (*update)(void *, const void *, const void *, u64) = (void *)2;
 static long (*remove_key)(void *, const void *) = (void *)3;
+static long (*read_kernel)(void *, u32, const void *) = (void *)113;
 static long (*read_name)(void *, u32, const void *) = (void *)115;
 static u64 (*now)(void) = (void *)5;
 static u32 (*random32)(void) = (void *)7;
@@ -58,6 +59,8 @@ struct settings {
     u64 netns;
     u32 self, uid, ready;
     u32 tcp[2], udp[2][SLOTS], udp_idle_ms;
+    short btrfs_root_delta;
+    u16 btrfs_anon_dev, pad[2];
 };
 struct executable { u64 ino; u32 dev, epoch; u8 name[64]; };
 struct identity { u64 birth, ino; u32 dev, epoch, pid, pad; };
@@ -118,6 +121,21 @@ INLINE u32 reserve(struct bpf_sock_addr *c, int v6) {
     return 0;
 }
 
+// Match stat(2) on Btrfs: separate subvolumes share s_dev and may reuse
+// inode numbers. The offsets come from the running kernel or module BTF.
+INLINE u32 executable_dev(struct inode *ino, struct settings *cfg) {
+    struct super_block *sb = ino->i_sb;
+    if (sb->s_magic != 0x9123683eUL) return sb->s_dev;
+
+    const u8 *root = 0;
+    u32 dev = 0;
+    if (!cfg->btrfs_root_delta ||
+        read_kernel(&root, sizeof(root), (const u8 *)ino + cfg->btrfs_root_delta) ||
+        !root || read_kernel(&dev, sizeof(dev), root + cfg->btrfs_anon_dev))
+        return 0;
+    return dev;
+}
+
 INLINE int redirect(struct bpf_sock_addr *c, int v6, int connect) {
     u32 zero = 0, pid = pid_tgid() >> 32;
     struct settings *cfg = lookup(&config, &zero);
@@ -134,8 +152,9 @@ INLINE int redirect(struct bpf_sock_addr *c, int v6, int connect) {
     struct inode *ino = file->f_inode;
     struct identity id = {
         t->group_leader->start_boottime / 10000000, ino->i_ino,
-        ino->i_sb->s_dev, cfg->ready, pid, 0
+        executable_dev(ino, cfg), cfg->ready, pid, 0
     };
+    if (!id.dev) return 1;
     u32 *owner = lookup(&owners, &id);
     if (!owner && t->group_leader->thread_pid->level) {
         id.pid = 0;
