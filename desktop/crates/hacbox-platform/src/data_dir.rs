@@ -1096,6 +1096,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn migrate_confirms_unreadable_tailscale_and_classifies_source_read_denied() {
+        use std::os::windows::fs::OpenOptionsExt;
         use std::process::Command;
 
         struct DenyAclGuard(PathBuf);
@@ -1108,26 +1109,45 @@ mod tests {
             }
         }
 
+        // Always verify PermissionDenied classification directly, independent of runner elevation.
+        let denied_io = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(matches!(
+            source_error(TS_PATH, denied_io()),
+            PlatformError::DataDir(DataDirError::TailscaleConfirmation(
+                TailscaleChoice::SignInAgain
+            ))
+        ));
+        assert!(matches!(
+            source_error("runtime/tailscale/tailscaled.state", denied_io()),
+            PlatformError::DataDir(DataDirError::TailscaleConfirmation(
+                TailscaleChoice::SignInAgain
+            ))
+        ));
+        assert!(matches!(
+            source_error("rulesets/locked", denied_io()),
+            PlatformError::DataDir(DataDirError::MigrationSourceReadDenied(ref p))
+                if p == "rulesets/locked"
+        ));
+        assert!(matches!(
+            target_error(denied_io()),
+            PlatformError::DataDir(DataDirError::TargetNotWritable)
+        ));
+
         let base = unique_tmp_dir("win-tailscale-acl");
         let src = base.join("src");
         let dst = base.join("dst");
         let ts_dir = src.join("runtime").join("tailscale");
+        let ts_state = ts_dir.join("tailscaled.state");
         fs::create_dir_all(&ts_dir).unwrap();
         fs::write(src.join("hacbox-state.json"), b"{\"ok\":true}").unwrap();
-        fs::write(ts_dir.join("tailscaled.state"), b"secret").unwrap();
+        fs::write(&ts_state, b"secret").unwrap();
 
-        let _ts_guard = DenyAclGuard(ts_dir.clone());
-        let deny = Command::new("icacls")
-            .arg(&ts_dir)
-            .args(["/deny", "*S-1-1-0:(F)"])
-            .status()
-            .expect("icacls must run");
-        assert!(deny.success(), "icacls /deny failed");
-        assert!(
-            fs::read_dir(&ts_dir).is_err(),
-            "test setup must deny read access to runtime/tailscale"
-        );
-
+        // Kernel share_mode(0) locks cannot be bypassed even by elevated Windows CI runners.
+        let locked_ts = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&ts_state)
+            .unwrap();
         assert!(matches!(
             migrate_data_dir_contents(&src, &dst, None),
             Err(PlatformError::DataDir(DataDirError::TailscaleConfirmation(
@@ -1140,31 +1160,81 @@ mod tests {
         assert_eq!(copied, 1);
         assert!(dst.join("hacbox-state.json").is_file());
         assert!(!dst.join("runtime").join("tailscale").exists());
+        drop(locked_ts);
 
-        // A non-skippable unreadable source directory must surface MigrationSourceReadDenied
+        // A non-skippable unreadable source file must surface MigrationSourceReadDenied
         // rather than misreporting TargetNotWritable.
-        let dst2 = base.join("dst2");
-        let locked_dir = src.join("rulesets").join("locked");
-        fs::create_dir_all(&locked_dir).unwrap();
-        let _locked_guard = DenyAclGuard(locked_dir.clone());
-        let deny2 = Command::new("icacls")
-            .arg(&locked_dir)
-            .args(["/deny", "*S-1-1-0:(F)"])
-            .status()
-            .expect("icacls must run");
-        assert!(deny2.success());
+        let dst_locked_file = base.join("dst-locked-file");
+        let locked_ruleset = src.join("rulesets").join("locked.srs");
+        fs::create_dir_all(locked_ruleset.parent().unwrap()).unwrap();
+        fs::write(&locked_ruleset, b"ruleset").unwrap();
+        let locked_rs = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_ruleset)
+            .unwrap();
         let err =
-            migrate_data_dir_contents(&src, &dst2, Some(TailscaleChoice::SignInAgain)).unwrap_err();
+            migrate_data_dir_contents(&src, &dst_locked_file, Some(TailscaleChoice::SignInAgain))
+                .unwrap_err();
         assert!(
             matches!(
                 err,
                 PlatformError::DataDir(DataDirError::MigrationSourceReadDenied(ref p))
-                    if p == "rulesets/locked"
+                    if p == "rulesets/locked.srs"
             ),
-            "expected MigrationSourceReadDenied(rulesets/locked), got {err:?}"
+            "expected MigrationSourceReadDenied(rulesets/locked.srs), got {err:?}"
         );
+        drop(locked_rs);
+        fs::remove_file(&locked_ruleset).unwrap();
 
-        drop(_locked_guard);
+        // When the host enforces NTFS directory deny ACLs (standard non-elevated Windows sessions),
+        // also exercise live directory-level PermissionDenied on both Tailscale and rulesets.
+        let _ts_guard = DenyAclGuard(ts_dir.clone());
+        let deny = Command::new("icacls")
+            .arg(&ts_dir)
+            .args(["/deny", "*S-1-1-0:(F)"])
+            .status()
+            .expect("icacls must run");
+        if deny.success() && fs::read_dir(&ts_dir).is_err() {
+            let dst_acl = base.join("dst-acl");
+            assert!(matches!(
+                migrate_data_dir_contents(&src, &dst_acl, None),
+                Err(PlatformError::DataDir(DataDirError::TailscaleConfirmation(
+                    TailscaleChoice::SignInAgain
+                )))
+            ));
+            assert!(!dst_acl.join("hacbox-state.json").exists());
+            let copied =
+                migrate_data_dir_contents(&src, &dst_acl, Some(TailscaleChoice::SignInAgain))
+                    .unwrap();
+            assert_eq!(copied, 1);
+            assert!(dst_acl.join("hacbox-state.json").is_file());
+            assert!(!dst_acl.join("runtime").join("tailscale").exists());
+
+            let dst2 = base.join("dst2");
+            let locked_dir = src.join("rulesets").join("locked");
+            fs::create_dir_all(&locked_dir).unwrap();
+            let _locked_guard = DenyAclGuard(locked_dir.clone());
+            let deny2 = Command::new("icacls")
+                .arg(&locked_dir)
+                .args(["/deny", "*S-1-1-0:(F)"])
+                .status()
+                .expect("icacls must run");
+            if deny2.success() && fs::read_dir(&locked_dir).is_err() {
+                let err =
+                    migrate_data_dir_contents(&src, &dst2, Some(TailscaleChoice::SignInAgain))
+                        .unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        PlatformError::DataDir(DataDirError::MigrationSourceReadDenied(ref p))
+                            if p == "rulesets/locked"
+                    ),
+                    "expected MigrationSourceReadDenied(rulesets/locked), got {err:?}"
+                );
+            }
+        }
+
         drop(_ts_guard);
         let _ = fs::remove_dir_all(&base);
     }
