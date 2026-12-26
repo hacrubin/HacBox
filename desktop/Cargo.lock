@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "hacbox-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "hacbox-core-client",
  "hacbox-platform",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "hacbox-desktop"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "hacbox-core-client",
  "hacbox-linux-runtime",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "hacbox-ui"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "hacbox-platform",
  "image",

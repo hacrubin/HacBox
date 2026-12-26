@@ -96,6 +96,24 @@ export const WINBRIDGE_RUNNING = [
 
 export const RELEASES = [
   {
+    version: 'v0.3.2',
+    badgeZh: 'Android / Windows / Linux',
+    badgeEn: 'Android, Windows & Linux',
+    platform: 'all',
+    titleZh: '正式推出 Linux 原生桌面端、修复数据目录迁移及已知问题',
+    titleEn: 'Native Linux Desktop Launch, Data Directory Migration Fixes & Stability Improvements',
+    notesZh: [
+      '<strong>正式推出 Linux 原生桌面端</strong>：同样采用纯 Rust 原生框架 Rune 开发，提供 AppImage、DEB 与便携压缩包，支持系统代理、TUN 与透明代理模式，并完成 Ubuntu（GNOME）与 Fedora（KDE）桌面环境适配。',
+      '<strong>修复桌面端自定义数据目录迁移问题</strong>：修复开启系统服务后切换数据目录误报无写入权限的问题，并在涉及 Tailscale 登录状态迁移或冲突时给出更清晰的提示，避免切换失败导致断网。',
+      '<strong>其他优化与修复</strong>：修复了一些已知问题，提升整体稳定性。'
+    ],
+    notesEn: [
+      '<strong>Native Linux Desktop Release</strong>: Built natively in Rust with Rune, shipping AppImage, DEB, and portable tar.gz packages with System Proxy, TUN, and transparent proxy support across Ubuntu (GNOME) and Fedora (KDE).',
+      '<strong>Fixed Custom Data Directory Migration</strong>: Resolved false write-permission errors when switching data directories with the system service enabled, with clearer guidance for Tailscale state migration and conflicts to prevent network disruption on failure.',
+      '<strong>General Fixes</strong>: Fixed several known issues and improved overall stability.'
+    ]
+  },
+  {
     version: 'v0.3.1',
     badgeZh: 'Android / Windows',
     badgeEn: 'Android & Windows',
