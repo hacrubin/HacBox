@@ -11,6 +11,13 @@ use thiserror::Error;
 use crate::target::PlatformKind;
 use crate::traits::{PlatformError, PlatformResult};
 
+/// These choices apply only to the directory pair the user confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailscaleChoice {
+    SignInAgain,
+    KeepDestination,
+}
+
 /// Typed validation errors for custom data directory configuration so the UI
 /// can render clear, localized messages instead of raw English fallback strings.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -33,6 +40,12 @@ pub enum DataDirError {
     TargetIsFile,
     #[error("migration target cannot be nested inside or contain the current data directory")]
     OverlapsCurrentDir,
+    #[error("target data directory is not writable")]
+    TargetNotWritable,
+    #[error("cannot read source data directory entry: {0}")]
+    MigrationSourceReadDenied(String),
+    #[error("Tailscale identity requires confirmation: {0:?}")]
+    TailscaleConfirmation(TailscaleChoice),
 }
 
 /// Filename stored inside the OS default config directory pointing to an optional custom data dir.
@@ -320,7 +333,12 @@ pub fn validate_custom_data_dir(
     }
 
     let existed_before = candidate.exists();
-    fs::create_dir_all(&candidate)?;
+    if let Err(err) = fs::create_dir_all(&candidate) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(DataDirError::TargetNotWritable.into());
+        }
+        return Err(PlatformError::Io(err));
+    }
     let cleanup_if_created = || {
         if !existed_before {
             let _ = fs::remove_dir(&candidate);
@@ -349,6 +367,9 @@ pub fn validate_custom_data_dir(
     let _ = fs::remove_file(&probe);
     if let Err(err) = write_res {
         cleanup_if_created();
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(DataDirError::TargetNotWritable.into());
+        }
         return Err(PlatformError::Io(err));
     }
 
@@ -368,10 +389,104 @@ fn is_local_data_entry(name: &str) -> bool {
             | "sysproxy-ownership.json"
             | "renderer-gpu-probe"
             | "hacbox-core.sock"
+            | "tmp"
     ) || lower.ends_with(".sock")
         || lower.ends_with(".lock")
         || lower.ends_with(".tmp")
         || lower.starts_with(".hacbox-write-probe")
+}
+
+/// Leftover Chromium / Electron profile caches from v0.2.x that Rune never uses.
+fn is_legacy_electron_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "blob_storage"
+            | "cache"
+            | "code cache"
+            | "crashpad"
+            | "dawngraphitecache"
+            | "dawnwebgpucache"
+            | "dictionaries"
+            | "dips"
+            | "dips-shm"
+            | "dips-wal"
+            | "gpucache"
+            | "local state"
+            | "local storage"
+            | "network"
+            | "preferences"
+            | "session storage"
+            | "shared dictionary"
+            | "sharedstorage"
+            | "sharedstorage-wal"
+            | "transportsecurity"
+            | "visited links"
+    )
+}
+
+fn is_access_or_lock_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33)))
+}
+
+fn source_error(path: &str, err: std::io::Error) -> PlatformError {
+    if is_access_or_lock_error(&err) {
+        if path == TS_PATH || path.starts_with("runtime/tailscale/") {
+            return DataDirError::TailscaleConfirmation(TailscaleChoice::SignInAgain).into();
+        }
+        return DataDirError::MigrationSourceReadDenied(path.to_owned()).into();
+    }
+    err.into()
+}
+
+fn target_error(err: std::io::Error) -> PlatformError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        DataDirError::TargetNotWritable.into()
+    } else {
+        err.into()
+    }
+}
+
+const TS_PATH: &str = "runtime/tailscale";
+
+/// Check before stopping the core. Never merge two devices' state or switch
+/// identities based only on whether the desktop process could open a folder.
+pub fn check_tailscale_migration(
+    src: &Path,
+    dst: &Path,
+    choice: Option<TailscaleChoice>,
+) -> PlatformResult<bool> {
+    let occupied = match fs::read_dir(dst.join(TS_PATH)) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if is_access_or_lock_error(&e) => true,
+        Err(e) => return Err(target_error(e)),
+    };
+    if occupied {
+        if choice != Some(TailscaleChoice::KeepDestination) {
+            return Err(
+                DataDirError::TailscaleConfirmation(TailscaleChoice::KeepDestination).into(),
+            );
+        }
+        return Ok(false);
+    }
+    if choice != Some(TailscaleChoice::SignInAgain) {
+        match fs::symlink_metadata(src.join(TS_PATH)) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(
+                    DataDirError::TailscaleConfirmation(TailscaleChoice::SignInAgain).into(),
+                );
+            }
+            Ok(_) => {
+                fs::read_dir(src.join(TS_PATH)).map_err(|e| source_error(TS_PATH, e))?;
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(source_error(TS_PATH, e)),
+        }
+    }
+    Ok(false)
 }
 
 /// Transient runtime/cache/journal files that must never be copied across data directories.
@@ -390,64 +505,160 @@ fn is_transient_entry(name: &str) -> bool {
         || lower.starts_with(".runtime-")
 }
 
-/// Non-destructively copies persistent state and assets (`hacbox-state.json`, `hacbox-traffic.json`,
-/// `rulesets/`, `runtime/`, `updates/`, `app-icons/`, etc.) from `src` to `dst`, skipping transient
-/// lock/socket/endpoint/journal/cache files, agent credentials and history. Returns the number of files copied.
-pub fn migrate_data_dir_contents(src: &Path, dst: &Path) -> PlatformResult<usize> {
-    if !src.exists() {
-        fs::create_dir_all(dst)?;
-        return Ok(0);
-    }
+/// Copy persistent data while leaving the original directory intact. Session
+/// files, agent credentials and history stay local to the source.
+pub fn migrate_data_dir_contents(
+    src: &Path,
+    dst: &Path,
+    choice: Option<TailscaleChoice>,
+) -> PlatformResult<usize> {
     if paths_equal(src, dst) {
         return Ok(0);
     }
     if path_is_within(dst, src) || path_is_within(src, dst) {
         return Err(DataDirError::OverlapsCurrentDir.into());
     }
-    fs::create_dir_all(dst)?;
+    let entries = fs::read_dir(src).map_err(|e| source_error(".", e))?;
+    fs::create_dir_all(dst).map_err(target_error)?;
     if path_is_within(dst, src) || path_is_within(src, dst) {
         return Err(DataDirError::OverlapsCurrentDir.into());
     }
-    copy_dir_filtered(src, dst, true)
+    if !check_tailscale_migration(src, dst, choice)? {
+        return copy_dir_filtered(entries, dst, "");
+    }
+
+    // Stage the identity before touching existing configuration. A locked file
+    // may still require confirmation even when the directory itself is readable.
+    let ts = fs::read_dir(src.join(TS_PATH)).map_err(|e| source_error(TS_PATH, e))?;
+    fs::create_dir_all(dst.join("runtime")).map_err(target_error)?;
+    let target = dst.join(TS_PATH);
+    let staging = dst.join("runtime").join(migration_temp_name());
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&staging).map_err(target_error)?;
+    let result = (|| {
+        let n = copy_dir_filtered(ts, &staging, TS_PATH)?;
+        let copied = copy_dir_filtered(entries, dst, "")?;
+        // Windows cannot rename a directory over an empty directory left by
+        // an earlier migration. remove_dir never removes a populated folder.
+        if let Err(err) = fs::remove_dir(&target)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(target_error(err));
+        }
+        fs::rename(&staging, &target).map_err(target_error)?;
+        Ok(copied + n)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path, is_root: bool) -> PlatformResult<usize> {
+fn migration_temp_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        ".runtime-migrate-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A failed read, write or rename must leave an existing destination intact.
+#[cfg(test)]
+fn copy_file_atomic(src: &mut fs::File, dst: &Path) -> PlatformResult<()> {
+    copy_file_atomic_with_sync(src, dst, true)
+}
+
+fn copy_file_atomic_with_sync(
+    src: &mut fs::File,
+    dst: &Path,
+    durable_sync: bool,
+) -> PlatformResult<()> {
+    let tmp = dst.with_file_name(migration_temp_name());
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(src.metadata()?.permissions().mode() & 0o777);
+    }
+    let mut file = options.open(&tmp).map_err(target_error)?;
+    let result = (|| {
+        std::io::copy(src, &mut file)?;
+        if durable_sync {
+            file.sync_all()?;
+        }
+        drop(file);
+        fs::rename(&tmp, dst).map_err(target_error)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Rebuildable icon and dashboard asset caches still use atomic temp+rename,
+/// but skip per-file fsync to avoid hundreds of barrier flushes on HDD/USB.
+fn needs_durable_sync(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    !(lower.starts_with("app-icons/") || lower.starts_with("runtime/sb-dashboard/"))
+}
+
+fn copy_dir_filtered(entries: fs::ReadDir, dst: &Path, rel_prefix: &str) -> PlatformResult<usize> {
     let mut copied = 0usize;
-    for entry_res in fs::read_dir(src)? {
-        let entry = entry_res?;
+    for entry in entries {
+        let entry = entry.map_err(|e| source_error(rel_prefix, e))?;
         let file_name = entry.file_name();
-        let name_str = file_name.to_string_lossy();
-        if (is_root && is_local_data_entry(&name_str))
-            || is_transient_entry(&name_str)
-            || name_str.eq_ignore_ascii_case("agent-remote-secrets.json")
-            || name_str.eq_ignore_ascii_case("agent-audit.jsonl")
-            || name_str.starts_with(".agent-")
+        let name = file_name.to_string_lossy();
+        if (rel_prefix.is_empty()
+            && (is_local_data_entry(&name) || is_legacy_electron_entry(&name)))
+            || is_transient_entry(&name)
+            || name.eq_ignore_ascii_case("agent-remote-secrets.json")
+            || name.eq_ignore_ascii_case("agent-audit.jsonl")
+            || name.starts_with(".agent-")
         {
+            continue;
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if rel == TS_PATH || (cfg!(windows) && rel.eq_ignore_ascii_case(TS_PATH)) {
             continue;
         }
         let src_path = entry.path();
         let dst_path = dst.join(&file_name);
-        let ft = entry.file_type()?;
+        let optional = rel.eq_ignore_ascii_case("runtime/taildrop")
+            || rel.to_ascii_lowercase().starts_with("runtime/taildrop/")
+            || name.to_ascii_lowercase().ends_with(".log");
+        let ft = entry.file_type().map_err(|e| source_error(&rel, e))?;
         if ft.is_symlink() {
             continue;
         }
         if ft.is_dir() {
-            fs::create_dir_all(&dst_path)?;
-            copied += copy_dir_filtered(&src_path, &dst_path, false)?;
+            let children = match fs::read_dir(&src_path) {
+                Ok(entries) => entries,
+                Err(err) if optional && is_access_or_lock_error(&err) => continue,
+                Err(err) => return Err(source_error(&rel, err)),
+            };
+            fs::create_dir_all(&dst_path).map_err(target_error)?;
+            copied += copy_dir_filtered(children, &dst_path, &rel)?;
         } else if ft.is_file() {
-            match fs::copy(&src_path, &dst_path) {
-                Ok(_) => copied += 1,
-                Err(err)
-                    if name_str.to_ascii_lowercase().ends_with(".log")
-                        && (err.kind() == std::io::ErrorKind::PermissionDenied
-                            || err.raw_os_error() == Some(32)
-                            || err.raw_os_error() == Some(33)) =>
-                {
-                    // Skip actively locked rotating log files rather than aborting state migration.
-                    continue;
-                }
-                Err(err) => return Err(PlatformError::Io(err)),
-            }
+            let mut src_file = match fs::File::open(&src_path) {
+                Ok(file) => file,
+                Err(err) if optional && is_access_or_lock_error(&err) => continue,
+                Err(err) => return Err(source_error(&rel, err)),
+            };
+            copy_file_atomic_with_sync(&mut src_file, &dst_path, needs_durable_sync(&rel))?;
+            copied += 1;
         }
     }
     Ok(copied)
@@ -587,7 +798,7 @@ mod tests {
             fs::write(path, b"private").unwrap();
         }
         fs::write(src.join("logs/application.log"), b"public").unwrap();
-        assert_eq!(migrate_data_dir_contents(&src, &dst).unwrap(), 1);
+        assert_eq!(migrate_data_dir_contents(&src, &dst, None).unwrap(), 1);
         assert!(dst.join("logs/application.log").is_file());
         assert!(!dst.join("agent-snapshots").exists());
         for name in private {
@@ -610,7 +821,7 @@ mod tests {
         fs::write(src.join("data-dir.json"), r#"{"dataDir":"x"}"#).unwrap();
         fs::write(src.join("renderer-gpu-probe"), b"1").unwrap();
 
-        let count = migrate_data_dir_contents(&src, &dst).unwrap();
+        let count = migrate_data_dir_contents(&src, &dst, None).unwrap();
         assert_eq!(count, 2);
         assert!(dst.join("hacbox-state.json").is_file());
         assert!(dst.join("rulesets").join("cn.srs").is_file());
@@ -699,7 +910,7 @@ mod tests {
             b"snap",
         )
         .unwrap();
-        let copied = migrate_data_dir_contents(&current, &dst).unwrap();
+        let copied = migrate_data_dir_contents(&current, &dst, None).unwrap();
         assert_eq!(copied, 2);
         assert!(dst.join("hacbox-state.json").is_file());
         assert!(dst.join("rulesets").join("cn.srs").is_file());
@@ -713,6 +924,248 @@ mod tests {
         assert!(!dst.join("rulesets").join("cn.srs.123.bak").exists());
         assert!(!dst.join("rulesets").join(".runtime-abc").exists());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrating_into_existing_identity_requires_the_matching_choice() {
+        let base = unique_tmp_dir("identity");
+        let src = base.join("source");
+        let dst = base.join("target");
+        for (root, id) in [(&src, "current"), (&dst, "previous")] {
+            fs::create_dir_all(root.join(TS_PATH)).unwrap();
+            fs::write(root.join(TS_PATH).join("tailscaled.state"), id).unwrap();
+            fs::write(root.join("hacbox-state.json"), id).unwrap();
+        }
+        for choice in [None, Some(TailscaleChoice::SignInAgain)] {
+            assert!(matches!(
+                migrate_data_dir_contents(&src, &dst, choice),
+                Err(PlatformError::DataDir(DataDirError::TailscaleConfirmation(
+                    TailscaleChoice::KeepDestination
+                )))
+            ));
+            assert_eq!(
+                fs::read(dst.join("hacbox-state.json")).unwrap(),
+                b"previous"
+            );
+        }
+        migrate_data_dir_contents(&src, &dst, Some(TailscaleChoice::KeepDestination)).unwrap();
+        assert_eq!(fs::read(dst.join("hacbox-state.json")).unwrap(), b"current");
+        assert_eq!(
+            fs::read(dst.join(TS_PATH).join("tailscaled.state")).unwrap(),
+            b"previous"
+        );
+        assert_eq!(
+            fs::read(src.join(TS_PATH).join("tailscaled.state")).unwrap(),
+            b"current"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_read_preserves_previous_file_and_allows_retry() {
+        let base = unique_tmp_dir("retry");
+        let dst = base.join("hacbox-state.json");
+        let src = base.join("source");
+        fs::write(&dst, b"previous").unwrap();
+        let mut write_only = fs::File::create(&src).unwrap();
+        write_only.write_all(b"current").unwrap();
+        assert!(copy_file_atomic(&mut write_only, &dst).is_err());
+        drop(write_only);
+        assert_eq!(fs::read(&dst).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        copy_file_atomic(&mut fs::File::open(src).unwrap(), &dst).unwrap();
+        assert_eq!(fs::read(dst).unwrap(), b"current");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn missing_source_is_not_a_successful_empty_migration() {
+        let base = unique_tmp_dir("missing-root");
+        let dst = base.join("target");
+        assert!(migrate_data_dir_contents(&base.join("missing"), &dst, None).is_err());
+        assert!(!dst.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrated_private_files_remain_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = unique_tmp_dir("private");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(src.join(TS_PATH)).unwrap();
+        let paths = ["hacbox-state.json", "runtime/tailscale/tailscaled.state"];
+        for path in paths {
+            fs::write(src.join(path), b"private").unwrap();
+            fs::set_permissions(src.join(path), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        migrate_data_dir_contents(&src, &dst, None).unwrap();
+        for path in paths {
+            assert_eq!(
+                fs::metadata(dst.join(path)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            fs::metadata(dst.join(TS_PATH))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_identity_file_does_not_publish_a_partial_directory() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = unique_tmp_dir("locked-state");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(src.join(TS_PATH)).unwrap();
+        fs::create_dir_all(dst.join(TS_PATH)).unwrap();
+        fs::write(src.join("hacbox-state.json"), b"current").unwrap();
+        fs::write(dst.join("hacbox-state.json"), b"backup").unwrap();
+        let state = src.join(TS_PATH).join("tailscaled.state");
+        fs::write(&state, b"identity").unwrap();
+        fs::write(src.join(TS_PATH).join("other"), b"other").unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(state)
+            .unwrap();
+        assert!(matches!(
+            migrate_data_dir_contents(&src, &dst, None),
+            Err(PlatformError::DataDir(DataDirError::TailscaleConfirmation(
+                TailscaleChoice::SignInAgain
+            )))
+        ));
+        assert_eq!(fs::read_dir(dst.join(TS_PATH)).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(dst.join("runtime")).unwrap().count(), 1);
+        assert_eq!(fs::read(dst.join("hacbox-state.json")).unwrap(), b"backup");
+        drop(locked);
+        assert_eq!(migrate_data_dir_contents(&src, &dst, None).unwrap(), 3);
+        assert_eq!(fs::read(dst.join("hacbox-state.json")).unwrap(), b"current");
+        assert_eq!(
+            fs::read(dst.join(TS_PATH).join("tailscaled.state")).unwrap(),
+            b"identity"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn migrate_skips_legacy_electron_caches_and_preserves_readable_tailscale() {
+        let base = unique_tmp_dir("legacy-electron");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(src.join("Cache/Cache_Data")).unwrap();
+        fs::create_dir_all(src.join("Code Cache/js")).unwrap();
+        fs::create_dir_all(src.join("GPUCache")).unwrap();
+        fs::create_dir_all(src.join("Network")).unwrap();
+        fs::create_dir_all(src.join("tmp")).unwrap();
+        fs::create_dir_all(src.join("runtime/tailscale")).unwrap();
+        fs::write(src.join("Cache/Cache_Data/data_0"), b"junk").unwrap();
+        fs::write(src.join("Code Cache/js/idx"), b"junk").unwrap();
+        fs::write(src.join("GPUCache/index"), b"junk").unwrap();
+        fs::write(src.join("Network/Cookies"), b"junk").unwrap();
+        fs::write(src.join("tmp/stage.bin"), b"junk").unwrap();
+        fs::write(src.join("Preferences"), b"{}").unwrap();
+        fs::write(src.join("DIPS"), b"db").unwrap();
+        fs::write(src.join("hacbox-state.json"), b"{}").unwrap();
+        fs::write(src.join("runtime/tailscale/tailscaled.state"), b"ts").unwrap();
+
+        let copied = migrate_data_dir_contents(&src, &dst, None).unwrap();
+        assert_eq!(copied, 2);
+        assert!(dst.join("hacbox-state.json").is_file());
+        assert!(dst.join("runtime/tailscale/tailscaled.state").is_file());
+        assert!(!dst.join("Cache").exists());
+        assert!(!dst.join("Code Cache").exists());
+        assert!(!dst.join("GPUCache").exists());
+        assert!(!dst.join("Network").exists());
+        assert!(!dst.join("tmp").exists());
+        assert!(!dst.join("Preferences").exists());
+        assert!(!dst.join("DIPS").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn migrate_confirms_unreadable_tailscale_and_classifies_source_read_denied() {
+        use std::process::Command;
+
+        struct DenyAclGuard(PathBuf);
+        impl Drop for DenyAclGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("icacls")
+                    .arg(&self.0)
+                    .args(["/remove:d", "*S-1-1-0"])
+                    .output();
+            }
+        }
+
+        let base = unique_tmp_dir("win-tailscale-acl");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let ts_dir = src.join("runtime").join("tailscale");
+        fs::create_dir_all(&ts_dir).unwrap();
+        fs::write(src.join("hacbox-state.json"), b"{\"ok\":true}").unwrap();
+        fs::write(ts_dir.join("tailscaled.state"), b"secret").unwrap();
+
+        let _ts_guard = DenyAclGuard(ts_dir.clone());
+        let deny = Command::new("icacls")
+            .arg(&ts_dir)
+            .args(["/deny", "*S-1-1-0:(F)"])
+            .status()
+            .expect("icacls must run");
+        assert!(deny.success(), "icacls /deny failed");
+        assert!(
+            fs::read_dir(&ts_dir).is_err(),
+            "test setup must deny read access to runtime/tailscale"
+        );
+
+        assert!(matches!(
+            migrate_data_dir_contents(&src, &dst, None),
+            Err(PlatformError::DataDir(DataDirError::TailscaleConfirmation(
+                TailscaleChoice::SignInAgain
+            )))
+        ));
+        assert!(!dst.join("hacbox-state.json").exists());
+        let copied =
+            migrate_data_dir_contents(&src, &dst, Some(TailscaleChoice::SignInAgain)).unwrap();
+        assert_eq!(copied, 1);
+        assert!(dst.join("hacbox-state.json").is_file());
+        assert!(!dst.join("runtime").join("tailscale").exists());
+
+        // A non-skippable unreadable source directory must surface MigrationSourceReadDenied
+        // rather than misreporting TargetNotWritable.
+        let dst2 = base.join("dst2");
+        let locked_dir = src.join("rulesets").join("locked");
+        fs::create_dir_all(&locked_dir).unwrap();
+        let _locked_guard = DenyAclGuard(locked_dir.clone());
+        let deny2 = Command::new("icacls")
+            .arg(&locked_dir)
+            .args(["/deny", "*S-1-1-0:(F)"])
+            .status()
+            .expect("icacls must run");
+        assert!(deny2.success());
+        let err =
+            migrate_data_dir_contents(&src, &dst2, Some(TailscaleChoice::SignInAgain)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PlatformError::DataDir(DataDirError::MigrationSourceReadDenied(ref p))
+                    if p == "rulesets/locked"
+            ),
+            "expected MigrationSourceReadDenied(rulesets/locked), got {err:?}"
+        );
+
+        drop(_locked_guard);
+        drop(_ts_guard);
         let _ = fs::remove_dir_all(&base);
     }
 }

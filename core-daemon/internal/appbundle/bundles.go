@@ -3,15 +3,14 @@ package appbundle
 import (
 	"os"
 	"os/exec"
-	"os/user"
 	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 )
 
 type bundleSpec struct {
@@ -291,48 +290,9 @@ var catalog = []bundleSpec{
 	},
 }
 
-// ResolveUserHome derives the real logged-in user home directory from dataDir
-// (%APPDATA%\HacBox on Windows or ~/.config/HacBox on Linux) so elevated system
-// services still find the desktop user's apps, .gitconfig, .npmrc, and .gemini dirs.
+// ResolveUserHome uses the interactive user's profile even in the system service.
 func ResolveUserHome(dataDir string) string {
-	if runtime.GOOS == "windows" && dataDir != "" {
-		// dataDir is typically C:\Users\<user>\AppData\Roaming\HacBox
-		clean := filepath.Clean(dataDir)
-		lower := strings.ToLower(clean)
-		if idx := strings.Index(lower, `\appdata\roaming`); idx > 0 {
-			candidate := clean[:idx]
-			if st, err := os.Stat(candidate); err == nil && st.IsDir() {
-				return candidate
-			}
-		}
-	}
-	if runtime.GOOS == "linux" {
-		if dataDir != "" {
-			clean := filepath.Clean(dataDir)
-			if idx := strings.Index(clean, "/.config/"); idx > 0 {
-				candidate := clean[:idx]
-				if st, err := os.Stat(candidate); err == nil && st.IsDir() {
-					return candidate
-				}
-			}
-			if filepath.Base(clean) == ".hacbox" {
-				candidate := filepath.Dir(clean)
-				if st, err := os.Stat(candidate); err == nil && st.IsDir() {
-					return candidate
-				}
-			}
-		}
-		for _, envName := range []string{"PKEXEC_UID", "SUDO_UID"} {
-			if raw := strings.TrimSpace(os.Getenv(envName)); raw != "" {
-				if uid, err := strconv.Atoi(raw); err == nil && uid > 0 {
-					if usr, err := user.LookupId(strconv.Itoa(uid)); err == nil && usr.HomeDir != "" {
-						return usr.HomeDir
-					}
-				}
-			}
-		}
-	}
-	home, _ := os.UserHomeDir()
+	home, _ := userfile.DesktopUserDirs(dataDir)
 	return home
 }
 

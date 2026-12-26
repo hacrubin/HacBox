@@ -4777,7 +4777,8 @@ mod tests {
             c,
             AppCommand::ChangeDataDir {
                 target_dir: Some(_),
-                migrate: true
+                migrate: true,
+                tailscale_choice: None
             }
         )));
         rt.update(|s, _| s.close_modal());

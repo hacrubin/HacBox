@@ -18,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
+	"github.com/hacrubin/hacbox/core-daemon/internal/userfile"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -233,10 +234,10 @@ func scanUninstallKey(root registry.Key, subPath string, add func(name, execPath
 }
 
 func scanStartMenuShortcuts(dataDir string, add func(name, execPath string)) error {
-	// Include logged-in user's Start Menu inferred from dataDir (%APPDATA%\HacBox) so LocalSystem service scans it too
+	// In service mode the process's own Programs folder belongs to LocalSystem.
 	extraUserPrograms := ""
-	if dataDir != "" {
-		extraUserPrograms = filepath.Join(filepath.Dir(dataDir), "Microsoft", "Windows", "Start Menu", "Programs")
+	if _, roaming := userfile.DesktopUserDirs(dataDir); roaming != "" {
+		extraUserPrograms = filepath.Join(roaming, "Microsoft", "Windows", "Start Menu", "Programs")
 	}
 	extraB64 := base64.StdEncoding.EncodeToString([]byte(extraUserPrograms))
 

@@ -81,6 +81,34 @@ func TestLinuxBundleExpansionAndLocalSync(t *testing.T) {
 	}
 }
 
+func TestWindowsPortableToolSyncUsesUserRoamingDirectory(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows profile paths")
+	}
+	home := t.TempDir()
+	roaming := filepath.Join(home, "AppData", "Roaming")
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", roaming)
+	for _, dataDir := range []string{
+		filepath.Join(roaming, "HacBoxPortable", "Data"),
+		filepath.Join(home, "AppData", "RoamingBackup", "Data"),
+		filepath.Join(home, "Portable", "Data"),
+	} {
+		if got := ResolveUserHome(dataDir); got != home {
+			t.Fatalf("unexpected profile for %q", dataDir)
+		}
+		if err := ApplyLocalToolSync("python_uv", dataDir, true, 2080); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(roaming, "pip", "pip.ini")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(roaming, "pip", "pip.ini")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func findCatalogSpec(t *testing.T, id string) bundleSpec {
 	t.Helper()
 	for _, spec := range catalog {

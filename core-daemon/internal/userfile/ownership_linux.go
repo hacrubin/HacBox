@@ -48,6 +48,47 @@ func SetTargetOwnerFromSpec(spec string) {
 	SetTargetOwner(uid, gid)
 }
 
+// DesktopUserDirs uses the service's explicit owner first. For older launches
+// without one, keep the standard profile layout and elevation fallbacks.
+func DesktopUserDirs(dataDir string) (home, config string) {
+	targetOwnerMu.RLock()
+	uid := targetOwnerUID
+	targetOwnerMu.RUnlock()
+	if uid > 0 {
+		if usr, err := user.LookupId(strconv.Itoa(uid)); err == nil {
+			home = usr.HomeDir
+		}
+	}
+	if home == "" && dataDir != "" {
+		clean := filepath.Clean(dataDir)
+		var candidate string
+		if idx := strings.Index(clean, "/.config/"); idx > 0 {
+			candidate = clean[:idx]
+		} else if filepath.Base(clean) == ".hacbox" {
+			candidate = filepath.Dir(clean)
+		}
+		if candidate != "" {
+			if st, err := os.Stat(candidate); err == nil && st.IsDir() {
+				home = candidate
+			}
+		}
+	}
+	if home == "" {
+		for _, env := range []string{"PKEXEC_UID", "SUDO_UID"} {
+			if uid, _, ok := ownerFromEnv(env, ""); ok {
+				if usr, err := user.LookupId(strconv.Itoa(uid)); err == nil && usr.HomeDir != "" {
+					home = usr.HomeDir
+					break
+				}
+			}
+		}
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	return home, filepath.Join(home, ".config")
+}
+
 // ParseOwnerSpec parses "uid:gid" or "uid" requiring a positive non-root UID.
 func ParseOwnerSpec(spec string) (uid, gid int, ok bool) {
 	trimmed := strings.TrimSpace(spec)

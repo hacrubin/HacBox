@@ -24,6 +24,17 @@ func TestParseOwnerSpec(t *testing.T) {
 	}
 }
 
+func TestDesktopUserDirsPortable(t *testing.T) {
+	t.Setenv("PKEXEC_UID", "")
+	t.Setenv("SUDO_UID", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	got, config := DesktopUserDirs(filepath.Join(t.TempDir(), "portable"))
+	if got != home || config != filepath.Join(home, ".config") {
+		t.Fatalf("portable data directory changed the user profile: %q, %q", got, config)
+	}
+}
+
 func TestResolveTargetOwnerPriority(t *testing.T) {
 	t.Cleanup(func() { SetTargetOwner(0, 0) })
 

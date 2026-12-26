@@ -328,6 +328,7 @@ pub enum AppCommand {
     ChangeDataDir {
         target_dir: Option<PathBuf>,
         migrate: bool,
+        tailscale_choice: Option<hacbox_platform::data_dir::TailscaleChoice>,
     },
     WindowVisibilityChanged(bool),
     ShowMainWindow,

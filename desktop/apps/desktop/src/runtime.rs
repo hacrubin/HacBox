@@ -67,6 +67,24 @@ pub const fn should_manage_windows_sys_proxy(
     !isolated_run || matches!(core_mode, CoreTransportMode::Service)
 }
 
+/// A successful switch relaunches the app. On failure keep the current
+/// directory active and restore only a connection that was in use.
+fn with_migration_stop(
+    state: CoreState,
+    stop: impl FnOnce() -> hacbox_platform::PlatformResult<()>,
+    apply: impl FnOnce() -> hacbox_platform::PlatformResult<()>,
+    restore: impl FnOnce(),
+) -> hacbox_platform::PlatformResult<()> {
+    if state == CoreState::Stopped {
+        return apply();
+    }
+    let result = stop().and_then(|()| apply());
+    if result.is_err() && matches!(state, CoreState::Running | CoreState::Starting) {
+        restore();
+    }
+    result
+}
+
 /// Resolves `PlatformServices` applying optional `--data-dir` CLI override (highest precedence)
 /// or persisted `data-dir.json` custom data directory bootstrap pointer.
 pub fn resolve_runtime_services(launch: &LaunchOptions) -> PlatformServices {
@@ -3631,61 +3649,74 @@ impl RuntimeController {
             AppCommand::ChangeDataDir {
                 target_dir,
                 migrate,
+                tailscale_choice,
             } => {
+                use hacbox_platform::{DataDirError, PlatformError, PlatformResult};
                 let default_dir = hacbox_platform::default_os_data_dir();
-                let install_dir = self.paths.executable_path.parent();
-                let current_dir = &self.paths.data_dir;
+                let current = &self.paths.data_dir;
+                let op_result: PlatformResult<std::path::PathBuf> = (|| {
+                    let target = hacbox_platform::validate_custom_data_dir(
+                        target_dir.as_deref().unwrap_or(&default_dir),
+                        self.paths.executable_path.parent(),
+                        current,
+                        migrate,
+                    )?;
+                    let copy = migrate && !hacbox_platform::paths_equal(current, &target);
+                    let state = if copy && !self.isolated_run {
+                        hacbox_platform::data_dir::check_tailscale_migration(
+                            current,
+                            &target,
+                            tailscale_choice,
+                        )?;
+                        // If the core is already down or unreachable, allow switching data
+                        // directories to recover instead of failing on status lookup.
+                        self.core
+                            .get_state()
+                            .map(|snap| snap.status.state)
+                            .unwrap_or(CoreState::Stopped)
+                    } else {
+                        CoreState::Stopped
+                    };
 
-                let op_result: hacbox_platform::PlatformResult<std::path::PathBuf> =
-                    (|| match target_dir {
-                        Some(raw) => {
-                            let validated = hacbox_platform::validate_custom_data_dir(
-                                &raw,
-                                install_dir,
-                                current_dir,
-                                migrate,
-                            )?;
-                            if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
-                                // Stop running core ONLY when we will actually restart into the new dir;
-                                // in `--data-dir` preview sessions keep the active proxy untouched.
-                                if !self.isolated_run {
-                                    let _ = self.core.core_stop();
-                                }
+                    with_migration_stop(
+                        state,
+                        || {
+                            self.core
+                                .core_stop()
+                                .map(|_| ())
+                                .map_err(|e| PlatformError::Other(e.to_string()))
+                        },
+                        || {
+                            if copy {
                                 hacbox_platform::migrate_data_dir_contents(
-                                    current_dir,
-                                    &validated,
+                                    current,
+                                    &target,
+                                    tailscale_choice,
                                 )?;
                             }
-                            if hacbox_platform::paths_equal(&validated, &default_dir) {
-                                hacbox_platform::write_custom_data_dir(&default_dir, None)?;
-                            } else {
-                                hacbox_platform::write_custom_data_dir(
-                                    &default_dir,
-                                    Some(&validated),
-                                )?;
-                            }
-                            Ok(validated)
-                        }
-                        None => {
-                            let validated = hacbox_platform::validate_custom_data_dir(
+                            let custom = !hacbox_platform::paths_equal(&target, &default_dir);
+                            hacbox_platform::write_custom_data_dir(
                                 &default_dir,
-                                install_dir,
-                                current_dir,
-                                migrate,
-                            )?;
-                            if migrate && !hacbox_platform::paths_equal(current_dir, &validated) {
-                                if !self.isolated_run {
-                                    let _ = self.core.core_stop();
+                                custom.then_some(target.as_path()),
+                            )
+                        },
+                        || {
+                            // A stop RPC can fail after the core has already stopped.
+                            let restored = self.core.get_state().and_then(|snap| {
+                                if snap.status.state == CoreState::Stopped {
+                                    self.core.core_start()
+                                } else {
+                                    Ok(snap)
                                 }
-                                hacbox_platform::migrate_data_dir_contents(
-                                    current_dir,
-                                    &validated,
-                                )?;
+                            });
+                            match restored {
+                                Ok(snap) => self.publish_snapshot(snap),
+                                Err(err) => self.toast(ToastTone::Error, err.to_string()),
                             }
-                            hacbox_platform::write_custom_data_dir(&default_dir, None)?;
-                            Ok(validated)
-                        }
-                    })();
+                        },
+                    )?;
+                    Ok(target)
+                })();
 
                 match op_result {
                     Ok(target) => {
@@ -3703,6 +3734,24 @@ impl RuntimeController {
                             self.shutdown_sync();
                             self.app_handle.relaunch();
                         }
+                    }
+                    Err(
+                        err @ PlatformError::DataDir(DataDirError::TailscaleConfirmation(choice)),
+                    ) => {
+                        self.app_handle.update(move |st, _| {
+                            let s = st.strings();
+                            st.open_confirm(crate::app_state::ConfirmDialogState {
+                                title: s.custom_data_dir.to_string(),
+                                description: s.data_dir_error(&err),
+                                confirm_label: s.confirm.to_string(),
+                                destructive: false,
+                                on_confirm: AppCommand::ChangeDataDir {
+                                    target_dir,
+                                    migrate,
+                                    tailscale_choice: Some(choice),
+                                },
+                            });
+                        });
                     }
                     Err(err) => {
                         self.app_handle.update(move |st, _| {
@@ -5087,6 +5136,42 @@ impl Drop for TestBatcher {
 mod tests {
     use super::*;
     use hacbox_core_client::{AppSettings, OutboundGroupSnapshot};
+
+    #[test]
+    fn migration_recovers_only_an_interrupted_connection() {
+        use hacbox_platform::PlatformError;
+        for state in [CoreState::Running, CoreState::Stopped, CoreState::Stopping] {
+            let mut restored = false;
+            let mut stopped = false;
+            let result = with_migration_stop(
+                state,
+                || {
+                    stopped = true;
+                    Ok(())
+                },
+                || Err(PlatformError::Other("pointer write failed".into())),
+                || restored = true,
+            );
+            assert!(result.is_err());
+            assert_eq!(stopped, state != CoreState::Stopped);
+            assert_eq!(restored, state == CoreState::Running);
+        }
+        let mut recovered = false;
+        let result = with_migration_stop(
+            CoreState::Running,
+            || Err(PlatformError::Other("stop failed".into())),
+            || panic!("must not copy or switch directories after a failed stop"),
+            || recovered = true,
+        );
+        assert!(result.is_err() && recovered);
+        with_migration_stop(
+            CoreState::Running,
+            || Ok(()),
+            || Ok(()),
+            || panic!("a successful switch relaunches the app"),
+        )
+        .unwrap();
+    }
 
     fn make_snap(
         state: CoreState,

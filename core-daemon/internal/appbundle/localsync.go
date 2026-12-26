@@ -14,7 +14,7 @@ import (
 // InspectLocalToolSync checks whether a supported local CLI tool (git, npm_pnpm, python_uv, cargo_go)
 // currently has a local proxy configured in the logged-in user's config files.
 func InspectLocalToolSync(toolID, dataDir string) (active bool, target string) {
-	home := ResolveUserHome(dataDir)
+	home, configDir := userfile.DesktopUserDirs(dataDir)
 	if home == "" {
 		return false, ""
 	}
@@ -35,7 +35,7 @@ func InspectLocalToolSync(toolID, dataDir string) (active bool, target string) {
 		return val != "", val
 
 	case "python_uv":
-		pipCfg := pipConfigPath(dataDir, home)
+		pipCfg := pipConfigPath(configDir)
 		val := readSimpleIniKey(pipCfg, "global", "proxy")
 		return val != "", val
 
@@ -51,7 +51,7 @@ func InspectLocalToolSync(toolID, dataDir string) (active bool, target string) {
 // ApplyLocalToolSync writes or clears the local proxy config for a supported CLI toolchain,
 // pointing it straight to HacBox's local mixed proxy port (zero TUN / zero driver required).
 func ApplyLocalToolSync(toolID, dataDir string, enable bool, port int) error {
-	home := ResolveUserHome(dataDir)
+	home, configDir := userfile.DesktopUserDirs(dataDir)
 	if home == "" {
 		return fmt.Errorf("unable to locate user home directory")
 	}
@@ -83,7 +83,7 @@ func ApplyLocalToolSync(toolID, dataDir string, enable bool, port int) error {
 		return nil
 
 	case "python_uv":
-		pipCfg := pipConfigPath(dataDir, home)
+		pipCfg := pipConfigPath(configDir)
 		if enable {
 			return upsertIniSectionKey(pipCfg, "global", "proxy", proxyURL, false)
 		}
@@ -115,14 +115,11 @@ func ResyncActiveLocalTools(dataDir string, newPort int) {
 	}
 }
 
-func pipConfigPath(dataDir, home string) string {
+func pipConfigPath(configDir string) string {
 	if runtime.GOOS == "windows" {
-		if dataDir != "" {
-			return filepath.Join(filepath.Dir(dataDir), "pip", "pip.ini")
-		}
-		return filepath.Join(home, "AppData", "Roaming", "pip", "pip.ini")
+		return filepath.Join(configDir, "pip", "pip.ini")
 	}
-	return filepath.Join(home, ".config", "pip", "pip.conf")
+	return filepath.Join(configDir, "pip", "pip.conf")
 }
 
 func runGitConfig(cfgPath, key, val string) error {

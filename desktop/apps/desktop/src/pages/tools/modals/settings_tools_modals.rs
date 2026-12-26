@@ -1902,6 +1902,7 @@ pub fn view_data_dir_editor_modal(
                 st.dispatch(AppCommand::ChangeDataDir {
                     target_dir: None,
                     migrate,
+                    tailscale_choice: None,
                 });
             },
         ),
@@ -1934,6 +1935,7 @@ pub fn view_data_dir_editor_modal(
                 st.dispatch(AppCommand::ChangeDataDir {
                     target_dir: Some(PathBuf::from(raw)),
                     migrate,
+                    tailscale_choice: None,
                 });
             },
         ),

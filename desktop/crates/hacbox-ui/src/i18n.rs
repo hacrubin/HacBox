@@ -1003,25 +1003,65 @@ impl UiStrings {
                     "When migrating data, the target folder cannot be inside or contain the current data directory."
                 }
             },
-            PlatformError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {
-                match self.locale {
-                    ResolvedLocale::ZhCn => {
-                        "目标目录没有写入权限（如位于 Program Files 下），请换到其他可写目录"
+            PlatformError::DataDir(DataDirError::TargetNotWritable) => match self.locale {
+                ResolvedLocale::ZhCn => {
+                    "目标目录没有写入权限（如位于 Program Files 下），请换到其他可写目录"
+                }
+                ResolvedLocale::ZhTw => {
+                    "目標目錄沒有寫入權限（如位於 Program Files 下），請改選其他可寫目錄"
+                }
+                ResolvedLocale::En => {
+                    "No write permission for the target directory (e.g. under Program Files). Please choose a writable folder."
+                }
+            },
+            PlatformError::DataDir(DataDirError::TailscaleConfirmation(choice)) => {
+                use hacbox_platform::data_dir::TailscaleChoice;
+                match (choice, self.locale) {
+                    (TailscaleChoice::SignInAgain, ResolvedLocale::ZhCn) => {
+                        "无法读取原目录的 Tailscale 登录状态。继续迁移其他数据并保留原目录？切换后可能需要重新登录 Tailscale。"
                     }
-                    ResolvedLocale::ZhTw => {
-                        "目標目錄沒有寫入權限（如位於 Program Files 下），請改選其他可寫目錄"
+                    (TailscaleChoice::SignInAgain, ResolvedLocale::ZhTw) => {
+                        "無法讀取原目錄的 Tailscale 登入狀態。繼續遷移其他資料並保留原目錄？切換後可能需要重新登入 Tailscale。"
                     }
-                    ResolvedLocale::En => {
-                        "No write permission for the target directory (e.g. under Program Files). Please choose a writable folder."
+                    (TailscaleChoice::SignInAgain, ResolvedLocale::En) => {
+                        "The current Tailscale sign-in could not be read. Migrate the other data and keep the original folder? You may need to sign in to Tailscale again."
+                    }
+                    (TailscaleChoice::KeepDestination, ResolvedLocale::ZhCn) => {
+                        "目标目录已有或可能含有受保护的 Tailscale 登录状态。继续将保留并使用目标目录的身份，可能连接到不同的网络。要迁移当前身份，请改选空目录。"
+                    }
+                    (TailscaleChoice::KeepDestination, ResolvedLocale::ZhTw) => {
+                        "目標目錄已有或可能含有受保護的 Tailscale 登入狀態。繼續將保留並使用目標目錄的身分，可能連線到不同的網路。若要遷移目前身分，請改選空目錄。"
+                    }
+                    (TailscaleChoice::KeepDestination, ResolvedLocale::En) => {
+                        "The target may already contain a Tailscale sign-in. Continuing will keep that identity and may connect to a different network. Choose an empty folder to migrate your current identity."
                     }
                 }
             }
+            PlatformError::DataDir(DataDirError::MigrationSourceReadDenied(path)) => {
+                return match self.locale {
+                    ResolvedLocale::ZhCn => {
+                        format!(
+                            "无法读取原数据目录中的文件（{path}），请先关闭占用程序或关闭迁移后重试"
+                        )
+                    }
+                    ResolvedLocale::ZhTw => {
+                        format!(
+                            "無法讀取原資料目錄中的檔案（{path}），請先關閉佔用程式或關閉遷移後重試"
+                        )
+                    }
+                    ResolvedLocale::En => {
+                        format!(
+                            "Cannot read \"{path}\" from the current data directory. Close apps using it or retry without migration."
+                        )
+                    }
+                };
+            }
             PlatformError::Io(io_err) => {
                 return match self.locale {
-                    ResolvedLocale::ZhCn => format!("无法访问或写入目标目录：{io_err}"),
-                    ResolvedLocale::ZhTw => format!("無法存取或寫入目標目錄：{io_err}"),
+                    ResolvedLocale::ZhCn => format!("迁移或写入数据目录失败：{io_err}"),
+                    ResolvedLocale::ZhTw => format!("遷移或寫入資料目錄失敗：{io_err}"),
                     ResolvedLocale::En => {
-                        format!("Failed to access or write target directory: {io_err}")
+                        format!("Failed to migrate or write data directory: {io_err}")
                     }
                 };
             }
