@@ -56,8 +56,18 @@ const maxPersistedSmartDelays = 16
 const udpBlackholeTimeout = 2 * time.Second
 const udpRetransmitBlackholeTimeout = 2500 * time.Millisecond
 const recentFailureWindow = 30 * time.Second
+const smartOutageCanaryCount = 3
+const smartDownlinkEpochInterval = int64(time.Second)
 const minPriorityBoost = 0.1
 const maxPriorityBoost = 10.0
+
+var smartOutageBackoff = []time.Duration{
+	15 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
+	120 * time.Second,
+	300 * time.Second,
+}
 
 // SmartOptions describes a local set of real proxy outbounds and its scoring policy.
 type SmartOptions struct {
@@ -122,17 +132,34 @@ type Smart struct {
 	sites                map[string]*list.Element
 	lru                  list.List
 	recent               []dialFailure
+	okEpoch              atomic.Uint64
+	lastOkEpochBumpNs    atomic.Int64
+	inTotalOutage        bool
+	inOutageAtomic       atomic.Bool
+	canaryOffset         int
+	outageStreak         int
+	outageUntil          time.Time
+	outageBackoff        []time.Duration
+	lastAllFailedKey     string
+	lastAllFailedTags    []string
+	lastAllFailedPin     string
+	lastAllFailedUntil   time.Time
+	lastAllFailedAt      time.Time
+	lastAllFailedEpoch   uint64
 	netGen               atomic.Uint64
 	lastActive           atomic.Int64
 	lastProbeAt          atomic.Int64
 	wake                 chan struct{}
+	manualProbe          atomic.Bool
 	powerCh              chan struct{}
 	checking             atomic.Bool
 	wg                   sync.WaitGroup
 }
 type dialFailure struct {
-	tag, key string
-	at       time.Time
+	tag, key       string
+	at             time.Time
+	okEpoch        uint64
+	outageEvidence bool
 }
 
 var _ adapter.Outbound = (*Smart)(nil)
@@ -402,7 +429,8 @@ func (s *Smart) cancelInFlightProbe() {
 	}
 }
 
-func (s *Smart) signalPowerChange() {
+// rescheduleProbe wakes the timer after a power change, passive failure, or traffic recovery.
+func (s *Smart) rescheduleProbe() {
 	select {
 	case s.powerCh <- struct{}{}:
 	default:
@@ -449,6 +477,7 @@ func (s *Smart) reset(all bool) {
 	clear(s.sites)
 	s.lru.Init()
 	s.recent = nil
+	s.clearOutageLocked()
 	var clearedTags []string
 	for _, n := range s.nodes {
 		n.coolUntil = time.Time{}
@@ -569,6 +598,9 @@ func (s *Smart) RecordExternalDelay(tag string, delayMs int, h *adapter.URLTestH
 		if delayMs > 0 && h != nil {
 			n.sample(h)
 			n.recover()
+			if s.clearOutageLocked() {
+				s.rescheduleProbe()
+			}
 		} else {
 			n.clearDelay()
 			n.probeFailed = true
@@ -620,9 +652,115 @@ func (s *Smart) ClearDelays(tags []string) {
 	}
 }
 
+func (s *Smart) outageBackoffDelay(streak int) time.Duration {
+	schedule := s.outageBackoff
+	if len(schedule) == 0 {
+		schedule = smartOutageBackoff
+	}
+	idx := min(max(streak-1, 0), len(schedule)-1)
+	return schedule[idx]
+}
+
+func (s *Smart) enterTotalOutageLocked(now time.Time, escalate bool) {
+	schedule := s.outageBackoff
+	if len(schedule) == 0 {
+		schedule = smartOutageBackoff
+	}
+	s.inTotalOutage = true
+	s.inOutageAtomic.Store(true)
+	if escalate || s.outageStreak == 0 {
+		s.outageStreak = min(s.outageStreak+1, len(schedule))
+		s.outageUntil = now.Add(s.outageBackoffDelay(s.outageStreak))
+		if !escalate {
+			// Recheck the deadline without forcing a scan if traffic has already resumed.
+			s.rescheduleProbe()
+		}
+	}
+	if s.lastAllFailedKey != "" && len(s.lastAllFailedTags) > 0 {
+		if e := s.sites[s.lastAllFailedKey]; e != nil {
+			site := e.Value.(*siteEntry)
+			for _, tag := range s.lastAllFailedTags {
+				delete(site.blocked, tag)
+			}
+			if site.pin == "" && s.lastAllFailedPin != "" && now.Before(s.lastAllFailedUntil) {
+				site.pin = s.lastAllFailedPin
+				site.until = s.lastAllFailedUntil
+			}
+		}
+		s.lastAllFailedKey = ""
+		s.lastAllFailedTags = nil
+		s.lastAllFailedPin = ""
+		s.lastAllFailedUntil = time.Time{}
+		s.lastAllFailedAt = time.Time{}
+		s.lastAllFailedEpoch = 0
+	}
+}
+
+func (s *Smart) clearOutageLocked() bool {
+	s.okEpoch.Add(1)
+	s.lastOkEpochBumpNs.Store(time.Now().UnixNano())
+	s.lastAllFailedKey = ""
+	s.lastAllFailedTags = nil
+	s.lastAllFailedPin = ""
+	s.lastAllFailedUntil = time.Time{}
+	s.lastAllFailedAt = time.Time{}
+	s.lastAllFailedEpoch = 0
+	wasOutage := s.inTotalOutage
+	s.inTotalOutage = false
+	s.inOutageAtomic.Store(false)
+	s.canaryOffset = 0
+	s.outageStreak = 0
+	s.outageUntil = time.Time{}
+	if wasOutage {
+		s.recent = nil
+	}
+	return wasOutage
+}
+
+func (s *Smart) markDownlinkProgress(gen uint64, nowNs int64, firstByte bool) {
+	if gen != s.netGen.Load() || s.ctx.Err() != nil {
+		return
+	}
+	if firstByte {
+		s.okEpoch.Add(1)
+		s.lastOkEpochBumpNs.Store(nowNs)
+		return
+	}
+	prev := s.lastOkEpochBumpNs.Load()
+	if nowNs-prev >= smartDownlinkEpochInterval && s.lastOkEpochBumpNs.CompareAndSwap(prev, nowNs) {
+		s.okEpoch.Add(1)
+	}
+}
+
+func (s *Smart) nextProbeWait(interval time.Duration) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.inTotalOutage {
+		return interval
+	}
+	if !s.outageUntil.IsZero() {
+		if rem := time.Until(s.outageUntil); rem > 0 {
+			return rem
+		}
+	}
+	return s.outageBackoffDelay(max(1, s.outageStreak))
+}
+
+func isTimeoutLikeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // ProbeNow schedules a manual measurement, coalescing simultaneous requests.
 func (s *Smart) ProbeNow() {
 	s.lastActive.Store(time.Now().UnixNano())
+	s.manualProbe.Store(true)
 	s.requestProbe()
 }
 
@@ -676,7 +814,7 @@ func (s *Smart) probeLoop() {
 				stopTicker()
 				s.cancelInFlightProbe()
 			case pause.EventDeviceWake, pause.EventNetworkWake:
-				s.signalPowerChange()
+				s.rescheduleProbe()
 			}
 		})
 		defer s.pause.UnregisterCallback(pauseReg)
@@ -686,7 +824,7 @@ func (s *Smart) probeLoop() {
 			stopTicker()
 			s.cancelInFlightProbe()
 		} else {
-			s.signalPowerChange()
+			s.rescheduleProbe()
 		}
 	})
 	defer unregisterScreenListener(screenReg)
@@ -696,14 +834,14 @@ func (s *Smart) probeLoop() {
 	}
 	for {
 		manual := false
-		powerWake := false
+		reschedule := false
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.wake:
-			manual = true
+			manual = s.manualProbe.Swap(false)
 		case <-s.powerCh:
-			powerWake = true
+			reschedule = true
 		case <-timer.C:
 		}
 		if s.pause != nil {
@@ -716,13 +854,24 @@ func (s *Smart) probeLoop() {
 			stopTicker()
 			continue
 		}
-		if powerWake {
+		if reschedule {
 			if time.Since(time.Unix(0, s.lastActive.Load())) >= smartIdle {
 				stopTicker()
 				continue
 			}
+			s.mu.Lock()
+			outageRemaining := time.Duration(0)
+			inOutage := s.inTotalOutage
+			if inOutage {
+				outageRemaining = time.Until(s.outageUntil)
+			}
+			s.mu.Unlock()
+			if outageRemaining > 0 {
+				resetTicker(outageRemaining)
+				continue
+			}
 			lastProbeNs := s.lastProbeAt.Load()
-			if lastProbeNs > 0 {
+			if !inOutage && lastProbeNs > 0 {
 				elapsed := time.Since(time.Unix(0, lastProbeNs))
 				if elapsed < interval {
 					resetTicker(interval - elapsed)
@@ -735,7 +884,7 @@ func (s *Smart) probeLoop() {
 			continue
 		}
 		s.probeWithMode(s.ctx, manual)
-		resetTicker(interval)
+		resetTicker(s.nextProbeWait(interval))
 	}
 }
 
@@ -754,7 +903,12 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 	defer s.checking.Store(false)
 
 	s.mu.Lock()
+	nowStart := time.Now()
 	if ctx.Err() != nil || s.ctx.Err() != nil || (s.pause != nil && s.pause.IsPaused()) || (!manual && !IsScreenInteractive()) {
+		s.mu.Unlock()
+		return
+	}
+	if !manual && s.inTotalOutage && nowStart.Before(s.outageUntil) {
 		s.mu.Unlock()
 		return
 	}
@@ -763,7 +917,10 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 	s.probeSeq++
 	mySeq := s.probeSeq
 	gen := s.netGen.Load()
-	nowStart := time.Now()
+	wasInOutage := s.inTotalOutage
+	startEpoch := s.okEpoch.Load()
+	// Count the next packet even on a long-lived stream with a recent epoch bump.
+	s.lastOkEpochBumpNs.Store(0)
 	// Determine whether we are in a cold start (no live-verified incumbent in this session/network)
 	// so we can batch-commit fast responses once after a brief settle window instead of flipping
 	// the active primary node on every individual goroutine completion.
@@ -788,13 +945,13 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 		switch {
 		case n.Tag() == s.primary:
 			tier = 0
-			prio = n.score(s.weights, nowStart)
-		case nowStart.Before(n.coolUntil) || n.hasFailures.Load() || n.probeFailed:
+			prio = n.scoreFor(s.weights, nowStart, wasInOutage)
+		case nowStart.Before(n.coolUntil) || n.hasFailures.Load() || (n.probeFailed && !wasInOutage):
 			tier = 3
-			prio = n.score(s.weights, nowStart)
+			prio = n.scoreFor(s.weights, nowStart, wasInOutage)
 		case n.count > 0 || n.seedDelay > 0:
 			tier = 1
-			prio = n.score(s.weights, nowStart)
+			prio = n.scoreFor(s.weights, nowStart, wasInOutage)
 		}
 		ordered[i] = probeItem{node: n, tier: tier, priority: prio}
 	}
@@ -807,6 +964,14 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 	nodes := make([]*smartNode, len(ordered))
 	for i, item := range ordered {
 		nodes[i] = item.node
+	}
+	canary := wasInOutage && !manual && len(nodes) > smartOutageCanaryCount
+	if canary {
+		// Keep the two preferred exits and rotate the last slot through the rest.
+		const slot = smartOutageCanaryCount - 1
+		s.canaryOffset = (s.canaryOffset + 1) % (len(nodes) - slot)
+		i := slot + s.canaryOffset
+		nodes[slot], nodes[i] = nodes[i], nodes[slot]
 	}
 	s.mu.Unlock()
 
@@ -832,104 +997,127 @@ func (s *Smart) probeWithMode(ctx context.Context, manual bool) {
 		maxConc = 16
 		probeTimeout = smartColdProbeTimeout
 	}
-	concurrency := min(maxConc, len(nodes))
-	sem := make(chan struct{}, concurrency)
 
 	var (
-		wg sync.WaitGroup
-		// Probe results are updated under s.mu until wg.Wait returns.
+		// Probe results are updated under s.mu until each wave's wg.Wait returns.
 		failedNodes []*smartNode
+		allTimedOut = true
 		hadSuccess  bool
 		settleTimer *time.Timer
 		settled     chan struct{}
 	)
-probeLoop:
-	for _, n := range nodes {
-		// Acquire semaphore before spawning so wave 1 strictly dispatches nodes in
-		// priority order (primary -> warm/seeded -> unprobed -> cooldown/failed)
-		// instead of letting the Go scheduler LIFO-scramble goroutines.
-		select {
-		case sem <- struct{}{}:
-		case <-probeCtx.Done():
-			break probeLoop
+	runWave := func(wave []*smartNode, conc int, timeout time.Duration) {
+		if len(wave) == 0 {
+			return
 		}
-		if n.removed.Load() {
-			<-sem
-			continue
-		}
-		n := n
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
+		sem := make(chan struct{}, min(max(1, conc), len(wave)))
+		var wg sync.WaitGroup
+	waveLoop:
+		for _, n := range wave {
+			// Acquire semaphore before spawning so wave 1 strictly dispatches nodes in
+			// priority order (primary -> warm/seeded -> unprobed -> cooldown/failed)
+			// instead of letting the Go scheduler LIFO-scramble goroutines.
+			select {
+			case sem <- struct{}{}:
+			case <-probeCtx.Done():
+				break waveLoop
+			}
 			if n.removed.Load() {
-				return
+				<-sem
+				continue
 			}
-			delay, err := ProbeDialerBounded(probeCtx, s.ctx, link, n.Outbound, probeTimeout)
-			if probeCtx.Err() != nil || s.ctx.Err() != nil || s.netGen.Load() != gen {
-				return
-			}
-			if err != nil || delay == 0 {
-				if s.logger != nil && err != nil {
-					s.logger.Debug("smart outbound ", n.Tag(), " unavailable: ", err)
+			n := n
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if n.removed.Load() {
+					return
 				}
+				delay, err := ProbeDialerBounded(probeCtx, s.ctx, link, n.Outbound, timeout)
+				if probeCtx.Err() != nil || s.ctx.Err() != nil || s.netGen.Load() != gen {
+					return
+				}
+				if err != nil || delay == 0 {
+					if s.logger != nil && err != nil {
+						s.logger.Debug("smart outbound ", n.Tag(), " unavailable: ", err)
+					}
+					s.mu.Lock()
+					if !n.removed.Load() && s.netGen.Load() == gen && probeCtx.Err() == nil && s.ctx.Err() == nil {
+						failedNodes = append(failedNodes, n)
+						allTimedOut = allTimedOut && isTimeoutLikeErr(err)
+						n.probeFailed = true
+						if hadSuccess && s.primary == n.Tag() {
+							s.recomputePrimaryLocked(time.Now())
+						}
+					}
+					s.mu.Unlock()
+					return
+				}
+				if s.logger != nil {
+					s.logger.Debug("smart outbound ", n.Tag(), " available: ", delay, "ms")
+				}
+				h := &adapter.URLTestHistory{Time: time.Now(), Delay: delay}
 				s.mu.Lock()
+				firstSuccess := false
 				if !n.removed.Load() && s.netGen.Load() == gen && probeCtx.Err() == nil && s.ctx.Err() == nil {
-					failedNodes = append(failedNodes, n)
-					n.probeFailed = true
-					if hadSuccess && s.primary == n.Tag() {
+					if s.history != nil {
+						s.history.UpdateURLTestHistory(map[string]*adapter.URLTestHistory{n.Tag(): h}, nil)
+					}
+					n.sample(h)
+					n.recover()
+					firstSuccess = !hadSuccess
+					hadSuccess = true
+					if firstSuccess || s.inTotalOutage {
+						s.clearOutageLocked()
+					}
+					// When failure won the race, release only the failed primary.
+					// An unrelated failure should not shorten the cold-start window.
+					if firstSuccess && slices.ContainsFunc(failedNodes, func(f *smartNode) bool { return f.probeFailed && f.Tag() == s.primary }) {
 						s.recomputePrimaryLocked(time.Now())
 					}
 				}
 				s.mu.Unlock()
-				return
-			}
-			if s.logger != nil {
-				s.logger.Debug("smart outbound ", n.Tag(), " available: ", delay, "ms")
-			}
-			h := &adapter.URLTestHistory{Time: time.Now(), Delay: delay}
-			s.mu.Lock()
-			firstSuccess := false
-			if !n.removed.Load() && s.netGen.Load() == gen && probeCtx.Err() == nil && s.ctx.Err() == nil {
-				if s.history != nil {
-					s.history.UpdateURLTestHistory(map[string]*adapter.URLTestHistory{n.Tag(): h}, nil)
-				}
-				n.sample(h)
-				n.recover()
-				firstSuccess = !hadSuccess
-				hadSuccess = true
-				// When failure won the race, release only the failed primary.
-				// An unrelated failure should not shorten the cold-start window.
-				if firstSuccess && slices.ContainsFunc(failedNodes, func(f *smartNode) bool { return f.probeFailed && f.Tag() == s.primary }) {
-					s.recomputePrimaryLocked(time.Now())
-				}
-			}
-			s.mu.Unlock()
-			if firstSuccess && coldStart {
-				// Only the first successful worker arms the timer. The round joins
-				// the callback before returning so it cannot outlive the cache.
-				settled = make(chan struct{})
-				settleTimer = time.AfterFunc(coldStartSettleWindow, func() {
-					defer close(settled)
-					s.mu.Lock()
-					if s.netGen.Load() != gen || probeCtx.Err() != nil || s.ctx.Err() != nil {
+				if firstSuccess && coldStart {
+					// Only the first successful worker arms the timer. The round joins
+					// the callback before returning so it cannot outlive the cache.
+					settled = make(chan struct{})
+					settleTimer = time.AfterFunc(coldStartSettleWindow, func() {
+						defer close(settled)
+						s.mu.Lock()
+						if s.netGen.Load() != gen || probeCtx.Err() != nil || s.ctx.Err() != nil {
+							s.mu.Unlock()
+							return
+						}
+						bumped := s.recomputePrimaryLocked(time.Now())
 						s.mu.Unlock()
-						return
-					}
-					bumped := s.recomputePrimaryLocked(time.Now())
-					s.mu.Unlock()
-					s.persistState(false)
-					if !bumped {
-						BumpGroupsRevision()
-					}
-					if s.history != nil && s.netGen.Load() == gen {
-						s.history.NotifyUpdated()
-					}
-				})
-			}
-		}()
+						s.persistState(false)
+						if !bumped {
+							BumpGroupsRevision()
+						}
+						if s.history != nil && s.netGen.Load() == gen {
+							s.history.NotifyUpdated()
+						}
+					})
+				}
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+
+	if canary {
+		runWave(nodes[:smartOutageCanaryCount], smartOutageCanaryCount, smartColdProbeTimeout)
+		if probeCtx.Err() == nil && s.ctx.Err() == nil && s.netGen.Load() == gen {
+			s.mu.Lock()
+			recovered := hadSuccess
+			s.mu.Unlock()
+			if recovered {
+				runWave(nodes[smartOutageCanaryCount:], maxConc, probeTimeout)
+			}
+		}
+	} else {
+		runWave(nodes, maxConc, probeTimeout)
+	}
 	if settleTimer != nil && !settleTimer.Stop() {
 		<-settled
 	}
@@ -950,6 +1138,15 @@ probeLoop:
 			failedTags = append(failedTags, n.Tag())
 			if hadSuccess {
 				n.penalize(now)
+			}
+		}
+		// A shared probe URL can fail even when client traffic is healthy.
+		// Successful samples already updated the state when they arrived.
+		if !hadSuccess && startEpoch == s.okEpoch.Load() {
+			if allTimedOut && len(failedTags) >= 2 {
+				s.enterTotalOutageLocked(now, true)
+			} else if s.inTotalOutage && !allTimedOut {
+				s.clearOutageLocked()
 			}
 		}
 		if len(failedTags) > 0 && s.history != nil {
@@ -1008,9 +1205,13 @@ func (n *smartNode) meanDelay() float64 {
 }
 
 func (n *smartNode) score(w [3]float64, now time.Time) float64 {
+	return n.scoreFor(w, now, false)
+}
+
+func (n *smartNode) scoreFor(w [3]float64, now time.Time, preserveSeed bool) float64 {
 	mean, jitter := n.meanDelay(), 0.
 	if n.count == 0 {
-		if n.seedDelay > 0 && !n.probeFailed {
+		if n.seedDelay > 0 && (!n.probeFailed || preserveSeed) {
 			mean = unprobedSeedBaseMs + min(n.seedDelay, 1000.0)
 		} else {
 			mean = unprobedMeanMs
@@ -1220,7 +1421,7 @@ func (s *Smart) rankLocked(key, network string, now time.Time) ([]*smartNode, bo
 		if s.history != nil {
 			n.sample(s.history.LoadURLTestHistory(n.Tag()))
 		}
-		v := score{n, n.score(s.weights, now), n.count > 0 && !n.probeFailed && !now.Before(n.coolUntil)}
+		v := score{n, n.scoreFor(s.weights, now, s.inTotalOutage), n.count > 0 && !n.probeFailed && !now.Before(n.coolUntil)}
 		if !blocked {
 			if site != nil && s.opts.Settings.StickySession && site.pin == n.Tag() && now.Before(site.until) {
 				pinned = v
@@ -1283,13 +1484,18 @@ func (s *Smart) rankLocked(key, network string, now time.Time) ([]*smartNode, bo
 	return nodes, sticky, s.netGen.Load()
 }
 
-func (s *Smart) recoverNode(n *smartNode, gen uint64) {
+func (s *Smart) recoverFromFlow(n *smartNode, gen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if n.removed.Load() || gen != s.netGen.Load() || s.ctx.Err() != nil {
 		return
 	}
 	n.recover()
+	if s.clearOutageLocked() {
+		n.probeFailed = false
+		s.recomputePrimaryLocked(time.Now())
+		s.rescheduleProbe()
+	}
 }
 
 func (s *Smart) recordSlowDial(n *smartNode, gen uint64, elapsed time.Duration) {
@@ -1313,17 +1519,53 @@ func (s *Smart) record(n *smartNode, key string, gen uint64, ok bool, elapsed ti
 func (s *Smart) recordNet(n *smartNode, key string, gen uint64, ok bool, elapsed time.Duration, isTCP bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if n.removed.Load() || gen != s.netGen.Load() || s.ctx.Err() != nil {
-		return
+	if !n.removed.Load() && gen == s.netGen.Load() && s.ctx.Err() == nil {
+		s.recordNetLocked(n, key, time.Now(), ok, elapsed, isTCP, true)
 	}
-	now := time.Now()
+}
+
+func (s *Smart) hasSystemicFailurePatternLocked(epoch uint64) bool {
+	var epochCount int
+	var firstTag, firstKey string
+	multiTag, multiKey := false, false
+	for _, f := range s.recent {
+		if !f.outageEvidence || f.okEpoch != epoch {
+			continue
+		}
+		epochCount++
+		if firstTag == "" {
+			firstTag = f.tag
+		} else if f.tag != firstTag {
+			multiTag = true
+		}
+		if firstKey == "" {
+			firstKey = f.key
+		} else if f.key != firstKey {
+			multiKey = true
+		}
+	}
+	return epochCount >= 3 && multiTag && multiKey
+}
+
+func (s *Smart) recordNetLocked(n *smartNode, key string, now time.Time, ok bool, elapsed time.Duration, isTCP bool, allowOutageDetect bool) {
 	if !ok {
+		if s.inTotalOutage {
+			return
+		}
 		for len(s.recent) > 0 && now.Sub(s.recent[0].at) > recentFailureWindow {
 			s.recent = s.recent[1:]
 		}
-		s.recent = append(s.recent, dialFailure{n.Tag(), key, now})
+		epoch := s.okEpoch.Load()
+		// Keep site failures for ranking, but exclude them from later outage checks.
+		s.recent = append(s.recent, dialFailure{
+			tag: n.Tag(), key: key, at: now, okEpoch: epoch, outageEvidence: allowOutageDetect,
+		})
 		if len(s.recent) > 8 {
 			s.recent = s.recent[1:]
+		}
+		if allowOutageDetect && s.hasSystemicFailurePatternLocked(epoch) {
+			s.enterTotalOutageLocked(now, false)
+			return
 		}
 		if len(s.recent) == 8 && slices.ContainsFunc(s.recent, func(f dialFailure) bool { return f.tag != n.Tag() }) {
 			return
@@ -1353,6 +1595,15 @@ func (s *Smart) recordNet(n *smartNode, key string, gen uint64, ok bool, elapsed
 		}
 		return
 	}
+	wasOutage := false
+	if isTCP {
+		wasOutage = s.clearOutageLocked()
+		if wasOutage {
+			n.probeFailed = false
+			n.recover()
+			s.rescheduleProbe()
+		}
+	}
 	n.loss *= .8
 	delete(site.blocked, n.Tag())
 	if isTCP && elapsed > 0 {
@@ -1363,6 +1614,81 @@ func (s *Smart) recordNet(n *smartNode, key string, gen uint64, ok bool, elapsed
 		site.pin = n.Tag()
 		site.until = now.Add(time.Duration(max(1, s.opts.Settings.StickyTTLSec)) * time.Second)
 	}
+	if wasOutage {
+		s.recomputePrimaryLocked(now)
+	}
+}
+
+func (s *Smart) recordDialSuccess(failed []*smartNode, winner *smartNode, key string, gen uint64, elapsed time.Duration, isTCP bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gen != s.netGen.Load() || s.ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	for _, f := range failed {
+		if !f.removed.Load() {
+			s.recordNetLocked(f, key, now, false, 0, isTCP, false)
+		}
+	}
+	// Business recovery clears backoff. The timer owns the next probe so an
+	// unavailable test endpoint cannot turn every connection into a full scan.
+	if !winner.removed.Load() {
+		s.recordNetLocked(winner, key, now, true, elapsed, isTCP, false)
+	}
+}
+
+func (s *Smart) recordDialAllFailed(failed []*smartNode, key string, gen, startEpoch uint64, isTCP, allTimedOut bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gen != s.netGen.Load() || s.ctx.Err() != nil || s.inTotalOutage {
+		return
+	}
+	valid := make([]*smartNode, 0, len(failed))
+	for _, n := range failed {
+		if n != nil && !n.removed.Load() {
+			valid = append(valid, n)
+		}
+	}
+	if len(valid) == 0 {
+		return
+	}
+	now := time.Now()
+	epoch := s.okEpoch.Load()
+	if len(valid) == 1 {
+		s.recordNetLocked(valid[0], key, now, false, 0, isTCP, allTimedOut && epoch == startEpoch)
+		return
+	}
+	// Every failure affects this site. Only uninterrupted timeouts across
+	// different destinations are evidence for slowing automatic probes.
+	outageCandidate := allTimedOut && epoch == startEpoch
+	if outageCandidate && s.lastAllFailedKey != "" && s.lastAllFailedKey != key &&
+		s.lastAllFailedEpoch == epoch && now.Sub(s.lastAllFailedAt) <= recentFailureWindow {
+		s.enterTotalOutageLocked(now, false)
+		return
+	}
+	site := s.site(key)
+	if site.blocked == nil {
+		site.blocked = map[string]time.Time{}
+	}
+	prevPin, prevUntil := site.pin, site.until
+	tags := make([]string, 0, len(valid))
+	for _, n := range valid {
+		site.blocked[n.Tag()] = now.Add(10 * time.Minute)
+		if site.pin == n.Tag() {
+			site.pin = ""
+		}
+		tags = append(tags, n.Tag())
+	}
+	if !outageCandidate {
+		return
+	}
+	s.lastAllFailedKey = key
+	s.lastAllFailedTags = tags
+	s.lastAllFailedPin = prevPin
+	s.lastAllFailedUntil = prevUntil
+	s.lastAllFailedAt = now
+	s.lastAllFailedEpoch = epoch
 }
 
 type dialResult[T interface{ Close() error }] struct {
@@ -1424,15 +1750,19 @@ func dialSmart[T interface{ Close() error }](ctx context.Context, s *Smart, netw
 			}
 		}()
 	}
+	startEpoch := s.okEpoch.Load()
 	launch()
 	var hedge <-chan time.Time
 	var hedgeWait time.Duration
+	// Probe backoff must never take away a client's bounded failover path.
 	canHedge := !sticky && s.opts.Settings.FastFailover
 	if canHedge && next < len(nodes) && pending < maxHedgeInFlight {
 		hedgeWait = s.hedgeDelay(nodes[0])
 		hedge = time.After(hedgeWait)
 	}
 	primaryFailed := false
+	allTimedOut := true
+	var failed []*smartNode
 	var last error
 	for pending > 0 {
 		select {
@@ -1454,22 +1784,24 @@ func dialSmart[T interface{ Close() error }](ctx context.Context, s *Smart, netw
 				}
 				return zero, nil, context.Canceled
 			}
-			s.recordNet(r.node, key, gen, r.err == nil, r.elapsed, isTCP)
 			if r.err == nil && r.node.removed.Load() {
 				r.conn.Close()
 				r.err = net.ErrClosed
 			}
 			if r.err == nil {
+				s.recordDialSuccess(failed, r.node, key, gen, r.elapsed, isTCP)
 				if isTCP && !primaryFailed && next > 1 && r.node != nodes[0] {
 					s.recordSlowDial(nodes[0], gen, max(r.elapsed+hedgeWait/2, hedgeWait))
 				}
 				return r.conn, &smartFlow{s: s, node: r.node, key: key, gen: gen, start: time.Now(), tcp: isTCP}, nil
 			}
+			failed = append(failed, r.node)
 			if r.node == nodes[0] {
 				primaryFailed = true
 			}
 			last = r.err
 			hedge = nil
+			allTimedOut = allTimedOut && isTimeoutLikeErr(r.err)
 			if next < len(nodes) {
 				launch()
 			}
@@ -1482,6 +1814,7 @@ func dialSmart[T interface{ Close() error }](ctx context.Context, s *Smart, netw
 			}
 		}
 	}
+	s.recordDialAllFailed(failed, key, gen, startEpoch, isTCP, allTimedOut)
 	return zero, nil, last
 }
 
@@ -1523,9 +1856,11 @@ func (f *smartFlow) received(n int64) {
 		return
 	}
 	now := time.Now()
-	f.lastRx.Store(now.UnixNano())
-	if f.down.Add(n) == n {
-		f.firstRx.Store(now.UnixNano())
+	nowNs := now.UnixNano()
+	f.lastRx.Store(nowNs)
+	firstByte := f.down.Add(n) == n
+	if firstByte {
+		f.firstRx.Store(nowNs)
 		base := f.start
 		if firstUpNs := f.firstUp.Load(); firstUpNs > 0 {
 			if upTime := time.Unix(0, firstUpNs); upTime.After(base) {
@@ -1535,8 +1870,11 @@ func (f *smartFlow) received(n int64) {
 		if d := now.Sub(base); d > 0 {
 			f.first.Store(int64(d))
 		}
-		if f.node != nil && f.node.hasFailures.Load() {
-			f.s.recoverNode(f.node, f.gen)
+	}
+	if f.s != nil {
+		f.s.markDownlinkProgress(f.gen, nowNs, firstByte)
+		if f.node != nil && ((firstByte && f.node.hasFailures.Load()) || f.s.inOutageAtomic.Load()) {
+			f.s.recoverFromFlow(f.node, f.gen)
 		}
 	}
 }

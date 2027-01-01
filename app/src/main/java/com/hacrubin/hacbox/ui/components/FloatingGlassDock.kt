@@ -165,6 +165,19 @@ half4 main(float2 fragCoord) {
 }
 """
 
+/**
+ * API-26-safe abstraction for creating the capsule rim [Brush] so [FloatingGlassNavigationDock]
+ * never references `android.graphics.RuntimeShader` or any `@RequiresApi(33)` type in `remember`
+ * slots or bytecode `check-cast` instructions.
+ */
+internal interface CapsuleRimBrushFactory {
+    fun create(edgeWidthPx: Float, edgeAlpha: Float, shadowFadeIn: Float): Brush?
+}
+
+internal object FallbackCapsuleRimBrushFactory : CapsuleRimBrushFactory {
+    override fun create(edgeWidthPx: Float, edgeAlpha: Float, shadowFadeIn: Float): Brush? = null
+}
+
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private class ColorOsCapsuleRimBrush(
     private val shader: RuntimeShader,
@@ -180,6 +193,33 @@ private class ColorOsCapsuleRimBrush(
         return shader
     }
 }
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class Api33CapsuleRimBrushFactory(
+    private val shader: RuntimeShader,
+) : CapsuleRimBrushFactory {
+    override fun create(edgeWidthPx: Float, edgeAlpha: Float, shadowFadeIn: Float): Brush =
+        ColorOsCapsuleRimBrush(
+            shader = shader,
+            edgeWidthPx = edgeWidthPx,
+            edgeAlpha = edgeAlpha,
+            shadowFadeIn = shadowFadeIn,
+        )
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private object Api33CapsuleRimFactory {
+    fun create(): CapsuleRimBrushFactory =
+        runCatching { Api33CapsuleRimBrushFactory(RuntimeShader(COLOR_OS_CAPSULE_RIM_AGSL)) }
+            .getOrDefault(FallbackCapsuleRimBrushFactory)
+}
+
+internal fun createCapsuleRimBrushFactory(): CapsuleRimBrushFactory =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Api33CapsuleRimFactory.create()
+    } else {
+        FallbackCapsuleRimBrushFactory
+    }
 
 private fun couiRubberBand(x: Float, c: Float, d: Float): Float {
     if (d <= 0f || c <= 0f || x == 0f) return 0f
@@ -258,28 +298,19 @@ fun FloatingGlassNavigationDock(
         }
     }
 
-    val agslRimShader = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { RuntimeShader(COLOR_OS_CAPSULE_RIM_AGSL) }.getOrNull()
-        } else {
-            null
-        }
+    val agslRimFactory: CapsuleRimBrushFactory = remember {
+        createCapsuleRimBrushFactory()
     }
 
-    val agslRimBrush = remember(agslRimShader, surfaces.isDark, density) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && agslRimShader != null) {
-            val edgeWidthPx = with(density) { 2.0.dp.toPx() }
-            val edgeAlpha = if (surfaces.isDark) 0.24f else 0.80f
-            val shadowFadeIn = if (surfaces.isDark) 0.02f else 0.10f
-            ColorOsCapsuleRimBrush(
-                shader = agslRimShader,
-                edgeWidthPx = edgeWidthPx,
-                edgeAlpha = edgeAlpha,
-                shadowFadeIn = shadowFadeIn,
-            )
-        } else {
-            null
-        }
+    val agslRimBrush: Brush? = remember(agslRimFactory, surfaces.isDark, density) {
+        val edgeWidthPx = with(density) { 2.0.dp.toPx() }
+        val edgeAlpha = if (surfaces.isDark) 0.24f else 0.80f
+        val shadowFadeIn = if (surfaces.isDark) 0.02f else 0.10f
+        agslRimFactory.create(
+            edgeWidthPx = edgeWidthPx,
+            edgeAlpha = edgeAlpha,
+            shadowFadeIn = shadowFadeIn,
+        )
     }
 
     val fallbackOuterRimBrush = remember(surfaces.isDark) {

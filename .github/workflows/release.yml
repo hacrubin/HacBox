@@ -226,6 +226,11 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Set up Node.js 22 (Android API compat gate)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Run unit tests & build Release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -237,6 +242,11 @@ jobs:
             -PversionCode="${{ steps.version.outputs.version_code }}" \
             -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
             --build-cache --parallel --no-daemon --stacktrace
+
+      - name: Verify Android low-API compatibility (source + Release DEX & R8 mapping)
+        run: |
+          node --test scripts/test_android_api_compat.mjs
+          node scripts/verify_android_api_compat.mjs --source --apk app/build/outputs/apk/release/app-release.apk --mapping app/build/outputs/mapping/release/mapping.txt --require-api-versions
 
       - name: Verify 16 KB APK alignment & prepare artifacts
         run: |

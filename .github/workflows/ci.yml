@@ -48,6 +48,16 @@ jobs:
             echo "Android SDK 35 and build-tools 35.0.0 already preinstalled."
           fi
 
+      - name: Set up Node.js 22 (Android API compat checks)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify Android low-API compatibility (unit tests + Kotlin source)
+        run: |
+          node --test scripts/test_android_api_compat.mjs
+          node scripts/verify_android_api_compat.mjs --source --require-api-versions
+
       - name: Restore cached libcore.aar
         id: libcore-cache
         uses: actions/cache@v4
@@ -132,6 +142,10 @@ jobs:
       - name: Verify 16 KB APK zipalign
         run: |
           "${ANDROID_HOME}/build-tools/35.0.0/zipalign" -c -P 16 -v 4 app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Verify Android low-API compatibility (compiled Debug APK DEX)
+        run: |
+          node scripts/verify_android_api_compat.mjs --apk app/build/outputs/apk/debug/app-debug.apk --require-api-versions
 
       - name: Upload Debug APK artifact
         if: github.event_name == 'workflow_dispatch'

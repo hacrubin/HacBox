@@ -37,7 +37,11 @@ func (n smartTestNode) Network() []string { return []string{"tcp", "udp"} }
 func smartTestPool(t *testing.T, size int) *Smart {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	s := &Smart{ctx: ctx, cancel: cancel, sites: map[string]*list.Element{}, wake: make(chan struct{}, 1), history: urltest.NewHistoryStorage()}
+	s := &Smart{
+		ctx: ctx, cancel: cancel, sites: map[string]*list.Element{},
+		wake: make(chan struct{}, 1), powerCh: make(chan struct{}, 1),
+		history: urltest.NewHistoryStorage(),
+	}
 	s.opts.Settings = topology.DefaultSmartConfig()
 	s.opts.Settings.Strategy = "low_latency"
 	s.weights = smartWeights(s.opts.Settings)
@@ -1436,4 +1440,538 @@ func TestSmartLiveResultBeatsBoostedHint(t *testing.T) {
 	if got := s.NowTag(); got != "node_1" {
 		t.Fatalf("lost priority between live nodes: %s", got)
 	}
+}
+
+func TestSmartSingleNodeFailureStillFailsOverImmediately(t *testing.T) {
+	s := smartTestPool(t, 3)
+	s.opts.Settings.FastFailover = true
+	a, b := s.nodes[0], s.nodes[1]
+	if got := s.NowTag(); got != a.Tag() {
+		t.Fatalf("initial primary = %s, want %s", got, a.Tag())
+	}
+
+	dialFor := func(host string) *smartNode {
+		t.Helper()
+		c, flow, err := dialSmart(t.Context(), s, "tcp", M.ParseSocksaddrHostPort(host, 443), func(ctx context.Context, ob adapter.Outbound) (net.Conn, error) {
+			if ob.Tag() == a.Tag() {
+				return nil, errors.New("node_1 dead")
+			}
+			p1, p2 := net.Pipe()
+			p2.Close()
+			return p1, nil
+		})
+		if err != nil {
+			t.Fatalf("dial %s failed: %v", host, err)
+		}
+		c.Close()
+		return flow.node
+	}
+
+	// Two distinct sites fail on node_1 while node_2 succeeds -> immediate failover & node_1 penalized.
+	if got := dialFor("one.example"); got != b {
+		t.Fatalf("site1 failed over to %s, want %s", got.Tag(), b.Tag())
+	}
+	if got := dialFor("two.example"); got != b {
+		t.Fatalf("site2 failed over to %s, want %s", got.Tag(), b.Tag())
+	}
+
+	s.mu.Lock()
+	inOutage := s.inTotalOutage
+	aFailures := a.failures
+	aCool := a.coolUntil
+	aLoss := a.loss
+	bFailures := b.failures
+	s.mu.Unlock()
+	if inOutage {
+		t.Fatal("single-node failure must not trigger total outage")
+	}
+	if aFailures == 0 || !time.Now().Before(aCool) || aLoss <= 0 {
+		t.Fatalf("dead single node not penalized: failures=%d cool=%v loss=%.2f", aFailures, aCool, aLoss)
+	}
+	if bFailures != 0 {
+		t.Fatalf("healthy backup node unexpectedly penalized: failures=%d", bFailures)
+	}
+	if got := s.NowTag(); got != b.Tag() {
+		t.Fatalf("primary did not fail over to %s: got %s", b.Tag(), got)
+	}
+}
+
+func TestSmartTotalOutageProbePreservesRankingBackoffAndRecovers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	makeOutagePool := func(t *testing.T) (*Smart, *atomic.Bool, []atomic.Int32) {
+		t.Helper()
+		s := smartTestPool(t, 6)
+		s.opts.URL = srv.URL + "/generate_204"
+		s.outageBackoff = []time.Duration{90 * time.Millisecond, 180 * time.Millisecond, 360 * time.Millisecond}
+		offline := &atomic.Bool{}
+		offline.Store(true)
+		counts := make([]atomic.Int32, len(s.nodes))
+		now := time.Now()
+		for i, n := range s.nodes {
+			idx := i
+			n.dial = float64(50 + idx*20)
+			n.dialAt = now
+			n.ttfb = float64(100 + idx*30)
+			n.ttfbAt = now
+			n.rate = float64((6 - idx) * (1 << 20))
+			n.rateAt = now
+			n.Outbound = smartProbeOutbound{
+				tag: n.Tag(),
+				dial: func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+					counts[idx].Add(1)
+					if offline.Load() {
+						return nil, context.DeadlineExceeded
+					}
+					var d net.Dialer
+					return d.DialContext(ctx, network, srv.Listener.Addr().String())
+				},
+			}
+		}
+		if got := s.NowTag(); got != "node_1" {
+			t.Fatalf("initial primary = %s, want node_1", got)
+		}
+		return s, offline, counts
+	}
+
+	t.Run("backoff_canary_and_recovery_without_interface_update", func(t *testing.T) {
+		s, offline, counts := makeOutagePool(t)
+		beforeMeans := make([]float64, len(s.nodes))
+		for i, n := range s.nodes {
+			beforeMeans[i] = n.meanDelay()
+		}
+
+		// Round 1: 100% failure across all 6 nodes -> outage engaged, zero nodes penalized, ranking preserved.
+		s.probe(s.ctx)
+
+		s.mu.Lock()
+		inOutage := s.inTotalOutage
+		streak1 := s.outageStreak
+		until1 := s.outageUntil
+		s.mu.Unlock()
+		if !inOutage || streak1 != 1 || !time.Now().Before(until1) {
+			t.Fatalf("expected total outage backoff streak=1, got inOutage=%t streak=%d until=%v", inOutage, streak1, until1)
+		}
+		for i, n := range s.nodes {
+			if n.failures != 0 || !n.coolUntil.IsZero() || n.loss != 0 {
+				t.Fatalf("node %s poisoned during total outage: failures=%d cool=%v loss=%.2f", n.Tag(), n.failures, n.coolUntil, n.loss)
+			}
+			if n.meanDelay() != beforeMeans[i] {
+				t.Fatalf("node %s learned delay overwritten: got %.1f want %.1f", n.Tag(), n.meanDelay(), beforeMeans[i])
+			}
+		}
+		if got := s.NowTag(); got != "node_1" {
+			t.Fatalf("ranking lost during total outage: got %s, want node_1", got)
+		}
+
+		// Automatic probe inside backoff window must not dial any candidate.
+		beforeSkip := make([]int32, len(counts))
+		for i := range counts {
+			beforeSkip[i] = counts[i].Load()
+		}
+		s.probe(s.ctx)
+		for i := range counts {
+			if counts[i].Load() != beforeSkip[i] {
+				t.Fatalf("backoff did not suppress probe for node_%d: before=%d after=%d", i+1, beforeSkip[i], counts[i].Load())
+			}
+		}
+
+		// Wait past first backoff -> canary probe tests only three nodes while outage persists.
+		time.Sleep(110 * time.Millisecond)
+		s.probe(s.ctx)
+		canaryDialed := 0
+		for i := range counts {
+			if counts[i].Load() > beforeSkip[i] {
+				canaryDialed++
+			}
+		}
+		if canaryDialed != smartOutageCanaryCount {
+			t.Fatalf("expected canary probe to dial %d nodes during persistent outage, dialed %d", smartOutageCanaryCount, canaryDialed)
+		}
+		s.mu.Lock()
+		streak2 := s.outageStreak
+		s.mu.Unlock()
+		if streak2 != 2 {
+			t.Fatalf("expected escalated outageStreak=2, got %d", streak2)
+		}
+
+		// Network recovers without InterfaceUpdated: wait past backoff -> canary succeeds and expands to all six exits.
+		offline.Store(false)
+		time.Sleep(200 * time.Millisecond)
+		beforeRecover := make([]int32, len(counts))
+		for i := range counts {
+			beforeRecover[i] = counts[i].Load()
+		}
+		s.probe(s.ctx)
+		for i := range counts {
+			if counts[i].Load() <= beforeRecover[i] {
+				t.Fatalf("node_%d was not probed after canary detected recovery", i+1)
+			}
+		}
+		s.mu.Lock()
+		stillOutage := s.inTotalOutage
+		s.mu.Unlock()
+		if stillOutage {
+			t.Fatal("inTotalOutage not cleared after successful probe")
+		}
+		if got := s.NowTag(); got == "" {
+			t.Fatal("expected valid primary after recovery")
+		}
+	})
+
+	t.Run("tcp_dial_recovery_cancels_outage_without_interface_update", func(t *testing.T) {
+		s, offline, counts := makeOutagePool(t)
+		s.probe(s.ctx)
+		if !s.inOutageAtomic.Load() {
+			t.Fatal("expected total outage active")
+		}
+		// Cellular returns silently: next TCP dial succeeds on the preferred node and clears backoff.
+		offline.Store(false)
+		c, flow, err := dialSmart(t.Context(), s, "tcp", M.ParseSocksaddr("recover.example:443"), func(ctx context.Context, ob adapter.Outbound) (net.Conn, error) {
+			p1, p2 := net.Pipe()
+			p2.Close()
+			return p1, nil
+		})
+		if err != nil {
+			t.Fatalf("expected immediate TCP recovery: %v", err)
+		}
+		c.Close()
+		if flow.node.Tag() != "node_1" {
+			t.Fatalf("expected best learned node_1 on recovery, got %s", flow.node.Tag())
+		}
+		if s.inOutageAtomic.Load() {
+			t.Fatal("TCP dial success did not clear total outage")
+		}
+		// Subsequent probe is no longer blocked by stale outage backoff.
+		before := counts[0].Load()
+		s.probe(s.ctx)
+		if counts[0].Load() <= before {
+			t.Fatal("probe remained suppressed after TCP dial cleared total outage")
+		}
+	})
+
+	t.Run("interface_updated_cancels_outage_backoff_immediately", func(t *testing.T) {
+		s, offline, counts := makeOutagePool(t)
+		s.outageBackoff = []time.Duration{10 * time.Second}
+		s.probe(s.ctx)
+		if !s.inOutageAtomic.Load() {
+			t.Fatal("expected total outage active")
+		}
+		offline.Store(false)
+		s.lastActive.Store(time.Now().UnixNano())
+		s.InterfaceUpdated(s.ctx)
+		if s.inOutageAtomic.Load() {
+			t.Fatal("InterfaceUpdated did not clear total outage")
+		}
+		before := counts[0].Load()
+		s.probe(s.ctx)
+		if counts[0].Load() <= before {
+			t.Fatal("InterfaceUpdated did not cancel outage backoff for immediate probe")
+		}
+	})
+}
+
+func TestSmartOutagePreservesPinsAndBoundedFailover(t *testing.T) {
+	s := smartTestPool(t, 4)
+	s.opts.Settings.FastFailover = true
+	a := s.nodes[0]
+
+	// Establish sticky pin on google.com -> node_1 before outage.
+	s.recordNet(a, "google.com", 0, true, 30*time.Millisecond, true)
+	if nodes, pinned, _ := s.rank("google.com", "tcp"); !pinned || nodes[0] != a {
+		t.Fatal("expected initial sticky pin on google.com -> node_1")
+	}
+
+	// Outage begins: two distinct sites fail across all tried candidates.
+	for _, host := range []string{"www.google.com", "api.github.com"} {
+		_, _, err := dialSmart(t.Context(), s, "tcp", M.ParseSocksaddrHostPort(host, 443), func(context.Context, adapter.Outbound) (net.Conn, error) {
+			return nil, context.DeadlineExceeded
+		})
+		if err == nil {
+			t.Fatalf("expected %s to fail during outage", host)
+		}
+	}
+
+	s.mu.Lock()
+	inOutage := s.inTotalOutage
+	googleSite := s.site("google.com")
+	googlePin := googleSite.pin
+	googleBlockedCount := len(googleSite.blocked)
+	s.mu.Unlock()
+	if !inOutage {
+		t.Fatal("expected systemic total outage after 2 distinct sites failed all candidates")
+	}
+	if googlePin != a.Tag() || googleBlockedCount != 0 {
+		t.Fatalf("expected google.com sticky pin preserved and temp blocks cleared: pin=%q blocked=%d", googlePin, googleBlockedCount)
+	}
+	for _, n := range s.nodes {
+		if n.failures != 0 || !n.coolUntil.IsZero() || n.loss != 0 {
+			t.Fatalf("healthy node %s poisoned during total dial outage: failures=%d cool=%v loss=%.2f", n.Tag(), n.failures, n.coolUntil, n.loss)
+		}
+	}
+	if got := s.NowTag(); got != a.Tag() {
+		t.Fatalf("primary drifted during total outage: got %s, want %s", got, a.Tag())
+	}
+
+	// Probe backoff cannot prevent a request from reaching a healthy backup.
+	var attempts atomic.Int32
+	_, _, err := dialSmart(t.Context(), s, "tcp", M.ParseSocksaddr("chat.openai.com:443"), func(context.Context, adapter.Outbound) (net.Conn, error) {
+		attempts.Add(1)
+		return nil, context.DeadlineExceeded
+	})
+	if err == nil || attempts.Load() != 3 {
+		t.Fatalf("expected three bounded attempts, got err=%v attempts=%d", err, attempts.Load())
+	}
+
+	// Local UDP ListenPacket success must not falsely clear total outage before downlink bytes arrive!
+	uConn, uFlow, err := dialSmart(t.Context(), s, N.NetworkUDP, M.ParseSocksaddr("quic.example:443"), func(context.Context, adapter.Outbound) (net.PacketConn, error) {
+		return net.ListenPacket("udp4", "127.0.0.1:0")
+	})
+	if err != nil {
+		t.Fatalf("UDP ListenPacket failed: %v", err)
+	}
+	if !s.inOutageAtomic.Load() {
+		t.Fatal("UDP ListenPacket (0 downlink) falsely cleared total outage")
+	}
+	// Real downlink bytes on the UDP flow clear total outage!
+	uFlow.received(128)
+	uConn.Close()
+	if s.inOutageAtomic.Load() {
+		t.Fatal("real UDP downlink bytes did not clear total outage")
+	}
+}
+
+func TestSmartTotalOutageUDPBlackholeAvoidsNodeCooldown(t *testing.T) {
+	s := smartTestPool(t, 3)
+	a, b := s.nodes[0], s.nodes[1]
+	// Simulate 1-way blackhole where UDP flows send uplink packets and receive 0 bytes across nodes/sites.
+	for _, item := range []struct {
+		n   *smartNode
+		key string
+	}{
+		{a, "site1.example"},
+		{b, "site1.example"},
+		{a, "site2.example"},
+		{b, "site2.example"},
+	} {
+		f := &smartFlow{s: s, node: item.n, key: item.key, gen: 0, start: time.Now().Add(-3 * time.Second), tcp: false}
+		f.up.Store(1200)
+		f.finish()
+	}
+	if !s.inOutageAtomic.Load() {
+		t.Fatal("expected 1-way UDP blackhole across multiple nodes & sites to engage total outage")
+	}
+	for _, n := range s.nodes {
+		if n.failures != 0 || !n.coolUntil.IsZero() || n.loss != 0 {
+			t.Fatalf("node %s penalized during 1-way UDP blackhole: failures=%d cool=%v loss=%.2f", n.Tag(), n.failures, n.coolUntil, n.loss)
+		}
+	}
+}
+
+func TestSmartTotalOutageConcurrentResetInterfaceUpdatedAndProbe(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	s := smartTestPool(t, 5)
+	s.opts.URL = srv.URL + "/generate_204"
+	s.outageBackoff = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+	var offline atomic.Bool
+	offline.Store(true)
+	for _, n := range s.nodes {
+		n.Outbound = smartProbeOutbound{
+			tag: n.Tag(),
+			dial: func(ctx context.Context, network string, dst M.Socksaddr) (net.Conn, error) {
+				if offline.Load() {
+					select {
+					case <-time.After(15 * time.Millisecond):
+						return nil, context.DeadlineExceeded
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, network, srv.Listener.Addr().String())
+			},
+		}
+	}
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				switch (id + i) % 4 {
+				case 0:
+					s.probeWithMode(s.ctx, i%3 == 0)
+				case 1:
+					s.InterfaceUpdated(s.ctx)
+				case 2:
+					s.ResetStats()
+				case 3:
+					c, _, err := dialSmart(s.ctx, s, "tcp", M.ParseSocksaddrHostPort(fmt.Sprintf("h%d.example", i%3), 443), func(ctx context.Context, ob adapter.Outbound) (net.Conn, error) {
+						if offline.Load() {
+							return nil, context.DeadlineExceeded
+						}
+						p1, p2 := net.Pipe()
+						p2.Close()
+						return p1, nil
+					})
+					if err == nil {
+						c.Close()
+					}
+				}
+			}
+		}(g)
+	}
+	time.Sleep(40 * time.Millisecond)
+	offline.Store(false)
+	wg.Wait()
+
+	// Final healthy reset + probe must converge cleanly with zero stale outage state.
+	s.InterfaceUpdated(s.ctx)
+	s.probeWithMode(s.ctx, true)
+	if s.inOutageAtomic.Load() {
+		t.Fatal("stale inTotalOutage remained after concurrent recovery")
+	}
+	if got := s.NowTag(); got == "" {
+		t.Fatal("expected valid primary after concurrent recovery")
+	}
+}
+
+func TestSmartSystemicOutageNotShadowedByFullRecentBuffer(t *testing.T) {
+	s := smartTestPool(t, 3)
+	a, b, c := s.nodes[0], s.nodes[1], s.nodes[2]
+	now := time.Now()
+
+	// Seed 7 recent prior-epoch failures from a single-node failover on node_1.
+	s.mu.Lock()
+	priorEpoch := s.okEpoch.Load()
+	for i := range 7 {
+		s.recent = append(s.recent, dialFailure{
+			tag:     a.Tag(),
+			key:     fmt.Sprintf("old%d.example", i),
+			at:      now.Add(-time.Duration(7-i) * time.Second),
+			okEpoch: priorEpoch,
+		})
+	}
+	s.mu.Unlock()
+
+	// Healthy traffic advances okEpoch before the cellular blackhole begins.
+	s.recordNet(b, "healthy.example", 0, true, 30*time.Millisecond, true)
+	if s.inOutageAtomic.Load() {
+		t.Fatal("unexpected outage after healthy dial")
+	}
+
+	// Now a 1-way UDP blackhole hits node_2 and node_3 across 2 sites while len(s.recent) == 8.
+	for _, item := range []struct {
+		n   *smartNode
+		key string
+	}{
+		{b, "site1.example"},
+		{c, "site1.example"},
+		{b, "site2.example"},
+	} {
+		f := &smartFlow{s: s, node: item.n, key: item.key, gen: 0, start: now.Add(-3 * time.Second), tcp: false}
+		f.up.Store(1200)
+		f.finish()
+	}
+
+	if !s.inOutageAtomic.Load() {
+		t.Fatal("len(s.recent)==8 shadowed hasSystemicFailurePatternLocked and failed to engage total outage")
+	}
+	if b.failures != 0 || c.failures != 0 || !b.coolUntil.IsZero() || !c.coolUntil.IsZero() {
+		t.Fatalf("healthy nodes penalized during shadowed outage: b=(%d,%v) c=(%d,%v)", b.failures, b.coolUntil, c.failures, c.coolUntil)
+	}
+}
+
+func TestSmartHealthyUDPDownlinkAdvancesOkEpochAndPreventsFalseOutage(t *testing.T) {
+	t.Run("udp_downlink_prevents_false_systemic_outage", func(t *testing.T) {
+		s := smartTestPool(t, 3)
+		a, b, c := s.nodes[0], s.nodes[1], s.nodes[2]
+		now := time.Now()
+
+		// Site 1 UDP fails on node_1, then healthy QUIC/UDP flow on node_3 receives real downlink.
+		fFail1 := &smartFlow{s: s, node: a, key: "blocked1.example", gen: 0, start: now.Add(-3 * time.Second), tcp: false}
+		fFail1.up.Store(1200)
+		fFail1.finish()
+
+		fHealthy1 := &smartFlow{s: s, node: c, key: "quic-ok1.example", gen: 0, start: now, tcp: false}
+		fHealthy1.received(1024)
+		fHealthy1.finish()
+
+		// Unrelated site fails on node_2, then another healthy UDP flow receives downlink.
+		fFail2 := &smartFlow{s: s, node: b, key: "blocked1.example", gen: 0, start: now.Add(-3 * time.Second), tcp: false}
+		fFail2.up.Store(1200)
+		fFail2.finish()
+
+		fHealthy2 := &smartFlow{s: s, node: c, key: "quic-ok2.example", gen: 0, start: now, tcp: false}
+		fHealthy2.received(2048)
+		fHealthy2.finish()
+
+		// node_1 fails a 2nd distinct site -> must not falsely enter total outage, and node_1 must be penalized.
+		fFail3 := &smartFlow{s: s, node: a, key: "blocked2.example", gen: 0, start: now.Add(-3 * time.Second), tcp: false}
+		fFail3.up.Store(1200)
+		fFail3.finish()
+
+		if s.inOutageAtomic.Load() {
+			t.Fatal("healthy UDP downlink did not advance okEpoch; falsely entered total outage")
+		}
+		if a.failures == 0 || !time.Now().Before(a.coolUntil) {
+			t.Fatalf("dead node_1 was not penalized despite healthy UDP traffic: failures=%d cool=%v", a.failures, a.coolUntil)
+		}
+	})
+
+	t.Run("ongoing_stream_downlink_prevents_false_all_dial_outage_and_recovers", func(t *testing.T) {
+		s := smartTestPool(t, 3)
+		now := time.Now()
+
+		// Open an ongoing active stream that already received its first byte earlier.
+		stream := &smartFlow{s: s, node: s.nodes[2], key: "video.example", gen: 0, start: now.Add(-10 * time.Second), tcp: true}
+		stream.received(4096)
+
+		// Site 1 fails all candidates.
+		_, _, err := dialSmart(t.Context(), s, "tcp", M.ParseSocksaddr("bad1.example:443"), func(context.Context, adapter.Outbound) (net.Conn, error) {
+			return nil, context.DeadlineExceeded
+		})
+		if err == nil {
+			t.Fatal("expected bad1 failure")
+		}
+
+		// Simulate >=1s elapsed since last throttled bump; ongoing stream receives more bytes -> advances okEpoch.
+		s.lastOkEpochBumpNs.Store(time.Now().Add(-2 * time.Second).UnixNano())
+		epochBefore := s.okEpoch.Load()
+		stream.received(8192)
+		if s.okEpoch.Load() <= epochBefore {
+			t.Fatal("ongoing stream downlink after >=1s did not advance okEpoch")
+		}
+
+		// Site 2 fails all candidates -> must not falsely enter total outage because ongoing stream just proved downlink!
+		_, _, err = dialSmart(t.Context(), s, "tcp", M.ParseSocksaddr("bad2.example:443"), func(context.Context, adapter.Outbound) (net.Conn, error) {
+			return nil, context.DeadlineExceeded
+		})
+		if err == nil {
+			t.Fatal("expected bad2 failure")
+		}
+		if s.inOutageAtomic.Load() {
+			t.Fatal("ongoing stream downlink did not prevent false total outage on recordDialAllFailed")
+		}
+
+		// If outage does engage later, subsequent downlink on an already-open stream recovers it cleanly.
+		s.mu.Lock()
+		s.enterTotalOutageLocked(time.Now(), true)
+		s.mu.Unlock()
+		if !s.inOutageAtomic.Load() {
+			t.Fatal("expected outage active")
+		}
+		stream.received(4096)
+		if s.inOutageAtomic.Load() {
+			t.Fatal("subsequent downlink bytes on an existing stream did not clear total outage")
+		}
+	})
 }
