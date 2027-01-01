@@ -142,7 +142,7 @@ HacBox 提供两种代理模式，可在设置中随时切换：
 
 <!-- ALL-CONTRIBUTORS-LIST:END -->
 
-本项目遵循 [all-contributors](https://github.com/all-contributors/all-contributors) 规范，欢迎任何形式的贡献！
+本项目遵循 [all-contributors](https://github.com/all-contributors/allcontributors.org) 规范，欢迎任何形式的贡献！
 
 ---
 
@@ -160,7 +160,7 @@ HacBox 的构建离不开以下优秀的开源项目与设计参考：
 - [throneproj/Throne](https://github.com/throneproj/Throne) — sing-box API 与内置仪表板交互参考
 - [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) — 桌面端轻量模式参考
 - [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) — 交互工作流与测速设计参考
-- [chen08209/FlClash](https://github.com/chen08209/FlClash) — 现代界面与主题配色参考
+- [chen08209/FlClash](https://github.com/concord-net/FlClash) — 现代界面与主题配色参考
 - [chrisbanes/haze](https://github.com/chrisbanes/haze) — Android 渐进毛玻璃效果组件
 - [MetaCubeX/restls-client-go](https://github.com/MetaCubeX/restls-client-go) — Shadowsocks 的 Restls 插件支持
 - [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd) — Clash API 兼容的外部 Web 面板

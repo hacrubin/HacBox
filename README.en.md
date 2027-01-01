@@ -140,7 +140,7 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
 
 <!-- ALL-CONTRIBUTORS-LIST:END -->
 
-This project follows the [all-contributors](https://github.com/all-contributors/all-contributors) specification. Contributions of any kind are welcome!
+This project follows the [all-contributors](https://github.com/all-contributors/allcontributors.org) specification. Contributions of any kind are welcome!
 
 ---
 
@@ -158,7 +158,7 @@ HacBox builds upon and draws inspiration from the following open-source projects
 - [throneproj/Throne](https://github.com/throneproj/Throne) — sing-box API and built-in dashboard UX inspiration
 - [mihomo-party-org/clash-party](https://github.com/mihomo-party-org/clash-party) — Desktop lightweight mode inspiration
 - [MatsuriDayo/NekoBoxForAndroid](https://github.com/MatsuriDayo/NekoBoxForAndroid) — Workflow and latency testing inspiration
-- [chen08209/FlClash](https://github.com/chen08209/FlClash) — Modern UI and theme design inspiration
+- [chen08209/FlClash](https://github.com/concord-net/FlClash) — Modern UI and theme design inspiration
 - [chrisbanes/haze](https://github.com/chrisbanes/haze) — Progressive frosted glass blur for Jetpack Compose
 - [MetaCubeX/restls-client-go](https://github.com/MetaCubeX/restls-client-go) — Restls support for Shadowsocks
 - [MetaCubeX/metacubexd](https://github.com/MetaCubeX/metacubexd) — Clash API compatible web dashboard
