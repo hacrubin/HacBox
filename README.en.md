@@ -9,8 +9,8 @@
     <img alt="Core" src="https://img.shields.io/badge/Core-sing--box-5856D6?style=flat-square" />
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-orange?style=flat-square" /></a>
     <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
-<a href="#contributors"><img alt="All Contributors" src="https://img.shields.io/badge/All%20Contributors-10-007AFF?style=flat-square" /></a>
-<!-- ALL-CONTRIBUTORS-BADGE:END -->
+    <a href="#contributors"><img alt="Contributors" src="https://img.shields.io/badge/Contributors-22-007AFF?style=flat-square" /></a>
+    <!-- ALL-CONTRIBUTORS-BADGE:END -->
   </p>
   <p>
     <a href="README.md">简体中文</a> &nbsp;|&nbsp; <strong>English</strong> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/">Website</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/docs/">Docs</a>
@@ -111,36 +111,21 @@ Download the latest packages and APKs from [GitHub Releases](https://github.com/
 
 ## Contributors
 
-Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/en/reference/emoji-key/)):
+Thanks to everyone who has helped improve HacBox through docs, bug reports, and feature ideas. Contributions of any kind are always welcome.
 
 <!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->
 <!-- prettier-ignore-start -->
 <!-- markdownlint-disable -->
-<table>
-  <tbody>
-    <tr>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/WenSu577"><img src="https://avatars.githubusercontent.com/u/57711961?v=4&size=100" width="100px" height="100px" alt="WenSu577"/><br /><sub><b>WenSu577</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3AWenSu577" title="Bug reports">🐛</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/shionryuu"><img src="https://avatars.githubusercontent.com/u/8946974?v=4&size=100" width="100px" height="100px" alt="shionryuu"/><br /><sub><b>shionryuu</b></sub></a><br /><a href="#ideas-shionryuu" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/xmengnet"><img src="https://avatars.githubusercontent.com/u/51263043?v=4&size=100" width="100px" height="100px" alt="xmengnet"/><br /><sub><b>xmengnet</b></sub></a><br /><a href="#ideas-xmengnet" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/sxljj521-pixel"><img src="https://avatars.githubusercontent.com/u/271796666?v=4&size=100" width="100px" height="100px" alt="故山河万里"/><br /><sub><b>故山河万里</b></sub></a><br /><a href="#ideas-sxljj521-pixel" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/biankobe24"><img src="https://avatars.githubusercontent.com/u/9103468?v=4&size=100" width="100px" height="100px" alt="biankobe24"/><br /><sub><b>biankobe24</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Abiankobe24" title="Bug reports">🐛</a> <a href="#ideas-biankobe24" title="Ideas, Planning, & Feedback">🤔</a></td>
-    </tr>
-    <tr>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/Otis0227"><img src="https://avatars.githubusercontent.com/u/106000651?v=4&size=100" width="100px" height="100px" alt="Otis0227"/><br /><sub><b>Otis0227</b></sub></a><br /><a href="#ideas-Otis0227" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/ads12333"><img src="https://avatars.githubusercontent.com/u/195622540?v=4&size=100" width="100px" height="100px" alt="gitvip770"/><br /><sub><b>gitvip770</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Aads12333" title="Bug reports">🐛</a> <a href="#ideas-ads12333" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/zhangxuewen1112"><img src="https://avatars.githubusercontent.com/u/33448454?v=4&size=100" width="100px" height="100px" alt="Ioco"/><br /><sub><b>Ioco</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues/9" title="Bug reports">🐛</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/wanwushequ"><img src="https://avatars.githubusercontent.com/u/233606456?v=4&size=100" width="100px" height="100px" alt="Michael"/><br /><sub><b>Michael</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Awanwushequ" title="Bug reports">🐛</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/necrosn"><img src="https://avatars.githubusercontent.com/u/72331367?v=4&size=100" width="100px" height="100px" alt="necrosn"/><br /><sub><b>necrosn</b></sub></a><br /><a href="#ideas-necrosn" title="Ideas, Planning, & Feedback">🤔</a></td>
-    </tr>
-  </tbody>
-</table>
-
+<p align="center">
+  <a href="https://github.com/WenSu577" title="WenSu577 - Bug Reports"><img src="docs/contributors/WenSu577.svg" width="94" height="120" alt="WenSu577" /></a><a href="https://github.com/shionryuu" title="shionryuu - Ideas"><img src="docs/contributors/shionryuu.svg" width="94" height="120" alt="shionryuu" /></a><a href="https://github.com/xmengnet" title="xmengnet - Ideas"><img src="docs/contributors/xmengnet.svg" width="94" height="120" alt="xmengnet" /></a><a href="https://github.com/sxljj521-pixel" title="故山河万里 (@sxljj521-pixel) - Ideas"><img src="docs/contributors/sxljj521-pixel.svg" width="94" height="120" alt="故山河万里" /></a><a href="https://github.com/biankobe24" title="biankobe24 - Bug Reports, Ideas"><img src="docs/contributors/biankobe24.svg" width="94" height="120" alt="biankobe24" /></a><a href="https://github.com/Otis0227" title="Otis0227 - Ideas"><img src="docs/contributors/Otis0227.svg" width="94" height="120" alt="Otis0227" /></a><a href="https://github.com/ads12333" title="gitvip770 (@ads12333) - Bug Reports, Ideas"><img src="docs/contributors/ads12333.svg" width="94" height="120" alt="gitvip770" /></a>
+  <br />
+  <a href="https://github.com/zhangxuewen1112" title="Ioco (@zhangxuewen1112) - Bug Reports"><img src="docs/contributors/zhangxuewen1112.svg" width="94" height="120" alt="Ioco" /></a><a href="https://github.com/wanwushequ" title="Michael (@wanwushequ) - Bug Reports"><img src="docs/contributors/wanwushequ.svg" width="94" height="120" alt="Michael" /></a><a href="https://github.com/necrosn" title="necrosn - Ideas"><img src="docs/contributors/necrosn.svg" width="94" height="120" alt="necrosn" /></a><a href="https://github.com/BitComing" title="BitCom (@BitComing) - Bug Reports"><img src="docs/contributors/BitComing.svg" width="94" height="120" alt="BitCom" /></a><a href="https://github.com/THINK37" title="THINK37 - Ideas"><img src="docs/contributors/THINK37.svg" width="94" height="120" alt="THINK37" /></a><a href="https://github.com/ssgdplw" title="ssgdplw - Ideas"><img src="docs/contributors/ssgdplw.svg" width="94" height="120" alt="ssgdplw" /></a><a href="https://github.com/85szhrnb" title="85szhrnb - Ideas"><img src="docs/contributors/85szhrnb.svg" width="94" height="120" alt="85szhrnb" /></a><a href="https://github.com/EhViewer1" title="灰太狼不吃羊 (@EhViewer1) - Bug Reports"><img src="docs/contributors/EhViewer1.svg" width="94" height="120" alt="灰太狼不吃羊" /></a>
+  <br />
+  <a href="https://github.com/jimmy-yao" title="jimmy-yao - Bug Reports"><img src="docs/contributors/jimmy-yao.svg" width="94" height="120" alt="jimmy-yao" /></a><a href="https://github.com/Jacksmalse" title="Jacksmalse - Ideas"><img src="docs/contributors/Jacksmalse.svg" width="94" height="120" alt="Jacksmalse" /></a><a href="https://github.com/humuchen" title="humuchen - Ideas"><img src="docs/contributors/humuchen.svg" width="94" height="120" alt="humuchen" /></a><a href="https://github.com/uni-earth" title="The Earth (@uni-earth) - Bug Reports, Ideas"><img src="docs/contributors/uni-earth.svg" width="94" height="120" alt="The Earth" /></a><a href="https://github.com/RomanusDev" title="RomanusDev - Bug Reports"><img src="docs/contributors/RomanusDev.svg" width="94" height="120" alt="RomanusDev" /></a><a href="https://github.com/Augus1217" title="Augus (@Augus1217) - Docs"><img src="docs/contributors/Augus1217.svg" width="94" height="120" alt="Augus" /></a><a href="https://github.com/qianyiqq" title="qianyiqq - Ideas"><img src="docs/contributors/qianyiqq.svg" width="94" height="120" alt="qianyiqq" /></a>
+</p>
 <!-- markdownlint-restore -->
 <!-- prettier-ignore-end -->
-
 <!-- ALL-CONTRIBUTORS-LIST:END -->
-
-This project follows the [all-contributors](https://github.com/all-contributors/allcontributors.org) specification. Contributions of any kind are welcome!
 
 ---
 

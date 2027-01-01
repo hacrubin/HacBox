@@ -9,8 +9,8 @@
     <img alt="Core" src="https://img.shields.io/badge/Core-sing--box-5856D6?style=flat-square" />
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-orange?style=flat-square" /></a>
     <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
-<a href="#contributors"><img alt="All Contributors" src="https://img.shields.io/badge/All%20Contributors-10-007AFF?style=flat-square" /></a>
-<!-- ALL-CONTRIBUTORS-BADGE:END -->
+    <a href="#contributors"><img alt="Contributors" src="https://img.shields.io/badge/Contributors-22-007AFF?style=flat-square" /></a>
+    <!-- ALL-CONTRIBUTORS-BADGE:END -->
   </p>
   <p>
     <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.en.md">English</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/">项目主页</a> &nbsp;|&nbsp; <a href="https://hacrubin.github.io/HacBox/docs/">使用文档</a>
@@ -113,36 +113,21 @@ HacBox 提供两种代理模式，可在设置中随时切换：
 
 ## 贡献者
 
-感谢以下在 Issue 中反馈问题与提出建议的朋友（[图标说明](https://allcontributors.org/en/reference/emoji-key/)）：
+感谢以下通过文档改进、问题反馈与功能建议帮助 HacBox 不断完善的社区贡献者，欢迎任何形式的参与与反馈。
 
 <!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->
 <!-- prettier-ignore-start -->
 <!-- markdownlint-disable -->
-<table>
-  <tbody>
-    <tr>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/WenSu577"><img src="https://avatars.githubusercontent.com/u/57711961?v=4&size=100" width="100px" height="100px" alt="WenSu577"/><br /><sub><b>WenSu577</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3AWenSu577" title="Bug reports">🐛</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/shionryuu"><img src="https://avatars.githubusercontent.com/u/8946974?v=4&size=100" width="100px" height="100px" alt="shionryuu"/><br /><sub><b>shionryuu</b></sub></a><br /><a href="#ideas-shionryuu" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/xmengnet"><img src="https://avatars.githubusercontent.com/u/51263043?v=4&size=100" width="100px" height="100px" alt="xmengnet"/><br /><sub><b>xmengnet</b></sub></a><br /><a href="#ideas-xmengnet" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/sxljj521-pixel"><img src="https://avatars.githubusercontent.com/u/271796666?v=4&size=100" width="100px" height="100px" alt="故山河万里"/><br /><sub><b>故山河万里</b></sub></a><br /><a href="#ideas-sxljj521-pixel" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/biankobe24"><img src="https://avatars.githubusercontent.com/u/9103468?v=4&size=100" width="100px" height="100px" alt="biankobe24"/><br /><sub><b>biankobe24</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Abiankobe24" title="Bug reports">🐛</a> <a href="#ideas-biankobe24" title="Ideas, Planning, & Feedback">🤔</a></td>
-    </tr>
-    <tr>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/Otis0227"><img src="https://avatars.githubusercontent.com/u/106000651?v=4&size=100" width="100px" height="100px" alt="Otis0227"/><br /><sub><b>Otis0227</b></sub></a><br /><a href="#ideas-Otis0227" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/ads12333"><img src="https://avatars.githubusercontent.com/u/195622540?v=4&size=100" width="100px" height="100px" alt="gitvip770"/><br /><sub><b>gitvip770</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Aads12333" title="Bug reports">🐛</a> <a href="#ideas-ads12333" title="Ideas, Planning, & Feedback">🤔</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/zhangxuewen1112"><img src="https://avatars.githubusercontent.com/u/33448454?v=4&size=100" width="100px" height="100px" alt="Ioco"/><br /><sub><b>Ioco</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues/9" title="Bug reports">🐛</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/wanwushequ"><img src="https://avatars.githubusercontent.com/u/233606456?v=4&size=100" width="100px" height="100px" alt="Michael"/><br /><sub><b>Michael</b></sub></a><br /><a href="https://github.com/hacrubin/HacBox/issues?q=author%3Awanwushequ" title="Bug reports">🐛</a></td>
-      <td align="center" valign="top" width="20%"><a href="https://github.com/necrosn"><img src="https://avatars.githubusercontent.com/u/72331367?v=4&size=100" width="100px" height="100px" alt="necrosn"/><br /><sub><b>necrosn</b></sub></a><br /><a href="#ideas-necrosn" title="Ideas, Planning, & Feedback">🤔</a></td>
-    </tr>
-  </tbody>
-</table>
-
+<p align="center">
+  <a href="https://github.com/WenSu577" title="WenSu577 - 问题反馈"><img src="docs/contributors/WenSu577.svg" width="94" height="120" alt="WenSu577" /></a><a href="https://github.com/shionryuu" title="shionryuu - 功能建议"><img src="docs/contributors/shionryuu.svg" width="94" height="120" alt="shionryuu" /></a><a href="https://github.com/xmengnet" title="xmengnet - 功能建议"><img src="docs/contributors/xmengnet.svg" width="94" height="120" alt="xmengnet" /></a><a href="https://github.com/sxljj521-pixel" title="故山河万里 (@sxljj521-pixel) - 功能建议"><img src="docs/contributors/sxljj521-pixel.svg" width="94" height="120" alt="故山河万里" /></a><a href="https://github.com/biankobe24" title="biankobe24 - 问题反馈、功能建议"><img src="docs/contributors/biankobe24.svg" width="94" height="120" alt="biankobe24" /></a><a href="https://github.com/Otis0227" title="Otis0227 - 功能建议"><img src="docs/contributors/Otis0227.svg" width="94" height="120" alt="Otis0227" /></a><a href="https://github.com/ads12333" title="gitvip770 (@ads12333) - 问题反馈、功能建议"><img src="docs/contributors/ads12333.svg" width="94" height="120" alt="gitvip770" /></a>
+  <br />
+  <a href="https://github.com/zhangxuewen1112" title="Ioco (@zhangxuewen1112) - 问题反馈"><img src="docs/contributors/zhangxuewen1112.svg" width="94" height="120" alt="Ioco" /></a><a href="https://github.com/wanwushequ" title="Michael (@wanwushequ) - 问题反馈"><img src="docs/contributors/wanwushequ.svg" width="94" height="120" alt="Michael" /></a><a href="https://github.com/necrosn" title="necrosn - 功能建议"><img src="docs/contributors/necrosn.svg" width="94" height="120" alt="necrosn" /></a><a href="https://github.com/BitComing" title="BitCom (@BitComing) - 问题反馈"><img src="docs/contributors/BitComing.svg" width="94" height="120" alt="BitCom" /></a><a href="https://github.com/THINK37" title="THINK37 - 功能建议"><img src="docs/contributors/THINK37.svg" width="94" height="120" alt="THINK37" /></a><a href="https://github.com/ssgdplw" title="ssgdplw - 功能建议"><img src="docs/contributors/ssgdplw.svg" width="94" height="120" alt="ssgdplw" /></a><a href="https://github.com/85szhrnb" title="85szhrnb - 功能建议"><img src="docs/contributors/85szhrnb.svg" width="94" height="120" alt="85szhrnb" /></a><a href="https://github.com/EhViewer1" title="灰太狼不吃羊 (@EhViewer1) - 问题反馈"><img src="docs/contributors/EhViewer1.svg" width="94" height="120" alt="灰太狼不吃羊" /></a>
+  <br />
+  <a href="https://github.com/jimmy-yao" title="jimmy-yao - 问题反馈"><img src="docs/contributors/jimmy-yao.svg" width="94" height="120" alt="jimmy-yao" /></a><a href="https://github.com/Jacksmalse" title="Jacksmalse - 功能建议"><img src="docs/contributors/Jacksmalse.svg" width="94" height="120" alt="Jacksmalse" /></a><a href="https://github.com/humuchen" title="humuchen - 功能建议"><img src="docs/contributors/humuchen.svg" width="94" height="120" alt="humuchen" /></a><a href="https://github.com/uni-earth" title="The Earth (@uni-earth) - 问题反馈、功能建议"><img src="docs/contributors/uni-earth.svg" width="94" height="120" alt="The Earth" /></a><a href="https://github.com/RomanusDev" title="RomanusDev - 问题反馈"><img src="docs/contributors/RomanusDev.svg" width="94" height="120" alt="RomanusDev" /></a><a href="https://github.com/Augus1217" title="Augus (@Augus1217) - 文档改进"><img src="docs/contributors/Augus1217.svg" width="94" height="120" alt="Augus" /></a><a href="https://github.com/qianyiqq" title="qianyiqq - 功能建议"><img src="docs/contributors/qianyiqq.svg" width="94" height="120" alt="qianyiqq" /></a>
+</p>
 <!-- markdownlint-restore -->
 <!-- prettier-ignore-end -->
-
 <!-- ALL-CONTRIBUTORS-LIST:END -->
-
-本项目遵循 [all-contributors](https://github.com/all-contributors/allcontributors.org) 规范，欢迎任何形式的贡献！
 
 ---
 
