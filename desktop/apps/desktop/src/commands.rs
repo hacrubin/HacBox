@@ -58,13 +58,9 @@ pub enum MacNetworkAction {
     ApplyPreset,
 }
 
-pub fn mac_network_in_use(transparent: bool, settings: &AppSettings, status: &CoreStatus) -> bool {
-    if transparent {
-        settings.win_bridge_enabled || status.win_bridge_active
-    } else {
-        // A saved TUN preset must not prevent reauthorization after an update.
-        status.tun_active || status.system_proxy_active
-    }
+pub fn mac_network_in_use(status: &CoreStatus) -> bool {
+    // A saved TUN preset must not prevent reauthorization after an update.
+    status.tun_active || status.system_proxy_active
 }
 
 /// The dashboard previews the same change the worker applies to its latest snapshot.
@@ -369,7 +365,6 @@ pub enum AppCommand {
         enable_after: bool,
     },
     ManageMacNetwork {
-        transparent: bool,
         action: MacNetworkAction,
     },
     InstallService,

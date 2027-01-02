@@ -8,7 +8,6 @@ import (
 
 	"github.com/hacrubin/hacbox/core-daemon/internal/config"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
-	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge/internal/flowpolicy"
 )
 
 type processMatcher struct {
@@ -47,10 +46,37 @@ func (pm *processMatcher) shouldIntercept(execPath string) bool {
 	if execPath == "" {
 		return pm.bypassMode
 	}
-	return flowpolicy.Selected(execPath, pm.names, pm.regexes) != pm.bypassMode
+	matched := false
+	base := filepath.Base(execPath)
+	if pm.names[base] {
+		matched = true
+	} else {
+		for _, rx := range pm.regexes {
+			if rx.MatchString(execPath) {
+				matched = true
+				break
+			}
+		}
+	}
+	if pm.bypassMode {
+		return !matched
+	}
+	return matched
 }
 
-func isBypassDestination(ip netip.Addr) bool { return flowpolicy.BypassDestination(ip) }
+func isBypassDestination(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		if b[0] == 255 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) {
+			return true
+		}
+	}
+	return false
+}
 
 func isProtectedBridgePeer(execPath string) bool {
 	if execPath == "" {

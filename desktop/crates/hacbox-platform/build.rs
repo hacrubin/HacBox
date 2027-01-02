@@ -1,10 +1,10 @@
-//! Link the macOS extension host and local updater integrity checks.
+//! Link the macOS local updater integrity checks on macOS.
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    if !cfg!(target_os = "macos") || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
     assert_eq!(
@@ -19,8 +19,8 @@ fn main() {
         .arg(out.join("libhacbox_host.a"));
     let root = PathBuf::from("../../installer/macos");
     println!("cargo:rerun-if-changed=../../../core-daemon/internal/mactun/signing_darwin.h");
-    println!("cargo:rerun-if-changed=../../installer/macos/transparent");
-    for file in ["transparent/Host.m", "update_host.m"] {
+    {
+        let file = "update_host.m";
         let source = root.join(file);
         let obj = out.join(source.file_stem().unwrap()).with_extension("o");
         println!("cargo:rerun-if-changed={}", source.display());
@@ -52,16 +52,7 @@ fn main() {
     assert!(archive.status().expect("launch libtool").success());
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=hacbox_host");
-    for framework in [
-        "Foundation",
-        "CoreFoundation",
-        "AppKit",
-        "Security",
-        "ServiceManagement",
-        "SystemExtensions",
-        "NetworkExtension",
-        "Network",
-    ] {
+    for framework in ["Foundation", "CoreFoundation", "Security"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

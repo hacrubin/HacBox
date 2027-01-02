@@ -383,9 +383,7 @@ fn build_scope_control_card(
         }
         let linux_auth = state.bridge_needs_service();
         if state.win_bridge_needs_auth() {
-            let (hint, label) = if state.platform == PlatformKind::MacOS {
-                (s.macos_extension_hint, s.macos_install)
-            } else if linux_auth {
+            let (hint, label) = if linux_auth {
                 if state.privilege.service_installed {
                     (s.bridge_update_linux, s.bridge_reinstall_linux)
                 } else {
@@ -411,12 +409,7 @@ fn build_scope_control_card(
                         PrismButtonSize::Sm,
                         false,
                         move |st: &mut HacAppState| {
-                            st.dispatch(if st.platform == PlatformKind::MacOS {
-                                AppCommand::ManageMacNetwork {
-                                    transparent: true,
-                                    action: crate::commands::MacNetworkAction::Register,
-                                }
-                            } else if linux_auth {
+                            st.dispatch(if linux_auth {
                                 AppCommand::AuthorizeBridge {
                                     enable_after: false,
                                 }
@@ -528,7 +521,7 @@ fn build_scope_control_card(
 
     if !state.privilege.tun_ready {
         let service_busy = state.platform == PlatformKind::MacOS
-            && crate::commands::mac_network_in_use(false, &state.settings, &state.status);
+            && crate::commands::mac_network_in_use(&state.status);
         let (priv_desc, install_label) = match state.platform {
             PlatformKind::Windows if state.privilege.service_installed => {
                 (s.priv_mismatch_win, s.priv_update_win)
@@ -557,7 +550,6 @@ fn build_scope_control_card(
                 |st: &mut HacAppState| {
                     st.dispatch(if st.platform == PlatformKind::MacOS {
                         AppCommand::ManageMacNetwork {
-                            transparent: false,
                             action: crate::commands::MacNetworkAction::Register,
                         }
                     } else {

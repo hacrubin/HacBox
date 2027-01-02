@@ -1051,8 +1051,11 @@ fn apply_login_preference(launch: &mut LaunchOptions, data_dir: &std::path::Path
 
 fn main() {
     #[cfg(target_os = "macos")]
-    if let Some(status) = hacbox_platform::macos::dispatch_network_host() {
-        std::process::exit(status);
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--macos-tun-service" || arg == "--macos-transparent")
+    {
+        std::process::exit(2);
     }
     // OpenCode Windows handoff hygiene: shed PCA compat layers and leave install folder before
     // spawning any child processes or relaunches.
@@ -1316,7 +1319,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_all_four_controls_fit_each_dashboard() {
+    fn macos_proxy_controls_fit_each_dashboard() {
         use crate::app_state::DashboardStyle;
         for style in DashboardStyle::ALL {
             for width in [770.0, 950.0, 1280.0] {
@@ -1333,7 +1336,6 @@ mod tests {
                 let elements = rt.elements();
                 let controls = [
                     "dash-toggle-sysproxy-row",
-                    "dash-toggle-winbridge-row",
                     "dash-local-proxy",
                     "dash-toggle-tun-row",
                 ]
@@ -1368,10 +1370,9 @@ mod tests {
         use crate::commands::MacNetworkAction;
         for approved in [false, true] {
             for (idx, sys, tunnel, bridge) in [
-                (0, true, false, true),
-                (1, true, false, false),
-                (2, false, true, false),
-                (3, false, false, false),
+                (0, true, false, false),
+                (1, false, true, false),
+                (2, false, false, false),
             ] {
                 let (tx, rx) = mpsc::channel();
                 let mut state = HacAppState::default();
@@ -1399,11 +1400,12 @@ mod tests {
                 let commands = drain_commands(&rx);
                 if (tunnel || bridge) && !approved {
                     assert_eq!(modes, (false, false, false));
-                    assert!(commands.iter().any(
-                        |cmd| matches!(cmd, AppCommand::ManageMacNetwork {
-                        transparent, action: MacNetworkAction::ApplyPreset
-                    } if *transparent == bridge)
-                    ));
+                    assert!(commands.iter().any(|cmd| matches!(
+                        cmd,
+                        AppCommand::ManageMacNetwork {
+                            action: MacNetworkAction::ApplyPreset
+                        }
+                    )));
                     assert!(
                         !commands
                             .iter()
@@ -1473,6 +1475,9 @@ mod tests {
                 (ProxyMode::Transparent, "dash-toggle-winbridge"),
             ] {
                 let (tx, rx) = mpsc::channel();
+                if platform == PlatformKind::MacOS && mode == ProxyMode::Transparent {
+                    continue;
+                }
                 let mut state = HacAppState::default();
                 state.platform = platform;
                 state.bus = CommandBus::new(tx);
@@ -1685,13 +1690,8 @@ mod tests {
             for key in ["mac-tun-install", "mac-tun-remove"] {
                 click_key(&mut rt, key);
                 assert_eq!(
-                    rx.try_iter().any(|cmd| matches!(
-                        cmd,
-                        AppCommand::ManageMacNetwork {
-                            transparent: false,
-                            ..
-                        }
-                    )),
+                    rx.try_iter()
+                        .any(|cmd| matches!(cmd, AppCommand::ManageMacNetwork { .. })),
                     !tun && !system
                 );
             }
@@ -1699,7 +1699,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_network_controls_follow_each_available_component_independently() {
+    fn macos_network_controls_ignore_stale_extension_capabilities() {
         use crate::commands::MacNetworkAction;
         for (tun, bridge) in [(false, false), (true, false), (false, true), (true, true)] {
             let (tx, rx) = mpsc::channel();
@@ -1719,31 +1719,24 @@ mod tests {
             rt.frame(0.0);
             assert!(rt.find("dash-local-proxy").is_some());
             assert_eq!(rt.find("dash-toggle-tun-label").is_some(), tun);
-            assert_eq!(rt.find("dash-toggle-winbridge-label").is_some(), bridge);
-            if tun || bridge {
-                click_key(
-                    &mut rt,
-                    if tun {
-                        "dash-toggle-tun"
-                    } else {
-                        "dash-toggle-winbridge"
-                    },
-                );
+            assert!(rt.find("dash-toggle-winbridge-label").is_none());
+            if tun {
+                click_key(&mut rt, "dash-toggle-tun");
                 assert!(rt.find("modal-priv-install").is_some());
                 click_key(&mut rt, "modal-priv-install");
-                assert!(
-                    rx.try_iter()
-                        .any(|cmd| matches!(cmd, AppCommand::ManageMacNetwork {
-                    transparent, action: MacNetworkAction::Enable
-                } if transparent != tun))
-                );
+                assert!(rx.try_iter().any(|cmd| matches!(
+                    cmd,
+                    AppCommand::ManageMacNetwork {
+                        action: MacNetworkAction::Enable
+                    }
+                )));
                 assert!(!rt.state.settings.tun_enabled && !rt.state.settings.win_bridge_enabled);
             }
             rt.update(|st, _| st.open_standalone_settings());
             rt.frame(0.0);
             assert!(rt.find("mac-tool-git").is_some());
             assert_eq!(rt.find("mac-tun-install").is_some(), tun);
-            assert_eq!(rt.find("mac-extension-install").is_some(), bridge);
+            assert!(rt.find("mac-extension-install").is_none());
             assert!(rt.find("mac-extension-remove").is_none());
             assert_eq!(rt.find("settings-tun-stack-row").is_some(), tun);
             rt.update(move |st, _| {
@@ -1751,8 +1744,8 @@ mod tests {
                 st.privilege.win_bridge_installed = bridge;
             });
             rt.frame(0.0);
-            assert_eq!(rt.find("mac-extension-remove").is_some(), bridge);
-            assert_eq!(rt.find("mac-extension-install").is_some(), bridge);
+            assert!(rt.find("mac-extension-remove").is_none());
+            assert!(rt.find("mac-extension-install").is_none());
             assert_eq!(rt.find("mac-tun-remove").is_some(), tun);
             assert_eq!(rt.find("mac-tun-install").is_some(), tun);
             rt.update(move |st, _| {

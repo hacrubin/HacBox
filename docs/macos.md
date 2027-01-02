@@ -25,7 +25,7 @@
 
 升级时，如果新版内核无法恢复后台连接原有的代理模式，应用会暂停自动重连并提示检查权限。请确认网络后台服务已就绪，选好需要的模式后再连接。
 
-按应用透明代理需要获 Apple 授权的 [Network Extension](../desktop/installer/macos/transparent/README.md) 和描述文件。发布包不包含该扩展。要按进程分流，可在 TUN 或进入代理端口的流量上使用路由规则。
+按应用透明代理需要获 Apple 授权的 Network Extension 和描述文件。发布包不包含该扩展。要按进程分流，可在 TUN 或进入代理端口的流量上使用路由规则。
 
 ### 分流和开发工具
 
@@ -92,7 +92,6 @@ cargo run --locked -p hacbox-desktop -- --data-dir "$(mktemp -d)"
 
 ```bash
 ./scripts/test_macos_distribution.sh desktop/dist/*-macos-arm64.zip
-bash desktop/installer/macos/transparent/build.sh --check
 (cd core-daemon && go test -race ./internal/mactun/... ./cmd/hacbox-tun-helper ./cmd/hacbox-update ./internal/winbridge/... ./internal/sysproxy/...)
 ```
 

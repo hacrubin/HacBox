@@ -183,9 +183,6 @@ async function check() {
     const bundleRoot = resolve(dirname(binary), '../..')
     const bundled = bundleRoot.endsWith('.app') && binary === join(bundleRoot, 'Contents/MacOS/hacbox-core')
     const helper = join(bundleRoot, 'Contents/Library/LaunchServices/hacbox-tun-helper')
-    const extension = join(bundleRoot, 'Contents/Library/SystemExtensions/com.hacrubin.hacbox.transparent.systemextension')
-    // The network service verifies local code identities. A provisioned
-    // Network Extension has the additional Apple team requirement.
     const packaged = bundled && existsSync(helper)
     const codesign = promisify(execFile).bind(null, '/usr/bin/codesign')
     if (packaged) {
@@ -197,18 +194,14 @@ async function check() {
         await codesign(['--verify', '--strict', '--deep', '-R=identifier "' + id + '"', path])
       }
     }
-    const signature = bundled ? (await codesign(['-dvv', binary])).stderr : ''
-    const hasExtension = bundled && /^TeamIdentifier=[A-Z0-9]{10}$/m.test(signature) && existsSync(extension)
     assert.equal(!!privilege.tunSupported, packaged, 'Network service package detection')
-    assert.equal(!!privilege.winBridgeSupported, hasExtension, 'Network Extension package detection')
+    assert.equal(!!privilege.winBridgeSupported, false, 'macOS does not include per-app proxying')
     if (!packaged) assert.equal(privilege.tunReady, false)
     if (!privilege.tunReady) {
       await assert.rejects(update({tunEnabled: true}), packaged ? /approve/ : /unavailable on macOS/)
     }
-    if (!hasExtension) {
-      assert.equal(privilege.winBridgeAvailable, false)
-      await assert.rejects(update({winBridgeEnabled: true}), /unavailable on macOS/)
-    }
+    assert.equal(privilege.winBridgeAvailable, false)
+    await assert.rejects(update({winBridgeEnabled: true}), /unavailable on macOS/)
     console.log('macOS component discovery passed')
     await update({
       systemProxyEnabled: false, autoConnect: false, allowLan: false, bypassLanInCore: false,

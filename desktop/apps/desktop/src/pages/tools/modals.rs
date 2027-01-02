@@ -335,7 +335,7 @@ fn view_onboarding_modal(
     let t = &theme.tokens;
     let is_en = s.locale == ResolvedLocale::En;
     let isolated = state.launch.isolates_macos_proxy(state.platform);
-    let has_bridge = !isolated && state.bridge_supported();
+    let has_bridge = state.platform != PlatformKind::MacOS && !isolated && state.bridge_supported();
     let is_mac = state.platform == PlatformKind::MacOS;
     let step = state.modal_edits.onboarding_step.min(1);
 
@@ -388,8 +388,8 @@ fn view_onboarding_modal(
             cards.push((
                 HacGlyph::Apps,
                 s.win_bridge_mode,
-                if is_mac { s.macos_network_extension } else if is_en { "Recommended Pair" } else { "推荐搭配" },
-                if is_mac { s.macos_extension_scope } else if is_en {
+                if is_en { "Recommended Pair" } else { "推荐搭配" },
+                if is_en {
                     "Transparently captures only the apps you choose (Git, CLI, IDEs) alongside System Proxy."
                 } else {
                     "按进程精准接管不走系统代理的软件（Git、终端、IDE、游戏），可与系统代理同开。"
@@ -503,17 +503,13 @@ fn view_onboarding_modal(
         if has_bridge {
             presets.push((
                 OnboardingPreset::SysAndBridge,
-                if is_mac { s.macos_bridge_preset } else if is_en {
+                if is_en {
                     "System Proxy + App Bridge"
                 } else {
                     "系统代理 + 透明代理"
                 },
-                if is_mac && !state.privilege.win_bridge_available {
-                    s.macos_network_extension
-                } else {
-                    s.onboarding_preset_recommended
-                },
-                if is_mac { s.macos_extension_scope } else if is_en {
+                s.onboarding_preset_recommended,
+                if is_en {
                     "Best daily balance: browsers use System Proxy while selected dev tools & CLIs route via App Bridge."
                 } else {
                     "日常最佳平衡：浏览器走系统代理，终端与开发工具按进程走透明代理。"
@@ -659,8 +655,8 @@ fn view_onboarding_modal(
             );
         }
 
-        let bridge_auth = selected == OnboardingPreset::SysAndBridge
-            && (state.bridge_needs_service() || (is_mac && state.win_bridge_needs_auth()));
+        let bridge_auth =
+            selected == OnboardingPreset::SysAndBridge && state.bridge_needs_service();
         let require_auth = if selected == OnboardingPreset::SysAndBridge {
             state.win_bridge_needs_auth()
         } else {
@@ -672,7 +668,7 @@ fn view_onboarding_modal(
                 AlertTone::Warning,
                 None,
                 if is_mac {
-                    if bridge_auth { s.macos_extension_hint } else { s.macos_network_approval(state.privilege.service_installed).0 }
+                    s.macos_network_approval(state.privilege.service_installed).0
                 } else if bridge_auth && state.privilege.service_installed {
                     s.bridge_update_linux
                 } else if is_en {
@@ -718,7 +714,6 @@ fn view_onboarding_modal(
                         // has approved the requested component.
                         st.close_modal();
                         st.dispatch(AppCommand::ManageMacNetwork {
-                            transparent: bridge_auth,
                             action: crate::commands::MacNetworkAction::ApplyPreset,
                         });
                         return;
@@ -1031,16 +1026,6 @@ fn view_mode_guide_modal(
         _ if state.platform == PlatformKind::MacOS => (
             {
                 let mut modes = Vec::new();
-                if state.bridge_supported() {
-                    modes.push(GuideModeItem {
-                        glyph: HacGlyph::Apps,
-                        title: s.win_bridge_mode,
-                        badge: s.macos_network_extension,
-                        badge_accent: Some(t.green),
-                        summary: s.macos_extension_scope,
-                        detail: s.macos_extension_hint,
-                    });
-                }
                 if state.tun_supported() {
                     modes.push(GuideModeItem {
                         glyph: HacGlyph::Bolt,
@@ -1351,12 +1336,8 @@ fn view_privilege_prompt_modal(
     let service_busy = state.platform == PlatformKind::MacOS
         && !retry
         && !for_winbridge
-        && crate::commands::mac_network_in_use(false, &state.settings, &state.status);
-    let (mac_desc, mac_cta) = if for_winbridge {
-        (s.macos_extension_hint, s.macos_install)
-    } else {
-        s.macos_network_approval(state.privilege.service_installed)
-    };
+        && crate::commands::mac_network_in_use(&state.status);
+    let (mac_desc, mac_cta) = s.macos_network_approval(state.privilege.service_installed);
     let desc = if retry {
         s.service_retry_body
     } else if service_busy {
@@ -1432,7 +1413,6 @@ fn view_privilege_prompt_modal(
                 st.close_modal();
                 if st.platform == PlatformKind::MacOS {
                     st.dispatch(AppCommand::ManageMacNetwork {
-                        transparent: for_winbridge,
                         action: crate::commands::MacNetworkAction::Enable,
                     });
                 } else if st.platform == PlatformKind::Linux && for_winbridge {
@@ -1449,11 +1429,7 @@ fn view_privilege_prompt_modal(
         if retry {
             s.service_retry_title
         } else if state.platform == PlatformKind::MacOS {
-            if for_winbridge {
-                s.macos_network_extension
-            } else {
-                s.macos_network_service
-            }
+            s.macos_network_service
         } else {
             s.priv_prompt_title
         },

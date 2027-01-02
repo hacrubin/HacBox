@@ -2,11 +2,7 @@ use super::*;
 use crate::commands::{MacNetworkAction, mac_network_in_use};
 
 impl RuntimeController {
-    pub(super) fn manage_mac_network(
-        self: &Arc<Self>,
-        transparent: bool,
-        action: MacNetworkAction,
-    ) {
+    pub(super) fn manage_mac_network(self: &Arc<Self>, action: MacNetworkAction) {
         if self.isolated_run {
             self.app_handle.update(|st, _| {
                 st.push_toast(ToastTone::Warning, st.strings().macos_isolated);
@@ -18,37 +14,24 @@ impl RuntimeController {
         }
         let this = Arc::clone(self);
         thread::spawn(move || {
-            if let Err(err) = this.change_mac_registration(transparent, action) {
+            if let Err(err) = this.change_mac_registration(action) {
                 this.toast(ToastTone::Error, err);
             }
             this.mac_network_busy.store(false, Ordering::Release);
         });
     }
 
-    fn change_mac_registration(
-        self: &Arc<Self>,
-        transparent: bool,
-        action: MacNetworkAction,
-    ) -> Result<(), String> {
+    fn change_mac_registration(self: &Arc<Self>, action: MacNetworkAction) -> Result<(), String> {
         let install = action != MacNetworkAction::Remove;
         let before = self.core.get_state().map_err(|e| e.to_string())?;
-        if mac_network_in_use(transparent, &before.settings, &before.status) {
+        if mac_network_in_use(&before.status) {
             self.app_handle.update(move |st, _| {
                 let s = st.strings();
-                st.push_toast(
-                    ToastTone::Warning,
-                    if transparent {
-                        s.macos_in_use
-                    } else {
-                        s.macos_network_in_use
-                    },
-                );
+                st.push_toast(ToastTone::Warning, s.macos_network_in_use);
             });
             return Ok(());
         }
-        let operation = if transparent {
-            hacbox_platform::macos::manage_transparent_proxy(install).map_err(|e| e.to_string())
-        } else if install {
+        let operation = if install {
             self.core
                 .privilege_install()
                 .map(|_| ())
@@ -70,22 +53,11 @@ impl RuntimeController {
         }
         operation?;
         let after = refreshed.map_err(|e| e.to_string())?;
-        let ready = if transparent {
-            after.privilege.win_bridge_available
-        } else {
-            after.privilege.tun_ready
-        };
+        let ready = after.privilege.tun_ready;
         if install && !ready {
             self.app_handle.update(move |st, _| {
                 let s = st.strings();
-                st.push_toast(
-                    ToastTone::Warning,
-                    if transparent {
-                        s.macos_approval
-                    } else {
-                        s.macos_network_repair_hint
-                    },
-                );
+                st.push_toast(ToastTone::Warning, s.macos_network_repair_hint);
             });
         } else if matches!(
             action,
@@ -99,9 +71,9 @@ impl RuntimeController {
             // Respect a different mode chosen while the OS dialog was open.
             self.bus.send(if action == MacNetworkAction::ApplyPreset {
                 let mut settings = after.settings;
-                settings.system_proxy_enabled = transparent;
-                settings.tun_enabled = !transparent;
-                settings.win_bridge_enabled = transparent;
+                settings.system_proxy_enabled = false;
+                settings.tun_enabled = true;
+                settings.win_bridge_enabled = false;
                 AppCommand::SaveSettings {
                     settings: Box::new(settings),
                     fields: vec![
@@ -113,11 +85,7 @@ impl RuntimeController {
                 }
             } else {
                 AppCommand::SetProxyMode {
-                    mode: if transparent {
-                        ProxyMode::Transparent
-                    } else {
-                        ProxyMode::Tun
-                    },
+                    mode: ProxyMode::Tun,
                     enabled: true,
                     auto_connect: false,
                     disconnect_if_last: false,

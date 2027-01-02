@@ -1784,11 +1784,8 @@ impl HacAppState {
                     || self.privilege.win_bridge_available
                     || self.settings.win_bridge_enabled
             }
-            PlatformKind::MacOS => {
-                self.privilege.platform == "darwin"
-                    && (self.privilege.win_bridge_supported == Some(true)
-                        || self.settings.win_bridge_enabled)
-            }
+            // Allow clearing a preset inherited from another platform.
+            PlatformKind::MacOS => self.settings.win_bridge_enabled,
         }
     }
 
@@ -1803,9 +1800,6 @@ impl HacAppState {
     /// True whenever enabling Transparent Proxy needs privileged core-service
     /// authorization first (Windows WinDivert or Linux eBPF).
     pub(crate) fn win_bridge_needs_auth(&self) -> bool {
-        if self.platform == PlatformKind::MacOS {
-            return self.bridge_supported() && !self.privilege.win_bridge_available;
-        }
         if self.bridge_needs_service() {
             return true;
         }

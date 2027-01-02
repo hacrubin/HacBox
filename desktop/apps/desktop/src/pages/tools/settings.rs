@@ -350,32 +350,17 @@ fn view_privilege_compact_row(state: &HacAppState, theme: &HacTheme, s: &'static
     }
 }
 
-fn mac_network_row(
-    state: &HacAppState,
-    theme: &HacTheme,
-    s: &'static UiStrings,
-    transparent: bool,
-) -> El {
+fn mac_network_row(state: &HacAppState, theme: &HacTheme, s: &'static UiStrings) -> El {
     use crate::commands::{MacNetworkAction, mac_network_in_use};
     let p = &state.privilege;
-    let busy = mac_network_in_use(transparent, &state.settings, &state.status);
-    let (key, title, glyph, ready, registered) = if transparent {
-        (
-            "mac-extension",
-            s.macos_network_extension,
-            HacGlyph::Apps,
-            p.win_bridge_available,
-            p.win_bridge_installed || p.win_bridge_available,
-        )
-    } else {
-        (
-            "mac-tun",
-            s.macos_network_service,
-            HacGlyph::Bolt,
-            p.tun_ready,
-            p.service_installed,
-        )
-    };
+    let busy = mac_network_in_use(&state.status);
+    let (key, title, glyph, ready, registered) = (
+        "mac-tun",
+        s.macos_network_service,
+        HacGlyph::Bolt,
+        p.tun_ready,
+        p.service_installed,
+    );
     let mut actions = row().center_y().gap(6.0);
     let isolated = state.launch.is_isolated_test_run();
     if !ready {
@@ -393,13 +378,11 @@ fn mac_network_row(
             busy || isolated,
             move |st: &mut HacAppState| {
                 st.dispatch(AppCommand::ManageMacNetwork {
-                    transparent,
                     action: MacNetworkAction::Register,
                 })
             },
         ));
     }
-    // A user can revoke a network extension without removing its profile.
     // Allow explicit cleanup even when the provider no longer reports ready.
     if registered {
         actions = actions.child(prism_pill_button(
@@ -412,7 +395,6 @@ fn mac_network_row(
             busy || isolated,
             move |st: &mut HacAppState| {
                 st.dispatch(AppCommand::ManageMacNetwork {
-                    transparent,
                     action: MacNetworkAction::Remove,
                 })
             },
@@ -420,20 +402,12 @@ fn mac_network_row(
     }
     let status = if isolated {
         s.macos_isolated
-    } else if busy && !transparent {
-        s.macos_network_in_use
     } else if busy {
-        s.macos_in_use
-    } else if ready && !transparent {
-        s.macos_network_ready
+        s.macos_network_in_use
     } else if ready {
-        s.settings_privilege_ready
-    } else if !transparent {
-        s.macos_network_approval(registered).0
-    } else if registered {
-        s.macos_approval
+        s.macos_network_ready
     } else {
-        s.macos_not_installed
+        s.macos_network_approval(registered).0
     };
     prism_setting_row_static(
         theme,
@@ -451,14 +425,9 @@ fn append_mac_network_settings(
     theme: &HacTheme,
     s: &'static UiStrings,
 ) {
-    for (transparent, supported) in [
-        (false, state.tun_supported()),
-        (true, state.bridge_supported()),
-    ] {
-        if supported {
-            rows.push(hairline_divider_inset(theme, 52.0, 18.0));
-            rows.push(mac_network_row(state, theme, s, transparent));
-        }
+    if state.tun_supported() {
+        rows.push(hairline_divider_inset(theme, 52.0, 18.0));
+        rows.push(mac_network_row(state, theme, s));
     }
 
     let isolated = state.launch.is_isolated_test_run();

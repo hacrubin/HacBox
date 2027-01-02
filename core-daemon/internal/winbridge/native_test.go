@@ -135,10 +135,8 @@ func TestExpandedBundleScopeOnlyIncludesIntendedDirectory(t *testing.T) {
 		bundle, dir, exe, other = "vscode", "Editor", "CODE.EXE", "OpenCode.exe"
 	case "linux":
 		bundle, dir, exe, other = "cursor", "Cursor-2.0", "cursor-bin", "other"
-	case "darwin":
-		bundle, dir, exe, other = "cursor", "Cursor.app", "Contents/MacOS/Cursor", "Contents/MacOS/Other"
 	default:
-		t.Skip("per-app presets are unavailable on this platform")
+		t.Skip("per-app presets only expand on Windows and Linux")
 	}
 	base := t.TempDir()
 	app := func(folder, file string) model.InstalledAppInfo {
@@ -149,9 +147,6 @@ func TestExpandedBundleScopeOnlyIncludesIntendedDirectory(t *testing.T) {
 		return model.InstalledAppInfo{ExecPath: filepath.Join(d, file), InstallDir: d, BundleID: "custom-local"}
 	}
 	ok, unrelated := app(dir, exe), app(dir+"-helper", other)
-	if runtime.GOOS == "darwin" {
-		ok.BundleID = "com.todesktop.230313mzl4w4u92"
-	}
 	dataDir := filepath.Join(base, ".config", "HacBox")
 	if runtime.GOOS == "windows" {
 		dataDir = filepath.Join(base, "AppData", "Roaming", "HacBox")

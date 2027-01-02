@@ -7,7 +7,6 @@ import (
 	"github.com/hacrubin/hacbox/core-daemon/internal/elevate"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy"
-	"github.com/hacrubin/hacbox/core-daemon/internal/winbridge"
 )
 
 // Report packaging separately from approval. The Mac core runs as a normal
@@ -15,10 +14,7 @@ import (
 func desktopPrivileges(exe string) model.PrivilegeStatus {
 	p := elevate.Status(exe)
 	if runtime.GOOS == "darwin" {
-		packaged, installed, available := winbridge.MacOSStatus(exe)
-		p.WinBridgeSupported = &packaged
-		p.WinBridgeInstalled = installed
-		p.WinBridgeAvailable = available
+		p.WinBridgeSupported = new(bool)
 	}
 	return p
 }
@@ -31,10 +27,8 @@ func macOSNetworkModeError(st model.AppSettings, p model.PrivilegeStatus) error 
 		return errors.New("TUN is unavailable on macOS in this build. Use the complete HacBox app with its network helper")
 	case st.TunEnabled && !p.TunReady:
 		return errors.New("install or reapprove the HacBox network service with administrator permission before enabling TUN")
-	case st.WinBridgeEnabled && (p.WinBridgeSupported == nil || !*p.WinBridgeSupported):
-		return errors.New("transparent proxy is unavailable on macOS without a provisioned network extension")
-	case st.WinBridgeEnabled && !p.WinBridgeAvailable:
-		return errors.New("approve the HacBox network extension before enabling transparent proxy")
+	case st.WinBridgeEnabled:
+		return errors.New("transparent proxy is unavailable on macOS")
 	}
 	return nil
 }

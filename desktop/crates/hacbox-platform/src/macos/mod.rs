@@ -6,11 +6,7 @@ mod watcher;
 #[cfg(target_os = "macos")]
 pub use watcher::MacOsSystemProxyWatcher;
 #[cfg(target_os = "macos")]
-mod network_host;
-#[cfg(target_os = "macos")]
 mod update;
-#[cfg(target_os = "macos")]
-pub use network_host::{dispatch_network_host, manage_transparent_proxy};
 
 use std::path::{Path, PathBuf};
 
@@ -73,13 +69,11 @@ impl PrivilegeUiHost for MacOsHost {
     }
 
     fn elevation_mechanism(&self) -> &'static str {
-        "launchd / NetworkExtension"
+        "launchd"
     }
 
     fn supports_win_bridge(&self) -> bool {
-        // This is a platform hint only. The core verifies the signed package
-        // and publishes approval separately before exposing any controls.
-        bundled_component("Library/SystemExtensions").is_some_and(|p| p.is_dir())
+        false
     }
 
     fn supports_tun_service(&self) -> bool {

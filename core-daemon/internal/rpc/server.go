@@ -6037,7 +6037,6 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 		}
 		if runtime.GOOS == "darwin" && json.Unmarshal(rawParams, &p) == nil && p.Refresh {
 			elevate.RefreshMacOSStatus(s.execPath)
-			winbridge.RefreshMacOSStatus(s.execPath)
 		}
 		return desktopPrivileges(s.execPath), nil
 

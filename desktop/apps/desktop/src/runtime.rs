@@ -3944,14 +3944,11 @@ impl RuntimeController {
                     }
                 });
             }
-            AppCommand::ManageMacNetwork {
-                transparent,
-                action,
-            } => {
+            AppCommand::ManageMacNetwork { action } => {
                 #[cfg(target_os = "macos")]
-                self.manage_mac_network(transparent, action);
+                self.manage_mac_network(action);
                 #[cfg(not(target_os = "macos"))]
-                let _ = (transparent, action);
+                let _ = action;
             }
             AppCommand::InstallService => self.begin_service_install(false),
             AppCommand::UninstallService => {
