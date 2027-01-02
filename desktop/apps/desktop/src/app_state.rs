@@ -1784,8 +1784,7 @@ impl HacAppState {
                     || self.privilege.win_bridge_available
                     || self.settings.win_bridge_enabled
             }
-            // Allow clearing a preset inherited from another platform.
-            PlatformKind::MacOS => self.settings.win_bridge_enabled,
+            PlatformKind::MacOS => false,
         }
     }
 

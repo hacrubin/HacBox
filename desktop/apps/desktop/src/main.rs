@@ -1533,16 +1533,18 @@ mod tests {
 
     #[test]
     fn macos_can_disable_a_disconnected_mode_after_revocation() {
-        for bridge in [false, true] {
+        for (bridge, stale) in [(false, false), (true, false), (true, true)] {
             let (tx, rx) = mpsc::channel();
             let mut state = HacAppState::default();
             state.platform = hacbox_platform::PlatformKind::MacOS;
             state.bus = CommandBus::new(tx);
             state.privilege.platform = "darwin".into();
-            state.privilege.win_bridge_supported = Some(false);
+            state.privilege.win_bridge_supported = Some(stale);
+            state.privilege.win_bridge_available = stale;
             state.status.state = CoreState::Stopped;
             state.settings.tun_enabled = !bridge;
             state.settings.win_bridge_enabled = bridge;
+            assert!(!state.bridge_supported());
             let mut rt = Runtime::new(state, view_shell, (1180.0, 1040.0), Env::new(false, 1.0));
             rt.frame(0.0);
             click_key(
@@ -1554,6 +1556,8 @@ mod tests {
                 },
             );
             assert!(!rt.state.settings.tun_enabled && !rt.state.settings.win_bridge_enabled);
+            assert_eq!(rt.state.status.state, CoreState::Stopped);
+            assert!(rt.find("dash-toggle-winbridge").is_none());
             assert!(rt.find("modal-priv-install").is_none());
             assert!(rx.try_iter().any(|cmd| match cmd {
                 AppCommand::SetProxyMode {

@@ -101,9 +101,8 @@ impl TraySnapshot {
         if PlatformKind::current() == PlatformKind::MacOS {
             let mac = snap.privilege.platform == "darwin";
             self.tun_supported = mac && (snap.privilege.tun_supported || self.tun_enabled);
-            self.win_bridge_supported = mac
-                && (snap.privilege.win_bridge_supported == Some(true)
-                    || snap.settings.win_bridge_enabled);
+            // Only the dashboard can clear an inherited transparent preset.
+            self.win_bridge_supported = false;
         } else {
             self.win_bridge_supported = snap.privilege.win_bridge_supported.unwrap_or(true);
         }

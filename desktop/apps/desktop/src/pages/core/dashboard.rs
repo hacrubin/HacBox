@@ -1339,8 +1339,10 @@ fn toggle_dashboard_mode(st: &mut HacAppState, mode: ProxyMode) {
         ProxyMode::Tun => !st.privilege.tun_ready,
         ProxyMode::Transparent => st.win_bridge_needs_auth(),
     };
-    // On macOS a revoked saved mode must remain removable even while stopped.
-    let revoked = st.platform == PlatformKind::MacOS && needs_auth;
+    // A Mac can inherit a transparent preset but cannot start the extension.
+    // Keep the off switch usable while stopped, even with stale capability data.
+    let revoked =
+        st.platform == PlatformKind::MacOS && (needs_auth || mode == ProxyMode::Transparent);
     let enabled = !(mode.enabled(&st.settings) && (running || revoked));
     if enabled && needs_auth {
         st.open_privilege_prompt(mode == ProxyMode::Transparent);
@@ -1437,7 +1439,22 @@ fn build_intake_rows_styled(
         |st: &mut HacAppState| toggle_dashboard_mode(st, ProxyMode::System),
     )];
 
-    if state.bridge_supported() {
+    if state.platform == PlatformKind::MacOS && state.settings.win_bridge_enabled {
+        // An inherited preset blocks startup. Offer only removal, without a
+        // link to the Windows/Linux backend or its authorization flow.
+        rows.push(intake_control_row(
+            theme,
+            "dash-toggle-winbridge",
+            HacGlyph::Apps,
+            s.win_bridge_mode,
+            Some((s.win_bridge_missing_tag.to_string(), StatusTone::Warning)),
+            true,
+            false,
+            standalone_cards,
+            None::<fn(&mut HacAppState)>,
+            |st: &mut HacAppState| toggle_dashboard_mode(st, ProxyMode::Transparent),
+        ));
+    } else if state.bridge_supported() {
         let wb_state = resolve_win_bridge_runtime_state(Some(&state.status), Some(&state.settings));
         let wb_app_count = state
             .settings
@@ -1447,11 +1464,7 @@ fn build_intake_rows_styled(
             .count()
             + state.settings.win_bridge_bundles.len();
         let wb_armed = is_stopped && state.settings.win_bridge_enabled;
-        // When macOS approval is revoked after disconnecting, the user must
-        // still be able to turn the saved mode off before repairing it.
-        let bridge_revoked =
-            state.platform == PlatformKind::MacOS && !state.privilege.win_bridge_available;
-        let wb_checked = (!is_stopped || bridge_revoked) && state.settings.win_bridge_enabled;
+        let wb_checked = !is_stopped && state.settings.win_bridge_enabled;
         let wb_badge = if is_running {
             match wb_state {
                 WinBridgeState::WaitingNetwork => {
