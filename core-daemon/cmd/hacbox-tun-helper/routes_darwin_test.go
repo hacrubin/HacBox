@@ -97,11 +97,30 @@ func TestRouteHealthRequiresOriginalOwner(t *testing.T) {
 	scoped.Flags |= unix.RTF_IFSCOPE
 	moreSpecific := addRouteMessage(netip.MustParsePrefix("32.0.0.0/4"), 44, 4)
 	for _, messages := range [][]route.Message{nil, {foreign}, {scoped}, {moreSpecific}, {foreign, moreSpecific}} {
-		if err := checkOwnedRoutes(owned, messages, 44); err == nil {
+		if err := checkOwnedRoutes(owned, messages, 44, false); err == nil {
 			t.Fatalf("accepted missing or replaced route: %v", messages)
 		}
 	}
-	if err := checkOwnedRoutes(owned, []route.Message{correct, moreSpecific}, 44); err != nil {
+	if err := checkOwnedRoutes(owned, []route.Message{correct, moreSpecific}, 44, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRuntimeDNSConflict(t *testing.T) {
+	for _, tc := range []struct {
+		dst            string
+		ipv6, conflict bool
+	}{
+		{"172.19.0.2/32", false, true}, {"172.19.0.0/16", true, true}, {"0.0.0.0/0", false, false},
+		{"fdfe:dcba:9877::/64", false, false}, {"fdfe:dcba:9877::/64", true, true},
+	} {
+		foreign := addRouteMessage(netip.MustParsePrefix(tc.dst), 45, 1)
+		if err := checkOwnedRoutes(nil, []route.Message{foreign}, 44, tc.ipv6); (err != nil) != tc.conflict {
+			t.Errorf("%+v: %v", tc, err)
+		}
+		foreign.Flags |= unix.RTF_IFSCOPE
+		if err := checkOwnedRoutes(nil, []route.Message{foreign}, 44, tc.ipv6); err != nil {
+			t.Error(err)
+		}
 	}
 }

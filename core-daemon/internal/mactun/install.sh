@@ -66,15 +66,37 @@ fi
 # Preserve a working job if replacement fails. Only touch this job's files.
 if [ -f "$helper" ]; then /bin/cp -p "$helper" "$work/old-helper"; fi
 if [ -f "$job" ]; then /bin/cp -p "$job" "$work/old.plist"; fi
-# Keep the recovery owner running until the system proxy is restored.
-[ ! -e "$journal" ] || fail "Disconnect the system proxy and wait for recovery before changing the network service."
+# Preserve pending restores. Only explicit, administrator-approved removal
+# may quarantine a malformed journal, never an install or an upgrade.
+corrupt_journal() {
+    [ -f "$journal" ] && [ ! -L "$journal" ] && [ -r "$journal" ] &&
+        [ "$(/usr/bin/stat -f '%u' "$journal")" = 0 ] || return 1
+    # Verify the parser works before interpreting a failure as corruption.
+    /usr/bin/plutil -lint "$job" >/dev/null 2>&1 || return 1
+    ! /usr/bin/plutil -lint "$journal" >/dev/null 2>&1
+}
+[ ! -L "$journal" ] || fail "Unsafe network service recovery record."
+quarantine=0
+if [ -e "$journal" ]; then
+    if [ "$1" = remove ] && corrupt_journal; then
+        quarantine=1
+    else
+        fail "Disconnect the system proxy and wait for recovery before changing the network service."
+    fi
+fi
 loaded=0
 if /bin/launchctl print "system/$label" >/dev/null 2>&1; then
     [ -f "$job" ] || fail "Remove the previous HacBox service using its original app first."
     /bin/launchctl bootout "system/$label"
     loaded=1
 fi
-if [ -e "$journal" ]; then
+# Recheck after bootout. Never move a new, valid journal or overwrite a backup.
+if [ "$quarantine" = 1 ] && corrupt_journal; then
+    if backup=$(/usr/bin/mktemp -d "$state/invalid.XXXXXXXX"); then
+        /bin/mv "$journal" "$backup/" || true
+    fi
+fi
+if [ -e "$journal" ] || [ -L "$journal" ]; then
     if [ "$loaded" = 1 ]; then /bin/launchctl bootstrap system "$job"; fi
     fail "The network service is still restoring the system proxy."
 fi

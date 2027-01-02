@@ -90,7 +90,13 @@ func (s *Server) Handle(peer uint64, pid, op int, raw []byte) (int, error) {
 		return -1, nil
 	case Release:
 		if s.proxyOwner == peer {
-			return -1, s.restoreProxy()
+			err := s.restoreProxy()
+			// pid == 0 denotes XPC invalidation. Only an explicit release
+			// from a live peer can be retried by that peer.
+			if err != nil && pid > 0 {
+				s.proxyOwner = peer
+			}
+			return -1, err
 		}
 		if s.owner == peer {
 			return -1, s.closeLocked()

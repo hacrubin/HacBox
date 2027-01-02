@@ -112,6 +112,15 @@ static int publishChanges(SCPreferencesRef prefs, NSDictionary *changes) {
     return 0;
 }
 
+// Retry only lock contention. Never replay Commit or Apply.
+static Boolean lockPreferences(SCPreferencesRef prefs) {
+    for (unsigned attempt = 0; ; attempt++) {
+        if (SCPreferencesLock(prefs, false)) return true;
+        if (SCError() != kSCStatusPrefsBusy || attempt == 5) return false;
+        usleep(50000);
+    }
+}
+
 // Try the caller's existing authority first. Only an unprivileged caller
 // denied the initial lock can ask macOS for an interactive authorization.
 // Never repeat a write that might already have committed.
@@ -121,7 +130,7 @@ int hacbox_set_proxies(const char *json) {
         NSDictionary *changes = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
         if (![changes isKindOfClass:NSDictionary.class]) return kSCStatusInvalidArgument;
         SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR("HacBox"), NULL);
-        if (prefs && SCPreferencesLock(prefs, false)) {
+        if (prefs && lockPreferences(prefs)) {
             int result = publishChanges(prefs, changes);
             SCPreferencesUnlock(prefs);
             CFRelease(prefs);
@@ -136,7 +145,7 @@ int hacbox_set_proxies(const char *json) {
                                               kAuthorizationFlagDefaults, &auth);
         if (status != errAuthorizationSuccess) return status;
         prefs = SCPreferencesCreateWithAuthorization(NULL, CFSTR("HacBox"), NULL, auth);
-        if (prefs && SCPreferencesLock(prefs, false)) {
+        if (prefs && lockPreferences(prefs)) {
             status = publishChanges(prefs, changes);
             SCPreferencesUnlock(prefs);
         } else {

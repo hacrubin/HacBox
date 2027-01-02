@@ -43,8 +43,8 @@ func (c *testSession) Close() error {
 	if !c.connected {
 		return nil
 	}
-	c.connected = false
-	_, err := c.server.Handle(1, 0, protocol.Release, nil)
+	_, err := c.server.Handle(1, 101, protocol.Release, nil)
+	c.connected = err != nil
 	return err
 }
 
@@ -169,5 +169,27 @@ func TestNoAuthorizationFallbackAfterServiceWrite(t *testing.T) {
 	t.Setenv("HACBOX_ISOLATED_DESKTOP", "1")
 	if err := core.EnableWithService(t.Context(), 2080, nil, fail); !errors.Is(err, proxyerr.Isolated) {
 		t.Fatal("contacted the service while isolated")
+	}
+}
+
+func TestServiceReleaseFailureRetainsBothOwners(t *testing.T) {
+	core, _ := fakeMacProxy(t)
+	service, live := fakeMacProxy(t)
+	before := maps.Clone(live)
+	c := &testSession{server: &protocol.Server{Proxy: service, OwnsListener: func(int, int) bool { return true }}}
+	if err := core.EnableWithService(t.Context(), 2080, nil, c.acquire); err != nil {
+		t.Fatal(err)
+	}
+	apply := service.apply
+	service.apply = func(map[string]macProxyChange) error { return errors.New("busy") }
+	if err := core.Clear(t.Context(), false, 2080); err == nil || !c.connected || core.ActivePort() != 2080 || core.owner == nil {
+		t.Fatal("lost live proxy on failed release")
+	}
+	service.apply = apply
+	if err := c.server.RecoverProxy(false); err != nil || service.ActivePort() != 2080 {
+		t.Fatalf("ticker stole a live session: %v", err)
+	}
+	if err := core.Clear(t.Context(), false, 2080); err != nil || !reflect.DeepEqual(live, before) || core.ActivePort() != 0 {
+		t.Fatalf("retry failed: %v", err)
 	}
 }

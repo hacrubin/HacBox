@@ -271,8 +271,11 @@ func TestMacProxyInterruptedCommitAndFailedCleanup(t *testing.T) {
 	if _, err := os.Stat(m.recordPath()); err != nil {
 		t.Fatal("missing journal after failed rollback")
 	}
+	if m.ActivePort() != 2080 || m.owner == nil {
+		t.Fatal("failed rollback lost retry state")
+	}
 	m.apply = apply
-	if err := m.Clear(ctx, true, 0); err != nil || !reflect.DeepEqual(services, original) {
+	if err := m.Clear(ctx, false, m.ActivePort()); err != nil || !reflect.DeepEqual(services, original) {
 		t.Fatalf("recovery failed: %v", err)
 	}
 }

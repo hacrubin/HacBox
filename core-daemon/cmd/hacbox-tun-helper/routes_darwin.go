@@ -46,20 +46,9 @@ func planRoutes(request []netip.Prefix, messages []route.Message, index int, str
 			break
 		}
 	}
-	owners := make(map[netip.Prefix]int)
-	for _, raw := range messages {
-		msg, ok := raw.(*route.RouteMessage)
-		if !ok || msg.Index <= 0 || msg.Flags&unix.RTF_UP == 0 || msg.Flags&unix.RTF_IFSCOPE != 0 {
-			continue
-		}
-		dst, ok := destinationPrefix(msg)
-		if !ok || dst.Bits() == 0 || (!ipv6 && dst.Addr().Is6()) {
-			continue
-		}
-		if msg.Index != index && isTunnelDNSRoute(dst) {
-			return nil, routeConflict(dst)
-		}
-		owners[dst] = msg.Index
+	owners, err := routeOwners(messages, index, ipv6)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]netip.Prefix, 0, len(request))
 nextRoute:
@@ -67,7 +56,7 @@ nextRoute:
 		for bits := dst.Bits(); bits > 0; bits-- {
 			prefix := netip.PrefixFrom(dst.Addr(), bits).Masked()
 			if owner, exists := owners[prefix]; exists {
-				if owner != index && strict {
+				if owner.Index != index && strict {
 					return nil, routeConflict(prefix)
 				}
 				continue nextRoute
@@ -110,19 +99,33 @@ func destinationPrefix(msg *route.RouteMessage) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, bits).Masked(), width == addr.BitLen()
 }
 
-func checkOwnedRoutes(installed []netip.Prefix, messages []route.Message, index int) error {
-	current := make(map[netip.Prefix]bool, len(installed))
+// Apply the same DNS conflict rules at activation and on each health check.
+func routeOwners(messages []route.Message, index int, ipv6 bool) (map[netip.Prefix]*route.RouteMessage, error) {
+	owners := make(map[netip.Prefix]*route.RouteMessage)
 	for _, raw := range messages {
 		msg, ok := raw.(*route.RouteMessage)
-		if !ok || msg.Index != index || msg.Flags&unix.RTF_UP == 0 || msg.Flags&(unix.RTF_IFSCOPE|unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0 {
+		if !ok || msg.Index <= 0 || msg.Flags&unix.RTF_UP == 0 || msg.Flags&unix.RTF_IFSCOPE != 0 {
 			continue
 		}
-		if dst, ok := destinationPrefix(msg); ok {
-			current[dst] = true
+		dst, ok := destinationPrefix(msg)
+		if !ok || dst.Bits() == 0 || (!ipv6 && dst.Addr().Is6()) {
+			continue
 		}
+		if msg.Index != index && isTunnelDNSRoute(dst) {
+			return nil, routeConflict(dst)
+		}
+		owners[dst] = msg
+	}
+	return owners, nil
+}
+
+func checkOwnedRoutes(installed []netip.Prefix, messages []route.Message, index int, ipv6 bool) error {
+	current, err := routeOwners(messages, index, ipv6)
+	if err != nil {
+		return err
 	}
 	for _, dst := range installed {
-		if !current[dst] {
+		if msg := current[dst]; msg == nil || msg.Index != index || msg.Flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0 {
 			return fmt.Errorf("HacBox TUN route %s disappeared or changed interface", dst)
 		}
 	}

@@ -97,7 +97,7 @@ func TestServiceLifecycleInTemporaryDirectory(t *testing.T) {
 	script = `echo_uid() { echo 0; }
 echo_mode() { case "$1" in *.network) echo 700 ;; *) echo 755 ;; esac; }
 check_plist() {
-    if [ "$(uname)" = Darwin ]; then /usr/bin/plutil "$@"; else test -s "$2"; fi
+    if [ "$(uname)" = Darwin ]; then /usr/bin/plutil "$@"; else test -s "$2" && ! grep -q "^broken" "$2"; fi
 }
 mock_launchctl() {
     case "$1" in
@@ -187,19 +187,38 @@ mock_launchctl() {
 		t.Fatal(err)
 	}
 	for _, path := range []string{journal, journal + ".lock"} {
-		if err := os.WriteFile(path, []byte("pending"), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(`{"port":2080,"before":{"wifi":{}}}`), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	run(remove, false)
 	run(next, false)
-	if read(journal) != "pending" || read(helper) != "new build" {
+	if read(journal) != `{"port":2080,"before":{"wifi":{}}}` || read(helper) != "new build" {
 		t.Fatal("service or recovery state changed while the proxy was active")
 	}
 	if _, err := os.Stat(filepath.Join(root, "loaded")); err != nil {
 		t.Fatal("stopped the recovery owner")
 	}
 	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(helper, journal); err != nil {
+		t.Fatal(err)
+	}
+	run(remove, false)
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, []byte("broken{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(next, false)
+	run(remove, true)
+	backups, err := filepath.Glob(filepath.Join(state, "invalid.*", "macos-proxy.json"))
+	if err != nil || len(backups) != 1 || read(backups[0]) != "broken{" {
+		t.Fatalf("missing quarantined recovery record: %v", backups)
+	}
+	if err := os.RemoveAll(filepath.Dir(backups[0])); err != nil {
 		t.Fatal(err)
 	}
 	run(remove, true)

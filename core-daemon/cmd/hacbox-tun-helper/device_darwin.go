@@ -5,6 +5,7 @@ package main
 /*
 #include <stdbool.h>
 int hb_open_device(int mtu, bool ipv6, int *fd, int *index);
+int hb_deactivate_device(int fd, int index, bool ipv6);
 void *hb_publish_dns(bool ipv6);
 bool hb_check_dns(void *store, bool ipv6);
 void hb_release_dns(void *store);
@@ -66,7 +67,7 @@ func (d *device) Check() error {
 	if err != nil {
 		return err
 	}
-	return checkOwnedRoutes(d.installed, messages, d.index)
+	return checkOwnedRoutes(d.installed, messages, d.index, d.ipv6)
 }
 
 func (d *device) Close() error {
@@ -74,10 +75,12 @@ func (d *device) Close() error {
 		C.hb_release_dns(d.dns)
 		d.dns = nil
 	}
-	// Closing the last descriptor detaches utun and its interface routes.
-	// Never issue an unscoped RTM_DELETE that could remove a replacement
-	// route installed by another VPN while our connection was active.
-	return unix.Close(d.fd)
+	// Never issue an unscoped RTM_DELETE that might hit another VPN.
+	var err error
+	if code := C.hb_deactivate_device(C.int(d.fd), C.int(d.index), C.bool(d.ipv6)); code != 0 {
+		err = fmt.Errorf("deactivate utun: %w", unix.Errno(code))
+	}
+	return errors.Join(err, unix.Close(d.fd))
 }
 
 func addRouteMessage(dst netip.Prefix, index, seq int) *route.RouteMessage {

@@ -46,9 +46,10 @@ func Supported() bool {
 }
 
 type Client struct {
-	mu        sync.Mutex
-	conn      unsafe.Pointer
-	nextCheck time.Time
+	mu         sync.Mutex
+	conn       unsafe.Pointer
+	nextCheck  time.Time
+	proxyLease bool
 }
 
 func connect() (*Client, error) {
@@ -116,6 +117,7 @@ func AcquireProxy(port int, bypass []string) (macproxy.Session, error) {
 		_ = c.Close()
 		return nil, err
 	}
+	c.proxyLease = true
 	return c, nil
 }
 
@@ -211,6 +213,9 @@ func (c *Client) Close() error {
 	var err error
 	if bool(C.hb_tun_alive(c.conn)) {
 		_, err = c.call(protocol.Release, nil)
+		if err != nil && c.proxyLease && bool(C.hb_tun_alive(c.conn)) {
+			return err // keep the same authenticated peer for the next Release
+		}
 	}
 	C.hb_tun_disconnect(c.conn)
 	c.conn = nil

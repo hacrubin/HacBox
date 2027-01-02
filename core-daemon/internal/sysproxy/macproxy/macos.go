@@ -352,7 +352,9 @@ func (m *Manager) EnableWithService(ctx context.Context, port int, bypass []stri
 				// A coincidentally matching endpoint belongs to the other writer.
 				return errors.Join(err, os.Remove(m.recordPath()))
 			}
-			// Even a failed ApplyChanges can follow a successful disk commit.
+			// Keep the owner lock and the listener if both Apply and rollback fail.
+			// A successful restore clears active again.
+			m.active = port
 			return errors.Join(err, m.restoreLocked(ctx, false, port))
 		}
 		m.active = port
@@ -439,6 +441,9 @@ func (m *Manager) restoreLocked(ctx context.Context, staleOnly bool, targetPort 
 			return proxyerr.Deferred
 		}
 		err := m.session.Close()
+		if err != nil && m.session.Alive() {
+			return err
+		}
 		m.session, m.active = nil, 0
 		return err
 	}

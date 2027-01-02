@@ -42,12 +42,12 @@ bool hb_network_owns_listener(int pid, uint16_t port) {
 
 // launchd supplies a local identity approved by an administrator. Never look
 // up a replacement core in a user-writable .app from this privileged process.
-static BOOL activeConsoleUser(xpc_connection_t peer, uid_t approvedUID) {
+bool hb_console_user(unsigned int approvedUID) {
     uid_t uid = (uid_t)-1;
     CFStringRef user = SCDynamicStoreCopyConsoleUser(NULL, &uid, NULL);
     if (!user) return NO;
     CFRelease(user);
-    return uid == approvedUID && uid == xpc_connection_get_euid(peer);
+    return uid == approvedUID;
 }
 
 bool hb_tun_listen(int version, int release, int maxPayload, uid_t approvedUID, const char *coreHash) {
@@ -81,7 +81,7 @@ bool hb_tun_listen(int version, int release, int maxPayload, uid_t approvedUID, 
                     int64_t op = xpc_dictionary_get_int64(msg, "operation");
                     size_t length = 0;
                     const void *data = xpc_dictionary_get_data(msg, "config", &length);
-                    if (!activeConsoleUser(sender, approvedUID)) {
+                    if (xpc_connection_get_euid(sender) != approvedUID || !hb_console_user(approvedUID)) {
                         free(hbTunRequest(session, 0, release, NULL, 0, &fd));
                         xpc_dictionary_set_string(reply, "error", "HacBox network service requires the active console user");
                     } else if (op <= 0 || op > INT_MAX || length > (size_t)maxPayload ||

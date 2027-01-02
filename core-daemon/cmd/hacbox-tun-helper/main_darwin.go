@@ -11,6 +11,7 @@ package main
 #include <stdlib.h>
 #include <stdbool.h>
 bool hb_tun_listen(int version, int release, int max_payload, unsigned int uid, const char *core_hash);
+bool hb_console_user(unsigned int uid);
 bool hb_network_owns_listener(int pid, uint16_t port);
 */
 import "C"
@@ -85,17 +86,22 @@ func main() {
 	for {
 		select {
 		case <-stop:
-			if err := sessions.Shutdown(); err != nil {
-				fmt.Fprintln(os.Stderr, "Network recovery on shutdown:", err)
-				os.Exit(1) // launchd retries recovery after an unsuccessful exit.
-			}
-			return
 		case now := <-check.C:
-			_ = sessions.RecoverProxy(false)
-			if sessions.StopIfIdle(now.Add(-idle)) {
-				return
+			if bool(C.hb_console_user(C.uint(uid))) {
+				_ = sessions.RecoverProxy(false)
+				if sessions.StopIfIdle(now.Add(-idle)) {
+					return
+				}
+				continue
 			}
+			// Fast user switching may suspend the core without closing XPC.
+			// Exit after revoking both leases so old clients see invalidation.
 		}
+		if err := sessions.Shutdown(); err != nil {
+			fmt.Fprintln(os.Stderr, "Network recovery on shutdown:", err)
+			os.Exit(1) // launchd retries recovery after an unsuccessful exit.
+		}
+		return
 	}
 }
 

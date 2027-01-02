@@ -88,6 +88,46 @@ int hb_open_device(int mtu, bool ipv6, int *out, int *index) {
     return err;
 }
 
+// A paused core can retain its duplicate descriptor indefinitely. Resolve
+// the name from our live control socket, never from an XPC request.
+int hb_deactivate_device(int fd, int index, bool ipv6) {
+    char name[IFNAMSIZ] = {0};
+    socklen_t length = sizeof(name);
+    if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, name, &length) < 0) return errno;
+    if (strncmp(name, "utun", 4) || if_nametoindex(name) != (unsigned)index) return ENODEV;
+    int err = 0;
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) {
+        err = errno;
+    } else {
+        struct ifreq req = {0};
+        strlcpy(req.ifr_name, name, IFNAMSIZ);
+        if (ioctl(sock, SIOCGIFFLAGS, &req) < 0) {
+            err = errno;
+        } else {
+            req.ifr_flags &= ~IFF_UP;
+            if (ioctl(sock, SIOCSIFFLAGS, &req) < 0) err = errno;
+        }
+        struct sockaddr_in addr = {.sin_len = sizeof(addr), .sin_family = AF_INET};
+        inet_pton(AF_INET, "172.19.0.1", &addr.sin_addr);
+        memcpy(&req.ifr_addr, &addr, sizeof(addr));
+        if (ioctl(sock, SIOCDIFADDR, &req) < 0 && errno != EADDRNOTAVAIL && !err) err = errno;
+        close(sock);
+    }
+    if (ipv6) {
+        int sock6 = socket(AF_INET6, SOCK_DGRAM, 0);
+        if (sock6 < 0) return err ?: errno;
+        struct in6_ifreq req6 = {0};
+        strlcpy(req6.ifr_name, name, IFNAMSIZ);
+        req6.ifr_addr.sin6_family = AF_INET6;
+        req6.ifr_addr.sin6_len = sizeof(req6.ifr_addr);
+        inet_pton(AF_INET6, "fdfe:dcba:9877::1", &req6.ifr_addr.sin6_addr);
+        if (ioctl(sock6, SIOCDIFADDR_IN6, &req6) < 0 && errno != EADDRNOTAVAIL && !err) err = errno;
+        close(sock6);
+    }
+    return err;
+}
+
 static CFStringRef const dnsKey = CFSTR("State:/Network/Service/com.hacrubin.hacbox.tun/DNS");
 
 static NSDictionary *tunnelResolver(bool ipv6) {
