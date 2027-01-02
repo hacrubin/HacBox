@@ -1,2 +1,1 @@
 "NSCameraUsageDescription" = "HacBox uses the camera to scan QR codes when you import a configuration.";
-"NSSystemExtensionUsageDescription" = "HacBox forwards TCP and UDP connections from the apps you select to its local proxy.";

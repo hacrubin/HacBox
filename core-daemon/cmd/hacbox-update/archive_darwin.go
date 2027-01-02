@@ -148,14 +148,10 @@ func validateExecutables(current, staged string) error {
 		"MacOS/HacBox", "MacOS/hacbox-core", "MacOS/hacbox-cli",
 		"MacOS/hacbox-update", "Library/LaunchServices/hacbox-tun-helper",
 	}
-	const ext = "Library/SystemExtensions/com.hacrubin.hacbox.transparent.systemextension/Contents/MacOS/com.hacrubin.hacbox.transparent"
-	// Never silently strip the transparent proxy when switching releases.
+	// This distribution cannot install or upgrade apps with system extensions.
 	for _, app := range []string{current, staged} {
-		if _, err := os.Stat(filepath.Join(app, "Contents", ext)); err == nil {
-			files = append(files, ext)
-			break
-		} else if !os.IsNotExist(err) {
-			return err
+		if _, err := os.Lstat(filepath.Join(app, "Contents/Library/SystemExtensions")); !os.IsNotExist(err) {
+			return errors.New("apps with system extensions require manual installation")
 		}
 	}
 	for _, relative := range files {

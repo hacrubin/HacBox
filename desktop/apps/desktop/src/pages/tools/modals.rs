@@ -552,11 +552,7 @@ fn view_onboarding_modal(
             presets.push((
                 OnboardingPreset::SysOnly,
                 s.system_proxy,
-                if has_bridge && state.privilege.win_bridge_available {
-                    "HTTP / SOCKS"
-                } else {
-                    s.onboarding_preset_recommended
-                },
+                s.onboarding_preset_recommended,
                 s.macos_system_hint,
                 false,
             ));

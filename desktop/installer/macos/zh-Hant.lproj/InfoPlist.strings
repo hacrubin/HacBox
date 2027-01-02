@@ -1,2 +1,1 @@
 "NSCameraUsageDescription" = "匯入設定時，HacBox 需要使用相機掃描 QR 碼。";
-"NSSystemExtensionUsageDescription" = "HacBox 將你選取的應用程式的 TCP 和 UDP 連線轉送至本機代理。";

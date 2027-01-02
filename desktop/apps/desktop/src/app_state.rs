@@ -3161,8 +3161,7 @@ impl HacAppState {
                         OnboardingPreset::LocalOnly
                     } else if self.bridge_supported()
                         && !self.bridge_needs_service()
-                        && (self.platform != PlatformKind::MacOS
-                            || self.privilege.win_bridge_available)
+                        && self.platform != PlatformKind::MacOS
                     {
                         OnboardingPreset::SysAndBridge
                     } else {

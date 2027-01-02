@@ -1,2 +1,1 @@
 "NSCameraUsageDescription" = "导入配置时，HacBox 需要使用摄像头扫描二维码。";
-"NSSystemExtensionUsageDescription" = "HacBox 将你选中应用的 TCP 和 UDP 连接转发到本地代理。";

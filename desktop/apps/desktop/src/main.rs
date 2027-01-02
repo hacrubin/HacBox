@@ -1366,24 +1366,17 @@ mod tests {
     }
 
     #[test]
-    fn macos_onboarding_respects_each_permission_and_keeps_local_mode() {
+    fn macos_onboarding_respects_tun_permission_and_keeps_local_mode() {
         use crate::commands::MacNetworkAction;
         for approved in [false, true] {
-            for (idx, sys, tunnel, bridge) in [
-                (0, true, false, false),
-                (1, false, true, false),
-                (2, false, false, false),
-            ] {
+            for (idx, sys, tunnel) in [(0, true, false), (1, false, true), (2, false, false)] {
                 let (tx, rx) = mpsc::channel();
                 let mut state = HacAppState::default();
                 state.platform = hacbox_platform::PlatformKind::MacOS;
                 state.bus = CommandBus::new(tx);
                 state.privilege.platform = "darwin".into();
                 state.privilege.tun_supported = true;
-                state.privilege.win_bridge_supported = Some(true);
-                // Leave the other component in the opposite state.
-                state.privilege.tun_ready = if tunnel { approved } else { !approved };
-                state.privilege.win_bridge_available = if bridge { approved } else { !approved };
+                state.privilege.tun_ready = approved;
                 state.settings.system_proxy_enabled = false;
                 state.open_onboarding();
                 let mut rt = Runtime::new(state, view_shell, (1180.0, 760.0), Env::new(false, 1.0));
@@ -1398,7 +1391,7 @@ mod tests {
                     saved.win_bridge_enabled,
                 );
                 let commands = drain_commands(&rx);
-                if (tunnel || bridge) && !approved {
+                if tunnel && !approved {
                     assert_eq!(modes, (false, false, false));
                     assert!(commands.iter().any(|cmd| matches!(
                         cmd,
@@ -1414,7 +1407,7 @@ mod tests {
                 } else {
                     assert_eq!(
                         modes,
-                        (sys, tunnel, bridge),
+                        (sys, tunnel, false),
                         "preset {idx}, approval {approved}"
                     );
                     assert!(
