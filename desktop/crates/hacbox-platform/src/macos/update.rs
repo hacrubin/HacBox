@@ -47,10 +47,7 @@ pub(super) fn apply(req: &UpdateApplyRequest) -> PlatformResult<UpdateApplyOutco
         ));
     }
     let mut plan = req.clone();
-    plan.target_version = normalize_version(
-        &req.target_version,
-        option_env!("HACBOX_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    )?;
+    plan.target_version = normalize_version(&req.target_version, &req.current_version)?;
     let mut data =
         serde_json::to_vec(&plan).map_err(|e| PlatformError::InvalidInput(e.to_string()))?;
     data.push(b'\n');

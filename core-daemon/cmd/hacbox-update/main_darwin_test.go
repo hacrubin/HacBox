@@ -237,3 +237,33 @@ func TestUpdateRejectsImmediateExit(t *testing.T) {
 		}
 	}
 }
+
+func TestRollbackPreservesConcurrentReplacement(t *testing.T) {
+	p := fixturePlan(t)
+	app, staged := filepath.Join(p.DataDir, "app"), filepath.Join(p.DataDir, "staged")
+	for _, path := range []string{app, staged} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, _ := os.Stat(app)
+	var replacement os.FileInfo
+	preserve, err := p.replace(app, staged, func(path string, _ []string, _ time.Duration) error {
+		if replacement != nil {
+			t.Fatal("unexpected relaunch")
+		}
+		if err := os.Rename(path, path+".other"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		replacement, _ = os.Stat(path)
+		return errors.New("early exit")
+	})
+	now, _ := os.Stat(app)
+	saved, _ := os.Stat(staged)
+	if err == nil || !preserve || !os.SameFile(replacement, now) || !os.SameFile(old, saved) {
+		t.Fatal("rollback overwrote a concurrent update")
+	}
+}

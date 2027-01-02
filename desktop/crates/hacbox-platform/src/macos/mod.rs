@@ -202,6 +202,7 @@ mod tests {
     #[test]
     fn manual_install_preserves_the_verified_package_path() {
         let req = UpdateApplyRequest {
+            current_version: "0.3.0".into(),
             package_path: "/Users/test/Updates/HacBox.dmg".into(),
             sha256: String::new(),
             target_version: "0.3.3".into(),

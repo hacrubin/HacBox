@@ -1401,6 +1401,7 @@ impl DesktopUpdater {
         };
 
         let req = UpdateApplyRequest {
+            current_version: self.config.current_version.clone(),
             package_path: pkg_path,
             sha256: expected_sha,
             target_version,

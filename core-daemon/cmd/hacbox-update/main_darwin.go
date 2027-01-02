@@ -121,6 +121,17 @@ type launchApp func(string, []string, time.Duration) error
 // leaves an intact app at the install location. Keep the original bundle
 // when a second exchange fails, reporting its path for manual recovery.
 func (p updatePlan) replace(app, staged string, start launchApp) (preserve bool, err error) {
+	// Keep both directory identities pinned across the launch observation.
+	original, err := os.Open(app)
+	if err != nil {
+		return false, err
+	}
+	defer original.Close()
+	candidate, err := os.Open(staged)
+	if err != nil {
+		return false, err
+	}
+	defer candidate.Close()
 	if err = unix.RenamexNp(app, staged, unix.RENAME_SWAP); err != nil {
 		p.record(err, false)
 		return false, errors.Join(err, start(app, p.Args, 0))
@@ -128,6 +139,16 @@ func (p updatePlan) replace(app, staged string, start launchApp) (preserve bool,
 	if err = start(app, p.Args, 10*time.Second); err == nil {
 		p.record(nil, false)
 		return false, nil
+	}
+	sameDir := func(dir *os.File, path string) bool {
+		expected, e := dir.Stat()
+		actual, statErr := os.Lstat(path)
+		return e == nil && statErr == nil && actual.IsDir() && os.SameFile(expected, actual)
+	}
+	if !sameDir(candidate, app) || !sameDir(original, staged) {
+		err = fmt.Errorf("%w; installation changed during startup, rollback skipped. Check %s", err, staged)
+		p.record(err, false)
+		return true, err
 	}
 	if rollback := unix.RenamexNp(app, staged, unix.RENAME_SWAP); rollback != nil {
 		err = fmt.Errorf("%w; rollback failed: %v. Original app retained at %s", err, rollback, staged)
@@ -152,6 +173,10 @@ func run() error {
 		return err
 	}
 	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	exe, err = filepath.EvalSymlinks(exe)
 	if err != nil {
 		return err
 	}

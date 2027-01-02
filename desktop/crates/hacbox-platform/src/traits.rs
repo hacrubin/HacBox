@@ -120,6 +120,9 @@ pub trait AutostartHost: Send + Sync {
 /// Platform-neutral request handed to an `UpdateApplier` once an archive has passed SHA-256 verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateApplyRequest {
+    /// The running desktop version, including a possible fourth hotfix component.
+    #[serde(skip)]
+    pub current_version: String,
     pub package_path: PathBuf,
     #[serde(default)]
     pub sha256: String,
