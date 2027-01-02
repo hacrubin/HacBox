@@ -157,9 +157,9 @@ func (n networkReadiness) waitReason() string {
 	}
 	if n.HasIPv6DefaultRoute && !n.HasIPv4DefaultRoute {
 		if n.IPv6Interface != "" {
-			return fmt.Sprintf("IPv6 route active (%s); waiting for IPv4 default route (Windows sing-box requires IPv4)", n.IPv6Interface)
+			return fmt.Sprintf("IPv6 route active (%s); waiting for IPv4 default route (sing-box default interface monitor requires IPv4)", n.IPv6Interface)
 		}
-		return "IPv6 route active; waiting for IPv4 default route (Windows sing-box requires IPv4)"
+		return "IPv6 route active; waiting for IPv4 default route (sing-box default interface monitor requires IPv4)"
 	}
 	if n.IPv4ProbeErr != "" {
 		return fmt.Sprintf("IPv4 route probe error (%s); waiting for network", n.IPv4ProbeErr)
@@ -1594,4 +1594,23 @@ func (s *Server) waitForUsableNetwork(
 		}
 	}
 	return probe, false, false
+}
+
+// Losing the utun lease is definitive even if a Wi-Fi change wakes sing-box.
+// Use the normal recovery budget and let a later generation or sleep supersede it.
+func (s *Server) handleTunLost(gen uint64, cause error) {
+	s.opMu.Lock()
+	if s.runtimeGen != gen || !s.tunActive || s.state != model.StateRunning || s.deviceSuspended {
+		s.opMu.Unlock()
+		return
+	}
+	epoch, since := s.powerEpoch, s.connectedSinceMs
+	s.opMu.Unlock()
+	select {
+	case <-s.stopCh:
+		return
+	default:
+	}
+	s.logDiagnostic(3, fmt.Sprintf("[power] TUN lease lost (gen=%d): %v", gen, cause))
+	s.executeControlledRecovery(gen, epoch, since, "tun-lease-lost", nil, false)
 }

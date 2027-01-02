@@ -14,7 +14,7 @@ use hacbox_updater::{AutoCheckTrigger, DesktopUpdatePhase, DesktopUpdateState};
 use rune::{AppHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 use crate::app_state::{HacAppState, NavPage, UpdateTab};
-use crate::commands::{AppCommand, CommandBus};
+use crate::commands::{AppCommand, CommandBus, ProxyMode};
 
 const TRAY_IDLE_PNG: &[u8] = include_bytes!("../../../build/tray-idle.png");
 const TRAY_IDLE_2X_PNG: &[u8] = include_bytes!("../../../build/tray-idle@2x.png");
@@ -35,6 +35,8 @@ pub struct TraySnapshot {
     pub connected: bool,
     pub outbound_mode: String,
     pub system_proxy_enabled: bool,
+    pub system_proxy_isolated: bool,
+    pub tun_supported: bool,
     pub tun_enabled: bool,
     pub tun_ready: bool,
     pub win_bridge_supported: bool,
@@ -63,6 +65,8 @@ impl Default for TraySnapshot {
             connected: false,
             outbound_mode: "RULE".into(),
             system_proxy_enabled: false,
+            system_proxy_isolated: false,
+            tun_supported: PlatformKind::current() != PlatformKind::MacOS,
             tun_enabled: false,
             tun_ready: false,
             win_bridge_supported: bridge_supported,
@@ -94,10 +98,14 @@ impl TraySnapshot {
         self.system_proxy_enabled = snap.settings.system_proxy_enabled;
         self.tun_enabled = snap.settings.tun_enabled;
         self.tun_ready = snap.privilege.tun_ready;
-        self.win_bridge_supported = snap.privilege.win_bridge_supported.unwrap_or(matches!(
-            PlatformKind::current(),
-            PlatformKind::Windows | PlatformKind::Linux
-        ));
+        if PlatformKind::current() == PlatformKind::MacOS {
+            let mac = snap.privilege.platform == "darwin";
+            self.tun_supported = mac && (snap.privilege.tun_supported || self.tun_enabled);
+            // Only the dashboard can clear an inherited transparent preset.
+            self.win_bridge_supported = false;
+        } else {
+            self.win_bridge_supported = snap.privilege.win_bridge_supported.unwrap_or(true);
+        }
         self.win_bridge_available = snap.privilege.win_bridge_available;
         self.win_bridge_enabled = snap.settings.win_bridge_enabled;
         self.win_bridge_state =
@@ -397,11 +405,13 @@ pub fn build_tray_menu(snap: &TraySnapshot) -> Vec<TrayItem> {
     items.push(mode_submenu);
 
     items.push(TrayItem::Separator);
-    items.push(TrayItem::check(
-        "toggle-sysproxy",
-        sys_proxy_label,
-        snap.system_proxy_enabled,
-    ));
+    if !snap.system_proxy_isolated {
+        items.push(TrayItem::check(
+            "toggle-sysproxy",
+            sys_proxy_label,
+            snap.system_proxy_enabled,
+        ));
+    }
     if snap.win_bridge_supported {
         let bridge_needs_auth = if PlatformKind::current() == PlatformKind::Windows {
             !snap.tun_ready
@@ -431,7 +441,9 @@ pub fn build_tray_menu(snap: &TraySnapshot) -> Vec<TrayItem> {
                 .enabled(!snap.tun_enabled),
         );
     }
-    items.push(TrayItem::check("toggle-tun", tun_label, snap.tun_enabled));
+    if snap.tun_supported {
+        items.push(TrayItem::check("toggle-tun", tun_label, snap.tun_enabled));
+    }
 
     items.push(TrayItem::Separator);
     items.push(TrayItem::action("copy-proxy-cmd", s.tray_copy_proxy_cmd));
@@ -461,8 +473,15 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    pub fn start(app_handle: AppHandle<HacAppState>, bus: CommandBus) -> Arc<Self> {
-        let snapshot = Arc::new(Mutex::new(TraySnapshot::default()));
+    pub fn start(
+        app_handle: AppHandle<HacAppState>,
+        bus: CommandBus,
+        system_proxy_isolated: bool,
+    ) -> Arc<Self> {
+        let snapshot = Arc::new(Mutex::new(TraySnapshot {
+            system_proxy_isolated,
+            ..Default::default()
+        }));
         let tray_slot: Arc<Mutex<Option<Tray>>> = Arc::new(Mutex::new(None));
 
         let idle_icon = load_tray_icon(false);
@@ -508,7 +527,7 @@ impl TrayController {
                     let _ = bus_cb.send(AppCommand::SetOutboundMode("DIRECT".into()));
                 }
                 "toggle-sysproxy" => {
-                    let _ = bus_cb.send(AppCommand::ToggleSystemProxy);
+                    let _ = bus_cb.send(AppCommand::ToggleProxyMode(ProxyMode::System));
                 }
                 "toggle-winbridge" => {
                     let needs_auth_and_off = {
@@ -527,7 +546,7 @@ impl TrayController {
                         });
                         handle_cb.open();
                     } else {
-                        let _ = bus_cb.send(AppCommand::ToggleWinBridge);
+                        let _ = bus_cb.send(AppCommand::ToggleProxyMode(ProxyMode::Transparent));
                     }
                 }
                 "toggle-tun" => {
@@ -542,7 +561,7 @@ impl TrayController {
                         });
                         handle_cb.open();
                     } else {
-                        let _ = bus_cb.send(AppCommand::ToggleTun);
+                        let _ = bus_cb.send(AppCommand::ToggleProxyMode(ProxyMode::Tun));
                     }
                 }
                 "copy-proxy-cmd" => {
@@ -723,6 +742,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_isolated_tray_omits_system_proxy() {
+        for isolated in [true, false] {
+            let snap = TraySnapshot {
+                system_proxy_isolated: isolated,
+                language: "ZH_CN".into(),
+                ..Default::default()
+            };
+            let menu = build_tray_menu(&snap);
+            assert_eq!(
+                menu.iter().any(
+                    |item| matches!(item, TrayItem::Check { label, .. } if label == "系统代理")
+                ),
+                !isolated
+            );
+        }
+    }
+
+    #[test]
     fn smart_tray_tracks_the_runtime_primary_without_a_synthetic_profile() {
         use hacbox_core_client::{OutboundGroupSnapshot, ProxyProfile};
         let mut snap = StateSnapshot::default();
@@ -766,6 +803,7 @@ mod tests {
             connected: true,
             outbound_mode: "RULE".into(),
             system_proxy_enabled: true,
+            tun_supported: true,
             win_bridge_supported: true,
             win_bridge_available: true,
             tun_ready: false,

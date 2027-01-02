@@ -1,7 +1,7 @@
 //! Off-thread background runtime owning `CoreClient`, `DesktopUpdater`, `TrayController`,
 //! and platform-specific reliability hosts (Windows `Win32SessionEndWatcher` +
 //! `UserSessionSysProxy` + `LightweightController`; Linux `XdgAutostartManager` +
-//! `LinuxUpdateApplier`; macOS `MacOsPlatformStub` seam).
+//! `LinuxUpdateApplier`; macOS `SMAppService`).
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
@@ -46,7 +46,7 @@ use crate::app_state::{
     ActiveModal, AgentAudit, HacAppState, LaunchOptions, LiveStatsHandles, NavPage, QrCameraPhase,
     TRAFFIC_HISTORY_CAPACITY, TrafficTick,
 };
-use crate::commands::{AppCommand, CommandBus};
+use crate::commands::{AppCommand, CommandBus, ProxyMode};
 use crate::group_files::FileError;
 use crate::tray::TrayController;
 
@@ -87,6 +87,30 @@ fn with_migration_stop(
         restore();
     }
     result
+}
+
+/// Publish the selected profile before moving its tool markers. A failed
+/// pointer write leaves the tools alone. A failed transfer restores the pointer.
+fn switch_data_dir(
+    default_dir: &std::path::Path,
+    target: &std::path::Path,
+    transfer_tools: impl FnOnce() -> hacbox_platform::PlatformResult<()>,
+) -> hacbox_platform::PlatformResult<()> {
+    use hacbox_platform::{
+        PlatformError, paths_equal, read_custom_data_dir, write_custom_data_dir,
+    };
+    let previous = read_custom_data_dir(default_dir);
+    let next = (!paths_equal(target, default_dir)).then_some(target);
+    write_custom_data_dir(default_dir, next)?;
+    if let Err(err) = transfer_tools() {
+        if let Err(rollback) = write_custom_data_dir(default_dir, previous.as_deref()) {
+            return Err(PlatformError::Other(format!(
+                "{err}. Could not restore the previous data directory: {rollback}"
+            )));
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Resolves `PlatformServices` applying optional `--data-dir` CLI override (highest precedence)
@@ -1058,6 +1082,8 @@ pub struct RuntimeController {
     startup_autoconnect_done: AtomicBool,
     autostart_sync: Mutex<AutostartSync>,
     service_recovery: Mutex<ServiceRecovery>,
+    #[cfg(target_os = "macos")]
+    mac_network_busy: AtomicBool,
     last_applied_color_scheme: Mutex<Option<rune::ColorScheme>>,
     suppress_stopped_status_events: Arc<AtomicUsize>,
     apps_seq: AtomicU64,
@@ -1217,13 +1243,13 @@ fn snapshot_can_start_core(snap: &StateSnapshot) -> bool {
 pub(crate) fn should_startup_autoconnect(
     isolated_run: bool,
     snap: &StateSnapshot,
-    stale_service_skipped: bool,
+    resume_blocked: bool,
 ) -> bool {
     !isolated_run
         && snap.settings.auto_connect
         && snap.status.state == CoreState::Stopped
         && snapshot_can_start_core(snap)
-        && !stale_service_skipped
+        && !resume_blocked
 }
 
 impl RuntimeController {
@@ -1236,15 +1262,22 @@ impl RuntimeController {
         live_stats: LiveStatsHandles,
     ) -> Arc<Self> {
         let paths = services.paths.clone();
-        let tray = TrayController::start(app_handle.clone(), bus.clone());
+        let tray = TrayController::start(
+            app_handle.clone(),
+            bus.clone(),
+            launch.isolates_macos_proxy(services.platform),
+        );
 
-        let core = CoreClient::new(CoreClientConfig {
-            data_dir: paths.data_dir.clone(),
-            ruleset_dir: paths.ruleset_dir.clone(),
-            core_binary_path: paths.core_binary_path.clone(),
-            platform: services.platform,
-            auto_reconnect: true,
-        });
+        let core = CoreClient::with_desktop_isolation(
+            CoreClientConfig {
+                data_dir: paths.data_dir.clone(),
+                ruleset_dir: paths.ruleset_dir.clone(),
+                core_binary_path: paths.core_binary_path.clone(),
+                platform: services.platform,
+                auto_reconnect: true,
+            },
+            launch.is_isolated_test_run(),
+        );
 
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let sys_proxy = {
@@ -1292,6 +1325,7 @@ impl RuntimeController {
         let mut upd_cfg = DesktopUpdaterConfig::from_app_paths(
             crate::resolved_app_version(),
             &paths,
+            launch.is_isolated_test_run(),
             get_proxy_port,
             applier,
         );
@@ -1397,6 +1431,8 @@ impl RuntimeController {
             startup_autoconnect_done: AtomicBool::new(false),
             autostart_sync: Mutex::default(),
             service_recovery: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            mac_network_busy: AtomicBool::new(false),
             last_applied_color_scheme: Mutex::new(None),
             suppress_stopped_status_events: Arc::new(AtomicUsize::new(0)),
             apps_seq: AtomicU64::new(0),
@@ -1435,7 +1471,7 @@ impl RuntimeController {
 
         // Start event-driven read-only OS system proxy watcher across all supported
         // platforms (Win32 RegNotifyChangeKeyValue, Linux gsettings/kioslaverc inotify,
-        // macOS extension stub). Always safe even in `--data-dir` preview mode because
+        // macOS SCDynamicStore). Always safe even in `--data-dir` preview mode because
         // checks are strictly read-only.
         {
             let ctrl_watch = Arc::clone(&controller);
@@ -1504,10 +1540,14 @@ impl RuntimeController {
         match self.core.connect() {
             Ok(mode) => {
                 let stale_service_skipped = self.core.is_stale_service_skipped();
+                let upgrade_blocked = self.core.upgrade_resume_blocked();
                 self.app_handle.update(move |st, _| {
                     st.core_connected = true;
                     st.core_mode = mode;
                     st.core_error = None;
+                    if upgrade_blocked {
+                        st.push_toast(ToastTone::Warning, st.strings().macos_resume_blocked);
+                    }
                 });
                 if let Ok(priv_status) = self.core.privilege_status() {
                     self.app_handle
@@ -1520,7 +1560,7 @@ impl RuntimeController {
                             should_startup_autoconnect(
                                 self.isolated_run,
                                 &snap,
-                                stale_service_skipped,
+                                stale_service_skipped || upgrade_blocked,
                             ) && !self.startup_autoconnect_done.swap(true, Ordering::AcqRel);
                         if self.publish_if_current(snap, false) && should_auto_connect {
                             let _ = self.bus.send(AppCommand::Connect);
@@ -1883,6 +1923,7 @@ impl RuntimeController {
             }
             CoreEvent::CoreReconnected { mode } => {
                 let this = Arc::clone(self);
+                let upgrade_blocked = self.core.upgrade_resume_blocked();
                 let stale_service_skipped = self.core.is_stale_service_skipped()
                     && self.service_recovery.lock().unwrap().resume.is_none();
                 let isolated_run = self.isolated_run;
@@ -1892,6 +1933,9 @@ impl RuntimeController {
                         st.core_connected = true;
                         st.core_mode = mode;
                         st.core_error = None;
+                        if upgrade_blocked {
+                            st.push_toast(ToastTone::Warning, st.strings().macos_resume_blocked);
+                        }
                         if mode == CoreTransportMode::Service {
                             st.pending_stale_service_prompt = None;
                         } else if !isolated_run
@@ -3159,6 +3203,13 @@ impl RuntimeController {
                 });
             }
             AppCommand::SyncLocalTool { id, enable, scope } => {
+                if self.isolated_run && PlatformKind::current() == PlatformKind::MacOS {
+                    self.app_handle.update(move |st, _| {
+                        st.finish_tool_sync(&id);
+                        st.push_toast(ToastTone::Warning, st.strings().macos_isolated);
+                    });
+                    return;
+                }
                 let acquired = self.syncing_tools.lock().unwrap().insert(id.clone());
                 if !acquired {
                     return;
@@ -3824,24 +3875,16 @@ impl RuntimeController {
                     }
                 }
             }
-            AppCommand::ToggleSystemProxy => {
-                let Some(next) = self
-                    .latest_snapshot
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|s| !s.settings.system_proxy_enabled)
-                else {
-                    return;
-                };
-                self.apply_system_proxy_setting(next, false, false);
+            AppCommand::ToggleProxyMode(mode) => {
+                self.apply_proxy_mode(mode, None, false, false);
             }
-            AppCommand::SetSystemProxy {
+            AppCommand::SetProxyMode {
+                mode,
                 enabled,
                 auto_connect,
                 disconnect_if_last,
             } => {
-                self.apply_system_proxy_setting(enabled, auto_connect, disconnect_if_last);
+                self.apply_proxy_mode(mode, Some(enabled), auto_connect, disconnect_if_last);
             }
             AppCommand::ReclaimSystemProxy => {
                 let rollback = || {
@@ -3890,44 +3933,6 @@ impl RuntimeController {
                     }
                 }
             }
-            AppCommand::ToggleTun => {
-                let Some(next) = self
-                    .latest_snapshot
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|s| !s.settings.tun_enabled)
-                else {
-                    return;
-                };
-                self.apply_tun_setting(next, false, false);
-            }
-            AppCommand::SetTun {
-                enabled,
-                auto_connect,
-                disconnect_if_last,
-            } => {
-                self.apply_tun_setting(enabled, auto_connect, disconnect_if_last);
-            }
-            AppCommand::ToggleWinBridge => {
-                let Some(next) = self
-                    .latest_snapshot
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|s| !s.settings.win_bridge_enabled)
-                else {
-                    return;
-                };
-                self.apply_win_bridge_setting(next, false, false);
-            }
-            AppCommand::SetWinBridge {
-                enabled,
-                auto_connect,
-                disconnect_if_last,
-            } => {
-                self.apply_win_bridge_setting(enabled, auto_connect, disconnect_if_last);
-            }
             AppCommand::AuthorizeBridge { enable_after } => {
                 if PlatformKind::current() != PlatformKind::Linux || self.isolated_run {
                     return;
@@ -3938,6 +3943,12 @@ impl RuntimeController {
                         this.toast(ToastTone::Error, err);
                     }
                 });
+            }
+            AppCommand::ManageMacNetwork { action } => {
+                #[cfg(target_os = "macos")]
+                self.manage_mac_network(action);
+                #[cfg(not(target_os = "macos"))]
+                let _ = action;
             }
             AppCommand::InstallService => self.begin_service_install(false),
             AppCommand::UninstallService => {
@@ -3955,10 +3966,17 @@ impl RuntimeController {
                 });
             }
             AppCommand::RefreshPrivilegeStatus => {
-                if let Ok(priv_status) = self.core.privilege_status() {
-                    self.app_handle
-                        .update(move |st, _| st.privilege = priv_status);
-                }
+                let this = Arc::clone(self);
+                thread::spawn(move || {
+                    match this
+                        .core
+                        .refresh_privilege_status()
+                        .and_then(|_| this.core.get_state())
+                    {
+                        Ok(snap) => this.publish_snapshot(snap),
+                        Err(err) => this.toast(ToastTone::Error, err.to_string()),
+                    }
+                });
             }
             AppCommand::SetAutostart(enabled) => {
                 let mut sync = self.autostart_sync.lock().unwrap();
@@ -3974,9 +3992,27 @@ impl RuntimeController {
                         sync.retry = None;
                         self.app_handle.update(move |st, _| {
                             st.autostart_enabled = actual;
+                            if st.platform == PlatformKind::MacOS
+                                && st.settings.launch_at_login != actual
+                            {
+                                st.settings.launch_at_login = actual;
+                                st.dispatch(AppCommand::SaveSettings {
+                                    settings: Box::new(st.settings.clone()),
+                                    fields: vec!["launchAtLogin".into()],
+                                    reload_if_running: false,
+                                });
+                            }
                         });
                     }
-                    Err(e) => self.toast_autostart_error(e),
+                    Err(e) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let actual = self.autostart.is_enabled().unwrap_or(!enabled);
+                            self.app_handle
+                                .update(move |st, _| st.autostart_enabled = actual);
+                        }
+                        self.toast_autostart_error(e);
+                    }
                 }
             }
 
@@ -4149,11 +4185,17 @@ impl RuntimeController {
                                     tailscale_choice,
                                 )?;
                             }
-                            let custom = !hacbox_platform::paths_equal(&target, &default_dir);
-                            hacbox_platform::write_custom_data_dir(
-                                &default_dir,
-                                custom.then_some(target.as_path()),
-                            )
+                            switch_data_dir(&default_dir, &target, || {
+                                if copy
+                                    && !self.isolated_run
+                                    && PlatformKind::current() == PlatformKind::MacOS
+                                {
+                                    self.core
+                                        .apps_migrate_local_tools(&target)
+                                        .map_err(|e| PlatformError::Other(e.to_string()))?;
+                                }
+                                Ok(())
+                            })
                         },
                         || {
                             // A stop RPC can fail after the core has already stopped.
@@ -4218,6 +4260,16 @@ impl RuntimeController {
                 }
             }
             AppCommand::WindowVisibilityChanged(visible) => {
+                // The user may have approved or removed the login item in
+                // System Settings while HacBox was in the menu bar.
+                #[cfg(target_os = "macos")]
+                if visible
+                    && !self.isolated_run
+                    && let Ok(enabled) = self.autostart.is_enabled()
+                {
+                    self.app_handle
+                        .update(move |st, _| st.autostart_enabled = enabled);
+                }
                 if !visible {
                     self.app_handle.update(|st, _| {
                         st.hovered_bundle_id = None;
@@ -4667,7 +4719,7 @@ impl RuntimeController {
     }
 
     fn run_qr_camera_worker(self: &Arc<Self>, group_id: i64, session: u64, stop: Arc<AtomicBool>) {
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let _ = (group_id, stop);
             self.app_handle.update(move |st, _| {
@@ -4679,7 +4731,7 @@ impl RuntimeController {
             });
         }
 
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         {
             if rune::Camera::devices().is_empty() {
                 self.app_handle.update(move |st, _| {
@@ -4845,303 +4897,62 @@ impl RuntimeController {
         }
     }
 
-    fn apply_system_proxy_setting(
+    fn apply_proxy_mode(
         self: &Arc<Self>,
-        enabled: bool,
+        mode: ProxyMode,
+        requested: Option<bool>,
         auto_connect: bool,
         disconnect_if_last: bool,
     ) {
-        let Some((mut settings, was_running, is_transitioning)) =
-            self.latest_snapshot.lock().unwrap().as_ref().map(|s| {
-                (
-                    s.settings.clone(),
-                    s.status.state == CoreState::Running,
-                    matches!(s.status.state, CoreState::Starting | CoreState::Stopping),
-                )
-            })
+        let Some((mut settings, state)) = self
+            .latest_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.settings.clone(), s.status.state))
         else {
             return;
         };
-        let bridge_supported = matches!(
-            PlatformKind::current(),
-            PlatformKind::Windows | PlatformKind::Linux
-        );
-        let other_intake_active =
-            settings.tun_enabled || (bridge_supported && settings.win_bridge_enabled);
-        let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
-        let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
-
-        if will_disconnect {
-            if let Err(e) = self.core.core_stop() {
-                self.toast(ToastTone::Error, e.to_string());
-                self.undo_optimistic_state();
-                return;
-            }
-            settings.system_proxy_enabled = false;
-            match self
-                .core
-                .settings_update(&settings, Some(&["systemProxyEnabled"]), None, false)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    self.undo_optimistic_state();
-                }
-            }
-            return;
-        }
-
-        if will_auto_connect {
-            let guard = SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events));
-            if !settings.system_proxy_enabled {
-                settings.system_proxy_enabled = true;
-                match self.core.settings_update(
-                    &settings,
-                    Some(&["systemProxyEnabled"]),
-                    None,
-                    false,
-                ) {
-                    Ok(snap) => {
-                        *self.latest_snapshot.lock().unwrap() = Some(snap);
-                    }
-                    Err(e) => {
-                        drop(guard);
-                        self.toast(ToastTone::Error, e.to_string());
-                        self.undo_optimistic_state();
-                        return;
-                    }
-                }
-            }
-            let res = self.core.core_start();
-            drop(guard);
-            match res {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    self.undo_optimistic_state();
-                }
-            }
-            return;
-        }
-
-        if settings.system_proxy_enabled != enabled {
-            settings.system_proxy_enabled = enabled;
-            // Always pass `reload_if_running = false`: Go handles live SystemProxy updates in
-            // place without restarting sing-box, avoiding ~500ms stalls and full dashboard flashes.
-            match self
-                .core
-                .settings_update(&settings, Some(&["systemProxyEnabled"]), None, false)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    self.undo_optimistic_state();
-                }
-            }
-        }
-    }
-
-    fn apply_tun_setting(
-        self: &Arc<Self>,
-        enabled: bool,
-        auto_connect: bool,
-        disconnect_if_last: bool,
-    ) {
-        let Some((mut settings, was_running, is_transitioning)) =
-            self.latest_snapshot.lock().unwrap().as_ref().map(|s| {
-                (
-                    s.settings.clone(),
-                    s.status.state == CoreState::Running,
-                    matches!(s.status.state, CoreState::Starting | CoreState::Stopping),
-                )
-            })
-        else {
-            return;
-        };
-        let bridge_supported = matches!(
-            PlatformKind::current(),
-            PlatformKind::Windows | PlatformKind::Linux
-        );
-        let other_intake_active =
-            settings.system_proxy_enabled || (bridge_supported && settings.win_bridge_enabled);
-        let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
-        let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
-
-        if will_disconnect {
-            if let Err(e) = self.core.core_stop() {
-                self.toast(ToastTone::Error, e.to_string());
-                self.undo_optimistic_state();
-                return;
-            }
-            settings.tun_enabled = false;
-            match self
-                .core
-                .settings_update(&settings, Some(&["tunEnabled"]), None, false)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    self.undo_optimistic_state();
-                }
-            }
-            return;
-        }
-
-        let need_clear_wb = enabled && settings.win_bridge_enabled;
-        if will_auto_connect {
-            let guard = SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events));
-            if settings.tun_enabled != enabled || need_clear_wb {
-                settings.tun_enabled = enabled;
-                let fields: &[&str] = if need_clear_wb {
-                    settings.win_bridge_enabled = false;
-                    &["tunEnabled", "winBridgeEnabled"]
-                } else {
-                    &["tunEnabled"]
-                };
-                match self
-                    .core
-                    .settings_update(&settings, Some(fields), None, false)
-                {
-                    Ok(snap) => {
-                        *self.latest_snapshot.lock().unwrap() = Some(snap);
-                    }
-                    Err(e) => {
-                        drop(guard);
-                        self.toast(ToastTone::Error, e.to_string());
-                        self.undo_optimistic_state();
-                        return;
-                    }
-                }
-            }
-            let res = self.core.core_start();
-            drop(guard);
-            match res {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    self.undo_optimistic_state();
-                }
-            }
-            return;
-        }
-
-        if settings.tun_enabled != enabled || need_clear_wb {
-            settings.tun_enabled = enabled;
-            let fields: &[&str] = if need_clear_wb {
-                settings.win_bridge_enabled = false;
-                &["tunEnabled", "winBridgeEnabled"]
+        let enabled = requested.unwrap_or_else(|| !mode.enabled(&settings));
+        let fields = mode.set(&mut settings, enabled);
+        let start = enabled && auto_connect && state == CoreState::Stopped;
+        let stop = !enabled
+            && disconnect_if_last
+            && state == CoreState::Running
+            && !ProxyMode::any_enabled(&settings);
+        let guard = start
+            .then(|| SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events)));
+        let result = (|| {
+            // Stop first so disabling the last TUN/transparent mode cannot restart
+            // the engine with just a local listener. System proxy changes are live.
+            let mut snapshot = if stop {
+                Some(self.core.core_stop()?)
             } else {
-                &["tunEnabled"]
+                None
             };
-            match self
-                .core
-                .settings_update(&settings, Some(fields), None, was_running)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    self.undo_optimistic_state();
-                }
+            if !fields.is_empty() {
+                let reload = mode != ProxyMode::System && state == CoreState::Running && !stop;
+                snapshot =
+                    Some(
+                        self.core
+                            .settings_update(&settings, Some(fields), None, reload)?,
+                    );
             }
-        }
-    }
-
-    fn apply_win_bridge_setting(
-        self: &Arc<Self>,
-        enabled: bool,
-        auto_connect: bool,
-        disconnect_if_last: bool,
-    ) {
-        let Some((mut settings, was_running, is_transitioning)) =
-            self.latest_snapshot.lock().unwrap().as_ref().map(|s| {
-                (
-                    s.settings.clone(),
-                    s.status.state == CoreState::Running,
-                    matches!(s.status.state, CoreState::Starting | CoreState::Stopping),
-                )
-            })
-        else {
-            return;
-        };
-        let other_intake_active = settings.system_proxy_enabled || settings.tun_enabled;
-        let will_disconnect = !enabled && disconnect_if_last && was_running && !other_intake_active;
-        let will_auto_connect = enabled && auto_connect && !was_running && !is_transitioning;
-
-        if will_disconnect {
-            if let Err(e) = self.core.core_stop() {
+            if start {
+                if let Some(snap) = snapshot {
+                    *self.latest_snapshot.lock().unwrap() = Some(snap);
+                }
+                return self.core.core_start().map(Some);
+            }
+            Ok(snapshot)
+        })();
+        drop(guard);
+        match result {
+            Ok(Some(snap)) => self.publish_snapshot(snap),
+            Ok(None) => {}
+            Err(e) => {
                 self.toast(ToastTone::Error, e.to_string());
                 self.undo_optimistic_state();
-                return;
-            }
-            settings.win_bridge_enabled = false;
-            match self
-                .core
-                .settings_update(&settings, Some(&["winBridgeEnabled"]), None, false)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    self.undo_optimistic_state();
-                }
-            }
-            return;
-        }
-
-        let need_clear_tun = enabled && settings.tun_enabled;
-        if will_auto_connect {
-            let guard = SuppressStoppedGuard::new(Arc::clone(&self.suppress_stopped_status_events));
-            if settings.win_bridge_enabled != enabled || need_clear_tun {
-                settings.win_bridge_enabled = enabled;
-                let fields: &[&str] = if need_clear_tun {
-                    settings.tun_enabled = false;
-                    &["winBridgeEnabled", "tunEnabled"]
-                } else {
-                    &["winBridgeEnabled"]
-                };
-                match self
-                    .core
-                    .settings_update(&settings, Some(fields), None, false)
-                {
-                    Ok(snap) => {
-                        *self.latest_snapshot.lock().unwrap() = Some(snap);
-                    }
-                    Err(e) => {
-                        drop(guard);
-                        self.toast(ToastTone::Error, e.to_string());
-                        self.undo_optimistic_state();
-                        return;
-                    }
-                }
-            }
-            let res = self.core.core_start();
-            drop(guard);
-            match res {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    self.undo_optimistic_state();
-                }
-            }
-            return;
-        }
-
-        if settings.win_bridge_enabled != enabled || need_clear_tun {
-            settings.win_bridge_enabled = enabled;
-            let fields: &[&str] = if need_clear_tun {
-                settings.tun_enabled = false;
-                &["winBridgeEnabled", "tunEnabled"]
-            } else {
-                &["winBridgeEnabled"]
-            };
-            match self
-                .core
-                .settings_update(&settings, Some(fields), None, was_running)
-            {
-                Ok(snap) => self.publish_snapshot(snap),
-                Err(e) => {
-                    self.toast(ToastTone::Error, e.to_string());
-                    self.undo_optimistic_state();
-                }
             }
         }
     }
@@ -5328,7 +5139,11 @@ fn build_platform_sys_proxy_watcher() -> Arc<dyn SystemProxyWatcher> {
     {
         Arc::new(hacbox_linux_runtime::LinuxSystemProxyWatcher::new())
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(hacbox_platform::macos::MacOsSystemProxyWatcher::default())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         Arc::new(hacbox_platform::NoopSystemProxyWatcher)
     }
@@ -5514,9 +5329,7 @@ fn build_platform_applier() -> Option<Arc<dyn UpdateApplier>> {
         PlatformKind::Linux => Some(Arc::new(
             hacbox_linux_runtime::LinuxUpdateApplier::from_env(),
         )),
-        PlatformKind::MacOS => Some(Arc::new(
-            hacbox_platform::macos::MacOsPlatformStub::default(),
-        )),
+        PlatformKind::MacOS => Some(Arc::new(hacbox_platform::macos::MacOsHost)),
     }
 }
 
@@ -5651,10 +5464,44 @@ impl Drop for TestBatcher {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use hacbox_core_client::{AppSettings, OutboundGroupSnapshot};
+
+    #[test]
+    fn tool_migration_and_profile_switch_roll_back_together() {
+        use hacbox_platform::{PlatformError, read_custom_data_dir, write_custom_data_dir};
+        let root = std::env::temp_dir().join(format!(
+            "hacbox-migration-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old = root.join("old");
+        let new = root.join("new");
+        for previous in [None, Some(old.as_path())] {
+            write_custom_data_dir(&root, previous).unwrap();
+            let target = if previous.is_none() { &new } else { &root };
+            let result = switch_data_dir(&root, target, || {
+                assert_ne!(read_custom_data_dir(&root).as_deref(), previous);
+                Err(PlatformError::Other("tool config changed".into()))
+            });
+            assert!(result.is_err());
+            assert_eq!(read_custom_data_dir(&root).as_deref(), previous);
+        }
+        switch_data_dir(&root, &new, || Ok(())).unwrap();
+        assert_eq!(read_custom_data_dir(&root), Some(new));
+        let file = root.join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(switch_data_dir(&file, &old, || panic!("pointer write failed")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn migration_recovers_only_an_interrupted_connection() {

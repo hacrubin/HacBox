@@ -196,6 +196,12 @@ codegen-units = 8
 [profile.release-thin.package.rune-window]
 codegen-units = 8
 
+# Keep release behavior for macOS push smoke tests without the final ThinLTO pass.
+[profile.macos-ci]
+inherits = "release-thin"
+lto = "off"
+codegen-units = 16
+
 # Local patched Rune checkout materialized by `desktop/scripts/sync-rune-patch.{ps1,sh}`
 # from upstream rev `0e5f8f964e8aec95c4381af0bb019e2b6d19f865` + `desktop/patches/rune-win32-vulkan.patch`
 # (Windows direct Vulkan `windows-vulkan` backend + CPU `ScrollBlit` `spatial_scope` fix).

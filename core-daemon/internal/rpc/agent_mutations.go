@@ -274,6 +274,9 @@ func (s *Server) mutateAgent(view *store.Store, method string, p agentParams) er
 	default:
 		return agent.ErrDenied
 	}
+	if s.checkMacOSModeChange(view.Settings(), st) != nil {
+		return agent.ErrConfig
+	}
 	_, err := view.UpdateSettings(func(dst *model.AppSettings) { *dst = st })
 	return err
 }

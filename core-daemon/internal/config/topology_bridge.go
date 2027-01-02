@@ -445,9 +445,9 @@ func BuildRuntimeConfigWithScopedTopology(
 
 	inbounds := []any{}
 	if settings.TunEnabled {
-		addrs := []string{"172.19.0.1/30"}
+		addrs := []string{tunIPv4Address}
 		if tunIPv6 {
-			addrs = append(addrs, "fdfe:dcba:9877::1/126")
+			addrs = append(addrs, tunIPv6Address)
 		}
 		mtu := clampInt(settings.TunMtu, 1280, 9000)
 		stack := strings.TrimSpace(settings.TunStack)

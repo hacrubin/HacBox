@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -282,8 +281,8 @@ func TestDelayedPendingRecoveryAfterWakeTimeout(t *testing.T) {
 }
 
 func TestIPv6OnlyDoesNotPrematurelyRecoverOrThrash(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("IPv4-first Windows sing-tun alignment check applies to Windows")
+	if !platformRequiresIPv4DefaultRoute() {
+		t.Skip("the platform's default interface monitor supports IPv6-only recovery")
 	}
 	s := newTestPowerServer(t)
 	defer close(s.stopCh)
@@ -2080,5 +2079,19 @@ func TestClockGapDuringActiveOrPendingRecoveryRespectsBudget(t *testing.T) {
 	})
 	if got := int(attempts.Load()); got != recoveryMaxTotalAttempts {
 		t.Fatalf("total attempts = %d, want %d", got, recoveryMaxTotalAttempts)
+	}
+}
+
+func TestTunLeaseLossSurvivesNetworkWakeAndIgnoresOldCallbacks(t *testing.T) {
+	s := newTestPowerServer(t)
+	defer close(s.stopCh)
+	s.tunActive, s.activeWinBridge = true, false
+	gen := s.runtimeGen
+	calls := 0
+	s.recoverCoreLockedFn = func() error { calls++; s.runtimeGen++; return nil }
+	s.handleTunLost(gen, errors.New("lease lost after wake"))
+	s.handleTunLost(gen, errors.New("stale lease"))
+	if calls != 1 {
+		t.Fatalf("expected one recovery, got %d", calls)
 	}
 }

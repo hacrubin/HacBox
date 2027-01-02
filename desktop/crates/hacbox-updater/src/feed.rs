@@ -167,11 +167,6 @@ pub fn select_assets_for_target_with_preference(
             let dmg = assets.get("darwin-arm64-dmg").cloned();
             (zip.clone().or_else(|| dmg.clone()), dmg.or(zip))
         }
-        DesktopTarget::MacOsX64 => {
-            let zip = assets.get("darwin-x64-zip").cloned();
-            let dmg = assets.get("darwin-x64-dmg").cloned();
-            (zip.clone().or_else(|| dmg.clone()), dmg.or(zip))
-        }
     };
     (preferred_update.or(default_update), installer)
 }

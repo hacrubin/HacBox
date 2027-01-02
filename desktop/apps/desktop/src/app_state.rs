@@ -111,6 +111,7 @@ impl LiveStatsHandles {
 /// `--renderer auto|gpu|cpu`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchOptions {
+    pub login: bool,
     pub start_minimized: bool,
     pub force_show: bool,
     pub data_dir_override: Option<PathBuf>,
@@ -148,6 +149,7 @@ impl LaunchOptions {
             match a {
                 "--silent" | "--start-minimized" => opts.start_minimized = true,
                 "--show" => opts.force_show = true,
+                "--login" => opts.login = true,
                 "--data-dir" => {
                     if let Some(val) = iter.next() {
                         let p = val.as_ref().trim();
@@ -185,6 +187,10 @@ impl LaunchOptions {
 
     pub fn is_isolated_test_run(&self) -> bool {
         self.data_dir_override.is_some()
+    }
+
+    pub fn isolates_macos_proxy(&self, platform: PlatformKind) -> bool {
+        platform == PlatformKind::MacOS && self.is_isolated_test_run()
     }
 }
 
@@ -343,6 +349,7 @@ pub enum OnboardingPreset {
     #[default]
     SysAndBridge,
     SysOnly,
+    LocalOnly,
     TunOnly,
 }
 
@@ -1760,6 +1767,12 @@ impl Default for HacAppState {
 }
 
 impl HacAppState {
+    pub(crate) fn tun_supported(&self) -> bool {
+        self.platform != PlatformKind::MacOS
+            || (self.privilege.platform == "darwin"
+                && (self.privilege.tun_supported || self.settings.tun_enabled))
+    }
+
     /// Keep the off switch reachable if a service update removes eBPF access.
     pub(crate) fn bridge_supported(&self) -> bool {
         match self.platform {
@@ -2322,6 +2335,13 @@ impl HacAppState {
                 self.dispatch(AppCommand::RefreshRecentLogs);
             }
             NavPage::Settings => {
+                if self.platform == PlatformKind::MacOS {
+                    self.dispatch(AppCommand::RefreshPrivilegeStatus);
+                    self.dispatch(AppCommand::RefreshAppBundles {
+                        force: false,
+                        scope: "tun".into(),
+                    });
+                }
                 if self.settings.agent_control.enabled {
                     self.dispatch(AppCommand::RefreshAgentStatus);
                 }
@@ -2462,6 +2482,23 @@ impl HacAppState {
 
     pub fn is_running(&self) -> bool {
         self.status.state == CoreState::Running
+    }
+
+    pub fn connection_busy(&self) -> bool {
+        matches!(self.status.state, CoreState::Starting | CoreState::Stopping)
+    }
+
+    /// All dashboard styles and the sidebar operate on the same core session.
+    pub fn toggle_connection(&mut self) {
+        if self.connection_busy() {
+            return;
+        }
+        self.status.state = if self.is_running() {
+            CoreState::Stopping
+        } else {
+            CoreState::Starting
+        };
+        self.dispatch(AppCommand::ToggleConnect);
     }
 
     pub fn active_profile(&self) -> Option<&ProxyProfile> {
@@ -3119,7 +3156,12 @@ impl HacAppState {
             ActiveModal::Onboarding => {
                 self.modal_edits.onboarding_step = 0;
                 self.modal_edits.onboarding_preset =
-                    if self.bridge_supported() && !self.bridge_needs_service() {
+                    if self.launch.isolates_macos_proxy(self.platform) {
+                        OnboardingPreset::LocalOnly
+                    } else if self.bridge_supported()
+                        && !self.bridge_needs_service()
+                        && self.platform != PlatformKind::MacOS
+                    {
                         OnboardingPreset::SysAndBridge
                     } else {
                         OnboardingPreset::SysOnly

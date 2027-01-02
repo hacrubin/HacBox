@@ -68,6 +68,8 @@ struct BackgroundOwner {
 #[derive(Debug, Deserialize)]
 struct AuthResponse {
     ok: bool,
+    #[serde(default, rename = "isolatedDesktop")]
+    isolated_desktop: bool,
     #[serde(default)]
     background: Option<bool>,
     #[serde(default)]
@@ -157,6 +159,33 @@ struct ActiveTransport {
     child: Option<Child>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RunningModes {
+    tun: bool,
+    transparent: bool,
+    system: bool,
+}
+
+impl RunningModes {
+    fn capture(snap: &StateSnapshot) -> Option<Self> {
+        (snap.status.state == crate::models::CoreState::Running).then_some(Self {
+            tun: snap.settings.tun_enabled || snap.status.tun_active,
+            transparent: snap.settings.win_bridge_enabled || snap.status.win_bridge_active,
+            system: snap.settings.system_proxy_enabled || snap.status.system_proxy_active,
+        })
+    }
+
+    // A replacement macOS core may have dropped a preset after its signature
+    // changed. A manually started session can still resume with AutoConnect off.
+    fn can_restore(self, snap: &StateSnapshot) -> bool {
+        self.tun == snap.settings.tun_enabled
+            && self.transparent == snap.settings.win_bridge_enabled
+            && self.system == snap.settings.system_proxy_enabled
+            && (!self.tun || snap.privilege.tun_ready)
+            && (!self.transparent || snap.privilege.win_bridge_available)
+    }
+}
+
 struct InnerState {
     transport: Option<ActiveTransport>,
     mode: CoreTransportMode,
@@ -166,7 +195,8 @@ struct InnerState {
     stale_service_skipped: bool,
     background: Option<BackgroundOwner>,
     privilege_changed: bool,
-    resume_after_upgrade: bool,
+    resume_after_upgrade: Option<RunningModes>,
+    upgrade_resume_blocked: bool,
     has_connected_once: bool,
     desired_log_stream: bool,
     log_stream_seq: u64,
@@ -198,7 +228,8 @@ impl InnerState {
             stale_service_skipped: false,
             background: None,
             privilege_changed: false,
-            resume_after_upgrade: false,
+            resume_after_upgrade: None,
+            upgrade_resume_blocked: false,
             has_connected_once: false,
             desired_log_stream: false,
             log_stream_seq: 0,
@@ -215,6 +246,7 @@ impl InnerState {
 /// - Direct stdio child process (`hacbox-core --stdio`)
 pub struct CoreClient {
     config: CoreClientConfig,
+    isolated_desktop: bool,
     state: Arc<Mutex<InnerState>>,
     connect_cv: Arc<Condvar>,
     next_id: AtomicU64,
@@ -223,8 +255,13 @@ pub struct CoreClient {
 
 impl CoreClient {
     pub fn new(config: CoreClientConfig) -> Arc<Self> {
+        Self::with_desktop_isolation(config, false)
+    }
+
+    pub fn with_desktop_isolation(config: CoreClientConfig, isolated_desktop: bool) -> Arc<Self> {
         Arc::new(Self {
             config,
+            isolated_desktop,
             state: Arc::new(Mutex::new(InnerState::new())),
             connect_cv: Arc::new(Condvar::new()),
             next_id: AtomicU64::new(1),
@@ -254,6 +291,10 @@ impl CoreClient {
 
     pub fn is_stale_service_skipped(&self) -> bool {
         self.state.lock().unwrap().stale_service_skipped
+    }
+
+    pub fn upgrade_resume_blocked(&self) -> bool {
+        self.state.lock().unwrap().upgrade_resume_blocked
     }
 
     pub fn on_event(&self, listener: Arc<dyn Fn(CoreEvent) + Send + Sync>) {
@@ -344,6 +385,7 @@ impl CoreClient {
         {
             let mut st = self.state.lock().unwrap();
             st.stale_service_skipped = false;
+            st.upgrade_resume_blocked = false;
             st.background = None;
         }
 
@@ -361,20 +403,29 @@ impl CoreClient {
         let (resume, is_reconnect, desired_log, mode) = {
             let mut st = self.state.lock().unwrap();
             st.privilege_changed = false;
-            let resume = std::mem::take(&mut st.resume_after_upgrade);
+            let resume = st.resume_after_upgrade.take();
             let is_reconnect = st.has_connected_once;
             st.has_connected_once = true;
             (resume, is_reconnect, st.desired_log_stream, st.mode)
         };
 
-        if resume
-            && let Ok(snap) =
-                self.send_raw_call::<StateSnapshot>(rpc_method::STATE_GET, json!({}), 10_000)
+        if let Some(previous) = resume
             && !self.state.lock().unwrap().shutting_down
             && !self.is_stale_service_skipped()
-            && snap.status.state == crate::models::CoreState::Stopped
         {
-            let _ = self.send_raw_call::<Value>(rpc_method::CORE_START, json!({}), 15_000);
+            let next =
+                self.send_raw_call::<StateSnapshot>(rpc_method::STATE_GET, json!({}), 10_000);
+            if self.config.platform == PlatformKind::MacOS
+                && !next.as_ref().is_ok_and(|snap| previous.can_restore(snap))
+            {
+                // Also gate the desktop's independent startup auto-connect path.
+                self.state.lock().unwrap().upgrade_resume_blocked = true;
+            } else if let Ok(snap) = next
+                && snap.status.state == crate::models::CoreState::Stopped
+                && !self.state.lock().unwrap().shutting_down
+            {
+                let _ = self.send_raw_call::<Value>(rpc_method::CORE_START, json!({}), 15_000);
+            }
         }
 
         if desired_log {
@@ -517,9 +568,10 @@ impl CoreClient {
         }
         self.spawn_reader_thread(gen_id, reader, events_accepted.clone(), true, None);
 
+        let isolated = self.config.platform == PlatformKind::MacOS && self.isolated_desktop;
         let auth_res = self.send_raw_call::<AuthResponse>(
             rpc_method::AUTH,
-            json!({ "token": ep.token }),
+            json!({ "token": ep.token, "isolatedDesktop": isolated }),
             2_500,
         );
         let auth = match auth_res {
@@ -537,7 +589,10 @@ impl CoreClient {
             }
         };
 
+        // Older cores don't advertise isolation. An isolated window cannot
+        // adopt one or ask it to stop as part of a binary upgrade.
         let identity_ok = auth.ok
+            && auth.isolated_desktop == isolated
             && auth.background.is_none_or(|b| b == background)
             && auth.pid.is_none_or(|p| p == ep.pid);
         if !identity_ok {
@@ -571,11 +626,21 @@ impl CoreClient {
                     "Replacement core unavailable".into(),
                 ));
             }
-            let resume = !priv_changed
-                && self
+            let resume = if priv_changed {
+                None
+            } else {
+                let snap = self
                     .send_raw_call::<StateSnapshot>(rpc_method::STATE_GET, json!({}), 5_000)
-                    .map(|s| s.status.state == crate::models::CoreState::Running)
-                    .unwrap_or(false);
+                    .inspect_err(|err| {
+                        // Without a snapshot we cannot restore a manual connection.
+                        self.disconnect_generation(
+                            gen_id,
+                            true,
+                            CoreClientError::Transport(err.to_string()),
+                        );
+                    })?;
+                RunningModes::capture(&snap)
+            };
             self.exit_background(bg_owner)?;
             self.state.lock().unwrap().resume_after_upgrade = resume;
             return Ok(false);
@@ -638,7 +703,13 @@ impl CoreClient {
             CoreClientError::Transport("Background core exited".into()),
         );
         let path = self.config.data_dir.join("background-endpoint.json");
-        let deadline = Instant::now() + Duration::from_secs(6);
+        // The exit acknowledgement precedes Shutdown and any macOS prompt.
+        let timeout = if self.config.platform == PlatformKind::MacOS {
+            Duration::from_millis(default_timeout_ms(rpc_method::CORE_STOP))
+        } else {
+            Duration::from_secs(6)
+        };
+        let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if !path.exists() {
                 if !owner.legacy {
@@ -663,6 +734,9 @@ impl CoreClient {
         }
 
         let mut cmd = Command::new(&self.config.core_binary_path);
+        if self.config.platform == PlatformKind::MacOS && self.isolated_desktop {
+            cmd.env("HACBOX_ISOLATED_DESKTOP", "1");
+        }
         cmd.args([
             "--stdio",
             "--data-dir",
@@ -682,7 +756,9 @@ impl CoreClient {
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
 
-        let (ready_tx, ready_rx) = if cfg!(target_os = "linux") {
+        // On macOS stale-proxy recovery may need the user to approve
+        // preferences before the core can begin serving stdio requests.
+        let (ready_tx, ready_rx) = if cfg!(any(target_os = "linux", target_os = "macos")) {
             cmd.env("HACBOX_STDIO_READY", "1");
             let (tx, rx) = mpsc::channel();
             (Some(tx), Some(rx))
@@ -904,6 +980,19 @@ impl CoreClient {
                 w.close_write();
             }
             if let Some(mut child) = tr.child.take() {
+                // After EOF the macOS core removes its local endpoints and
+                // flushes its state in a deferred Shutdown. Only an orderly
+                // quit should wait for this, never a reconnect or failed spawn.
+                if !should_reconnect && self.config.platform == PlatformKind::MacOS {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) => return false,
+                            Ok(None) => thread::sleep(Duration::from_millis(20)),
+                            Err(_) => break,
+                        }
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -1001,7 +1090,12 @@ impl CoreClient {
 
         self.ensure_connected()?;
         let res = self.send_raw_call(method, params, timeout)?;
-        if method == rpc_method::PRIVILEGE_INSTALL || method == rpc_method::PRIVILEGE_UNINSTALL {
+        // macOS only changes the helper's registration. Its user-owned core
+        // must retain the same transport, even with active proxy connections.
+        if self.config.platform != PlatformKind::MacOS
+            && (method == rpc_method::PRIVILEGE_INSTALL
+                || method == rpc_method::PRIVILEGE_UNINSTALL)
+        {
             self.state.lock().unwrap().privilege_changed = true;
         }
         Ok(res)
@@ -1209,7 +1303,14 @@ impl CoreClient {
         if let Some(owner) = bg_owner {
             let _ = self.exit_background(owner);
         } else if has_transport {
-            let _ = self.send_raw_call::<Value>(rpc_method::CORE_STOP, json!({}), 3_000);
+            // Restoring the previous network preferences may need a macOS
+            // authorization dialog. Allow the same deadline as Disconnect.
+            let timeout = if has_stdio && self.config.platform == PlatformKind::MacOS {
+                default_timeout_ms(rpc_method::CORE_STOP)
+            } else {
+                3_000
+            };
+            let _ = self.send_raw_call::<Value>(rpc_method::CORE_STOP, json!({}), timeout);
         }
         self.disconnect_transport(true, CoreClientError::ShuttingDown);
     }
@@ -1767,8 +1868,26 @@ impl CoreClient {
         )
     }
 
+    pub fn apps_migrate_local_tools(self: &Arc<Self>, target: &Path) -> CoreResult<()> {
+        let accepted: bool = self.call(
+            rpc_method::APPS_MIGRATE_LOCAL_TOOLS,
+            json!({ "targetDir": target }),
+            None,
+        )?;
+        if !accepted {
+            return Err(CoreClientError::Transport(
+                "Core declined developer tool proxy migration".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn privilege_status(self: &Arc<Self>) -> CoreResult<PrivilegeStatus> {
         self.call(rpc_method::PRIVILEGE_STATUS, json!({}), None)
+    }
+
+    pub fn refresh_privilege_status(self: &Arc<Self>) -> CoreResult<PrivilegeStatus> {
+        self.call(rpc_method::PRIVILEGE_STATUS, json!({"refresh": true}), None)
     }
 
     pub fn privilege_install(self: &Arc<Self>) -> CoreResult<PrivilegeStatus> {
@@ -1956,7 +2075,17 @@ fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: the PID is positive. Signal 0 only probes existence,
+        // including processes that the current user may not signal.
+        (unsafe { libc::kill(pid, 0) } == 0)
+            || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
@@ -2018,12 +2147,132 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    #[test]
+    fn mac_upgrade_preserves_running_modes_even_for_manual_connections() {
+        let mut previous = StateSnapshot::default();
+        assert!(RunningModes::capture(&previous).is_none());
+        previous.status.state = crate::models::CoreState::Running;
+        let mut next = StateSnapshot::default();
+        next.settings.auto_connect = false;
+        assert!(RunningModes::capture(&previous).unwrap().can_restore(&next));
+
+        previous.status.tun_active = true;
+        let tun = RunningModes::capture(&previous).unwrap();
+        assert!(!tun.can_restore(&next));
+        next.settings.tun_enabled = true;
+        assert!(!tun.can_restore(&next));
+        next.privilege.tun_ready = true;
+        assert!(tun.can_restore(&next));
+
+        previous.status.tun_active = false;
+        previous.settings.win_bridge_enabled = true;
+        previous.settings.system_proxy_enabled = true;
+        let combined = RunningModes::capture(&previous).unwrap();
+        next.settings = previous.settings;
+        assert!(!combined.can_restore(&next));
+        next.privilege.win_bridge_available = true;
+        assert!(combined.can_restore(&next));
+        next.settings.system_proxy_enabled = false;
+        assert!(!combined.can_restore(&next));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packaged_macos_background_handoff_and_reconnect() {
+        let Some(bundle) = std::env::var_os("HACBOX_TEST_MACOS_APP") else {
+            return; // The distribution smoke job supplies the native app.
+        };
+        let contents = PathBuf::from(bundle)
+            .join("Contents")
+            .canonicalize()
+            .unwrap();
+        for isolated in [true, false] {
+            verify_mac_background(&contents, isolated);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn verify_mac_background(contents: &Path, isolated: bool) {
+        let dir = temp_dir("mac-background");
+        let connect = |isolated| {
+            CoreClient::with_desktop_isolation(
+                CoreClientConfig {
+                    data_dir: dir.clone(),
+                    ruleset_dir: contents.join("Resources/rulesets"),
+                    core_binary_path: contents.join("MacOS/hacbox-core"),
+                    platform: PlatformKind::MacOS,
+                    auto_reconnect: false,
+                },
+                isolated,
+            )
+        };
+        let first = connect(isolated);
+        assert_eq!(first.connect().unwrap(), CoreTransportMode::Stdio);
+        let mut settings = first.get_state().unwrap().settings;
+        settings.system_proxy_enabled = false;
+        settings.outbound_mode = "DIRECT".into();
+        settings.mixed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        first
+            .settings_update(
+                &settings,
+                Some(&["systemProxyEnabled", "outboundMode", "mixedPort"]),
+                None,
+                false,
+            )
+            .unwrap();
+        let running = first.core_start().unwrap();
+        // This only probes packaging. Installation always needs an explicit action.
+        assert_eq!(running.privilege.tun_supported, !isolated);
+        assert!(!running.privilege.win_bridge_available);
+        assert_eq!(running.status.state, crate::CoreState::Running);
+        assert!(first.prepare_background());
+        first.cancel_background();
+        assert!(!dir.join("background-endpoint.json").exists());
+        assert!(first.prepare_background());
+        assert!(first.detach_background());
+        let mismatched = connect(!isolated);
+        let rejected = mismatched.connect().is_err();
+        mismatched.shutdown();
+        let second = connect(isolated);
+        let result = second
+            .connect()
+            .and_then(|mode| second.get_state().map(|snap| (mode, snap)));
+        let listener = std::net::TcpStream::connect(("127.0.0.1", settings.mixed_port));
+        second.shutdown();
+        let (mode, snap) = result.unwrap();
+        assert!(rejected, "adopted a core with a different isolation policy");
+        assert!(listener.is_ok());
+        assert_eq!(mode, CoreTransportMode::Service);
+        assert!(snap.server_instance_id.is_some());
+        assert_eq!(snap.server_instance_id, running.server_instance_id);
+        assert_eq!(snap.status.state, crate::CoreState::Running);
+        assert!(!dir.join("background-endpoint.json").exists());
+        assert!(!dir.join("macos-proxy.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_background_probe_uses_positive_macos_pids() {
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+    }
+
     fn temp_dir(label: &str) -> PathBuf {
+        // macOS wall-clock resolution can put parallel stdio fixtures in the
+        // same microsecond. Each fixture writes a different executable.
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
         let mut p = std::env::temp_dir();
         p.push(format!(
-            "hacbox-core-client-test-{}-{}-{}",
+            "hacbox-core-client-test-{}-{}-{}-{}",
             label,
             std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -2033,8 +2282,8 @@ mod tests {
         p
     }
 
-    #[cfg(target_os = "linux")]
-    fn linux_stdio_handshake(behavior: &str) -> CoreResult<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn stdio_fixture(behavior: &str, platform: PlatformKind) -> (Arc<CoreClient>, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_dir("stdio-ready");
@@ -2058,9 +2307,15 @@ while read -r line; do :; done
             data_dir: dir.clone(),
             ruleset_dir: dir.clone(),
             core_binary_path: core,
-            platform: PlatformKind::Linux,
+            platform,
             auto_reconnect: false,
         });
+        (client, dir)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn stdio_handshake(behavior: &str) -> CoreResult<()> {
+        let (client, dir) = stdio_fixture(behavior, PlatformKind::current());
         let result = client.spawn_stdio_core();
         assert!(client.state.lock().unwrap().pending.is_empty());
         if result.is_err() {
@@ -2071,27 +2326,51 @@ while read -r line; do :; done
         result
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn linux_cold_start_does_not_consume_ping_deadline() {
-        linux_stdio_handshake("sleep 5.3; ready; pong").unwrap();
+    fn macos_quit_allows_proxy_restore_and_cleanup_after_eof() {
+        let (client, dir) = stdio_fixture(
+            r#"
+ready; pong
+read -r cancel || exit 5
+case "$cancel" in *core/cancelBackground*) ;; *) exit 6 ;; esac
+echo '{"jsonrpc":"2.0","id":2,"result":true}'
+read -r stop || exit 7
+case "$stop" in *core/stop*) ;; *) exit 8 ;; esac
+sleep 5.3
+echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+while read -r line; do :; done
+: > "$3/cleaned"
+"#,
+            PlatformKind::MacOS,
+        );
+        client.spawn_stdio_core().unwrap();
+        client.shutdown();
+        assert!(dir.join("cleaned").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn linux_ready_is_not_pong_and_does_not_extend_ping_deadline() {
+    fn cold_start_does_not_consume_ping_deadline() {
+        stdio_handshake("sleep 5.3; ready; pong").unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ready_is_not_pong_and_does_not_extend_ping_deadline() {
         let start = std::time::Instant::now();
-        let result = linux_stdio_handshake("ready; ready");
+        let result = stdio_handshake("ready; ready");
         assert!(matches!(result, Err(CoreClientError::Timeout { method }) if method == "ping"));
         assert!(start.elapsed() < Duration::from_secs(15));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn linux_legacy_pong_and_early_exit_do_not_wait_for_ready() {
+    fn legacy_pong_and_early_exit_do_not_wait_for_ready() {
         let start = std::time::Instant::now();
-        linux_stdio_handshake("pong").unwrap();
-        assert!(linux_stdio_handshake("exit 1").is_err());
+        stdio_handshake("pong").unwrap();
+        assert!(stdio_handshake("exit 1").is_err());
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 

@@ -829,8 +829,10 @@ type PrivilegeStatus struct {
 	ServiceInstalled   bool   `json:"serviceInstalled"`
 	ServiceRunning     bool   `json:"serviceRunning"`
 	MacSetuidGranted   bool   `json:"macSetuidGranted"`
+	TunSupported       bool   `json:"tunSupported,omitempty"`
 	TunReady           bool   `json:"tunReady"`
 	WinBridgeAvailable bool   `json:"winBridgeAvailable"`
+	WinBridgeInstalled bool   `json:"winBridgeInstalled,omitempty"`
 	WinBridgeSupported *bool  `json:"winBridgeSupported,omitempty"`
 	CoreExecutablePath string `json:"coreExecutablePath"`
 	Message            string `json:"message,omitempty"`

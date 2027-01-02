@@ -1413,9 +1413,13 @@ pub struct PrivilegeStatus {
     #[serde(default)]
     pub mac_setuid_granted: bool,
     #[serde(default)]
+    pub tun_supported: bool,
+    #[serde(default)]
     pub tun_ready: bool,
     #[serde(default)]
     pub win_bridge_available: bool,
+    #[serde(default)]
+    pub win_bridge_installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub win_bridge_supported: Option<bool>,
     #[serde(default)]

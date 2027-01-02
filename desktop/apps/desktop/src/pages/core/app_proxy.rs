@@ -37,7 +37,7 @@ use rune::{
 
 use super::{embedded_subheader, micro_icon_button};
 use crate::app_state::{HacAppState, NavPage};
-use crate::commands::AppCommand;
+use crate::commands::{AppCommand, ProxyMode};
 
 fn is_win_bridge_scope(state: &HacAppState) -> bool {
     if !state.bridge_supported() {
@@ -340,7 +340,7 @@ fn build_scope_control_card(
                 if next {
                     st.settings.tun_enabled = false;
                 }
-                st.dispatch(AppCommand::ToggleWinBridge);
+                st.dispatch(AppCommand::ToggleProxyMode(ProxyMode::Transparent));
             },
         )];
 
@@ -382,7 +382,7 @@ fn build_scope_control_card(
             );
         }
         let linux_auth = state.bridge_needs_service();
-        if linux_auth || (state.platform == PlatformKind::Windows && !state.privilege.tun_ready) {
+        if state.win_bridge_needs_auth() {
             let (hint, label) = if linux_auth {
                 if state.privilege.service_installed {
                     (s.bridge_update_linux, s.bridge_reinstall_linux)
@@ -437,16 +437,6 @@ fn build_scope_control_card(
     };
 
     let mut children = Vec::new();
-    if state.platform == PlatformKind::MacOS {
-        children.push(el().w_full().px(16.0).pt(14.0).child(inline_alert_banner(
-            theme,
-            AlertTone::Info,
-            Some(s.tun_app_proxy_title),
-            s.macos_app_bundle_hint,
-            None,
-        )));
-    }
-
     children.push(prism_switch_row(
         theme,
         "app-proxy-tun-master",
@@ -530,19 +520,25 @@ fn build_scope_control_card(
     }
 
     if !state.privilege.tun_ready {
+        let service_busy = state.platform == PlatformKind::MacOS
+            && crate::commands::mac_network_in_use(&state.status);
         let (priv_desc, install_label) = match state.platform {
             PlatformKind::Windows if state.privilege.service_installed => {
                 (s.priv_mismatch_win, s.priv_update_win)
             }
             PlatformKind::Windows => (s.priv_need_win, s.priv_install_win),
             PlatformKind::Linux => (s.priv_need_linux, s.priv_install_linux),
-            PlatformKind::MacOS => (s.priv_need_mac, s.priv_install_mac),
+            PlatformKind::MacOS => s.macos_network_approval(state.privilege.service_installed),
         };
         children.push(el().w_full().px(16.0).pb(14.0).child(inline_alert_banner(
             theme,
             AlertTone::Warning,
             Some(s.tun_need_auth_tag),
-            priv_desc,
+            if service_busy {
+                s.macos_network_in_use
+            } else {
+                priv_desc
+            },
             Some(prism_pill_button(
                 theme,
                 "app-proxy-tun-install-svc",
@@ -550,8 +546,16 @@ fn build_scope_control_card(
                 Some(HacGlyph::Key),
                 PrismButtonVariant::Primary,
                 PrismButtonSize::Sm,
-                false,
-                |st: &mut HacAppState| st.dispatch(AppCommand::InstallService),
+                service_busy,
+                |st: &mut HacAppState| {
+                    st.dispatch(if st.platform == PlatformKind::MacOS {
+                        AppCommand::ManageMacNetwork {
+                            action: crate::commands::MacNetworkAction::Register,
+                        }
+                    } else {
+                        AppCommand::InstallService
+                    })
+                },
             )),
         )));
     }
@@ -1841,6 +1845,10 @@ pub fn view_app_proxy(
     cx: &mut Cx<HacAppState>,
     layer: &mut Vec<El>,
 ) -> El {
+    // Ignore stale deep links and capabilities from a previously installed core.
+    if !state.tun_supported() && !is_win_bridge_scope(state) {
+        return inline_alert_banner(theme, AlertTone::Info, None, s.macos_unavailable, None);
+    }
     let t = &theme.tokens;
     let win_bridge = is_win_bridge_scope(state);
     let scope_str = effective_scope(state).to_string();

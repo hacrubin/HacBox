@@ -32,7 +32,33 @@ func nativePowerSource() string {
 	if runtime.GOOS == "linux" {
 		return "systemd-logind"
 	}
+	if runtime.GOOS == "darwin" {
+		return "macos-iokit"
+	}
 	return "os-powernotify"
+}
+
+func watchNativePower(srv *rpc.Server) *elevate.PowerNotifier {
+	source := nativePowerSource()
+	sub, err := elevate.StartPowerNotifier(func(ev string) {
+		srv.HandlePowerEvent(ev, source)
+	})
+	if err != nil {
+		srv.LogDiagnostic(3, fmt.Sprintf("[power] native suspend/resume notification unavailable (%s): %v", source, err))
+		return nil
+	}
+	if sub != nil {
+		srv.LogDiagnostic(4, fmt.Sprintf("[power] registered native suspend/resume notification (%s)", source))
+	}
+	return sub
+}
+
+func closeNativePower(srv *rpc.Server, sub *elevate.PowerNotifier) {
+	if sub != nil {
+		if err := sub.Close(); err != nil {
+			srv.LogDiagnostic(3, fmt.Sprintf("[power] unregister native suspend/resume notification failed: %v", err))
+		}
+	}
 }
 
 func baseConfigDataDir() string {
@@ -285,6 +311,13 @@ func main() {
 		os.Exit(1)
 	}
 	defer guard.Close()
+	if runtime.GOOS == "darwin" {
+		// A previous login or crash can leave a proxy with no listening core.
+		// A live detached core keeps ownership even when the UI is reopened.
+		if err := sysproxy.RecoverStaleProxy(context.Background(), resolvedDataDir, false); err != nil && !errors.Is(err, sysproxy.ErrProxyRecoveryDeferred) {
+			fmt.Fprintln(os.Stderr, "recover macOS proxy:", err)
+		}
+	}
 	srv, err := rpc.NewServer(resolvedDataDir, resolvedRulesetDir, *userSID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "init hacbox-core server failed:", err)
@@ -294,6 +327,15 @@ func main() {
 		defer srv.ShutdownHeadless()
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
+		if runtime.GOOS == "darwin" {
+			sub := watchNativePower(srv)
+			defer closeNativePower(srv, sub)
+			if watcher, watchErr := elevate.StartSessionEndWatcher(cancel); watchErr != nil {
+				srv.LogDiagnostic(3, fmt.Sprintf("[power] native session-end watcher unavailable: %v", watchErr))
+			} else if watcher != nil {
+				defer watcher.Close()
+			}
+		}
 		go func() {
 			<-ctx.Done()
 			srv.ShutdownHeadless()
@@ -325,21 +367,8 @@ func main() {
 			}
 			return
 		}
-		var powerSub *elevate.PowerNotifier
-		powerSrc := nativePowerSource()
-		if sub, err := elevate.StartPowerNotifier(func(ev string) {
-			srv.HandlePowerEvent(ev, powerSrc)
-		}); err != nil {
-			srv.LogDiagnostic(3, fmt.Sprintf("[power] native suspend/resume notification unavailable (%s): %v", powerSrc, err))
-		} else if sub != nil {
-			powerSub = sub
-			srv.LogDiagnostic(4, fmt.Sprintf("[power] registered native suspend/resume notification (%s)", powerSrc))
-			defer func() {
-				if err := powerSub.Close(); err != nil {
-					srv.LogDiagnostic(3, fmt.Sprintf("[power] unregister native suspend/resume notification failed: %v", err))
-				}
-			}()
-		}
+		powerSub := watchNativePower(srv)
+		defer closeNativePower(srv, powerSub)
 		stopCh := make(chan struct{})
 		var stopOnce sync.Once
 		stopService := func() {
@@ -376,26 +405,18 @@ func main() {
 	if runtime.GOOS != "windows" {
 		signal.Ignore(syscall.SIGPIPE)
 	}
-	var stdioPowerSub *elevate.PowerNotifier
-	stdioPowerSrc := nativePowerSource()
-	if sub, err := elevate.StartPowerNotifier(func(ev string) {
-		srv.HandlePowerEvent(ev, stdioPowerSrc)
-	}); err != nil {
-		srv.LogDiagnostic(3, fmt.Sprintf("[power] native suspend/resume notification unavailable (%s): %v", stdioPowerSrc, err))
-	} else if sub != nil {
-		stdioPowerSub = sub
-		srv.LogDiagnostic(4, fmt.Sprintf("[power] registered native suspend/resume notification (%s)", stdioPowerSrc))
-		defer func() {
-			if err := stdioPowerSub.Close(); err != nil {
-				srv.LogDiagnostic(3, fmt.Sprintf("[power] unregister native suspend/resume notification failed: %v", err))
-			}
-		}()
-	}
+	stdioPowerSub := watchNativePower(srv)
+	defer closeNativePower(srv, stdioPowerSub)
 	if watcher, err := elevate.StartSessionEndWatcher(func() {
 		if stdioPowerSub != nil {
 			_ = stdioPowerSub.Close()
 		}
 		srv.Shutdown()
+		if runtime.GOOS == "darwin" {
+			// A still-connected desktop can otherwise keep ServeStdio blocked
+			// across a fast user switch after the session has been cleaned up.
+			_ = os.Stdin.Close()
+		}
 	}); err != nil {
 		srv.LogDiagnostic(3, fmt.Sprintf("[power] native session-end watcher unavailable: %v", err))
 	} else if watcher != nil {

@@ -59,6 +59,17 @@ func TestEffectiveIPv6Policy(t *testing.T) {
 	}
 }
 
+func TestExtraBypassProtectsTunAddressesAndDNS(t *testing.T) {
+	settings := model.AppSettings{BypassLanCidrs: "172.19.0.2/32,fdfe:dcba:9877::/64,fdfe:dcba:9877::2/128,fdfe:dcba:9877::4/126"}
+	got := extraBypassCIDRs(settings, true)
+	if len(got) != 1 || got[0] != "fdfe:dcba:9877::4/126" {
+		t.Fatalf("expected only the adjacent IPv6 subnet, got %v", got)
+	}
+	if got := extraBypassCIDRs(settings, false); len(got) != 0 {
+		t.Fatalf("unexpected IPv4-only bypass entries: %v", got)
+	}
+}
+
 func TestIPv4OnlyAdaptedDNSValidatesWithSingBox(t *testing.T) {
 	settings := model.DefaultAppSettings()
 	settings.TunEnabled = true

@@ -1,4 +1,4 @@
-// Both desktop jobs use this merger, including later single-platform reruns.
+// All desktop jobs use this merger, including later single-platform reruns.
 import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -10,7 +10,8 @@ const metaName = 'desktop-release-meta.json'
 const sumsName = 'SHA256SUMS-desktop.txt'
 const packages = {
   windows: ['win-x64.zip', 'win-x64.msi'],
-  linux: ['linux-x64.AppImage', 'linux-x64.deb', 'linux-x64.tar.gz']
+  linux: ['linux-x64.AppImage', 'linux-x64.deb', 'linux-x64.tar.gz'],
+  macos: ['macos-arm64.zip', 'macos-arm64.dmg']
 }
 
 function check(ok, message) {
@@ -46,12 +47,18 @@ export function prepare({tag, platform, singBoxVersion, sourceCommit, requireWin
   const expected = packages[platform].map(suffix => 'HacBox-' + tag + '-' + suffix)
   check(local.size === expected.length && expected.every(name => local.has(name)), 'Unexpected local artifact set')
   const localKeys = new Set(expected.map(classify))
+  check(!localKeys.has('') && localKeys.size === expected.length, 'Unsupported desktop release assets')
   const assets = {}
   const prior = previous?.assets
   if (previous !== null) {
     check(previous?.tag === tag && prior && typeof prior === 'object' && !Array.isArray(prior) &&
       Object.keys(prior).length > 0, 'Invalid previous metadata')
     for (const [key, entry] of Object.entries(prior)) {
+      // A rerun of a historical tag can include the retired Mac target.
+      // Only drop its exact old filenames. Validate every remaining entry.
+      const retired = /^darwin-x64-(zip|dmg)$/.exec(key)
+      if (retired && ['macos', 'darwin'].some(os =>
+        entry?.name === 'HacBox-' + tag + '-' + os + '-x64.' + retired[1])) continue
       check(key && entry && typeof entry.name === 'string' && entry.name.startsWith('HacBox-' + tag + '-') &&
         !/[/\\\s]/.test(entry.name) && classify(entry.name) === key &&
         Number.isSafeInteger(entry.size) && entry.size > 0 &&
@@ -92,7 +99,7 @@ export function prepare({tag, platform, singBoxVersion, sourceCommit, requireWin
     const sha256 = createHash('sha256').update(bytes).digest('hex')
     assets[classify(name)] = {name, size: bytes.length, sha256}
     // Older Electron clients identify Windows installers by substring.
-    if (platform === 'linux') output.set(name + '.sha256', sha256 + '  ' + name + '\n')
+    if (platform !== 'windows') output.set(name + '.sha256', sha256 + '  ' + name + '\n')
   }
   const meta = {tag, version: tag.slice(1), singBoxVersion, sourceCommit, builtAt: new Date().toISOString(), assets}
   output.set(metaName, JSON.stringify(meta, null, 2) + '\n')

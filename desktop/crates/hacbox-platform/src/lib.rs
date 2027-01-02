@@ -70,16 +70,13 @@ pub fn default_platform_services(is_packaged: bool) -> PlatformServices {
             }
         }
         PlatformKind::MacOS => {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let paths = macos::resolve_macos_paths(home.as_deref(), exe, is_packaged);
-            let stub = Arc::new(macos::MacOsPlatformStub {
-                arch: CpuArch::current(),
-            });
+            let paths =
+                macos::resolve_macos_paths(std::env::home_dir().as_deref(), exe, is_packaged);
             PlatformServices {
                 platform: PlatformKind::MacOS,
                 target: DesktopTarget::current(),
-                autostart: stub.clone(),
-                privilege_ui: stub,
+                autostart: Arc::new(macos::MacOsHost),
+                privilege_ui: Arc::new(macos::MacOsHost),
                 paths,
             }
         }

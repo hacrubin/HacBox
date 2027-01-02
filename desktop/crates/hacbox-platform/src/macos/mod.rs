@@ -1,74 +1,75 @@
-//! Reserved macOS extension seam (`#[cfg(target_os = "macos")]` plug-in point).
-//!
-//! Upper layers (`hacbox-core-client`, `hacbox-updater`, `hacbox-ui`, `apps/desktop`)
-//! interact strictly through the OS-neutral traits in `crate::traits`. Future macOS
-//! support can replace these stub implementations with `SMAppService`, `networksetup`
-//! / `SystemConfiguration`, `.app` bundle replacement, and `NSApplication` termination
-//! hooks without modifying upper-layer state machines.
+//! macOS app bundle, login item, privileged network services and updates.
+//! The Go core coordinates proxy changes with the optional network service.
+
+#[cfg(target_os = "macos")]
+mod watcher;
+#[cfg(target_os = "macos")]
+pub use watcher::MacOsSystemProxyWatcher;
+#[cfg(target_os = "macos")]
+mod update;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use crate::target::{CpuArch, DesktopTarget, PlatformKind};
-use crate::traits::{
-    AppPaths, AutostartHost, PlatformError, PlatformResult, PrivilegeUiHost, SessionEndHost,
-    SystemProxyCheckState, SystemProxyHost, SystemProxyWatcher, UpdateApplier, UpdateApplyOutcome,
-    UpdateApplyRequest,
+use crate::{
+    AppPaths, AutostartHost, DesktopTarget, PlatformError, PlatformKind, PlatformResult,
+    PrivilegeUiHost, UpdateApplier, UpdateApplyOutcome, UpdateApplyRequest,
 };
 
-/// Resolves canonical macOS paths (`~/Library/Application Support/HacBox`).
 pub fn resolve_macos_paths(
     home_dir: Option<&Path>,
     exe_path: PathBuf,
     is_packaged: bool,
 ) -> AppPaths {
     let base = home_dir
-        .map(|h| h.join("Library").join("Application Support").join("HacBox"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/HacBox"));
-    let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
+        .map(Path::to_path_buf)
+        .or_else(std::env::home_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Library/Application Support/HacBox");
+    let bin = exe_path.parent().unwrap_or_else(|| Path::new("."));
+    let contents = bin
+        .parent()
+        .filter(|p| p.ends_with("Contents") && bin.ends_with("MacOS"));
+    // Never search the working directory for an executable, including when invoked by the CLI.
+    let (core_binary_path, ruleset_dir) = if let Some(contents) = contents {
+        (bin.join("hacbox-core"), contents.join("Resources/rulesets"))
+    } else if !is_packaged {
+        let desktop = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        (
+            desktop.join("resources/bin/hacbox-core"),
+            desktop.join("../app/src/main/assets/rulesets"),
+        )
+    } else {
+        (bin.join("hacbox-core"), bin.join("rulesets"))
+    };
     AppPaths {
         data_dir: base.clone(),
         user_data_dir: base.clone(),
         updates_dir: base.join("updates"),
-        core_binary_path: exe_dir.join("hacbox-core"),
-        ruleset_dir: exe_dir.join("rulesets"),
+        core_binary_path,
+        ruleset_dir,
+        is_packaged: is_packaged || contents.is_some(),
         executable_path: exe_path,
-        is_packaged,
     }
 }
 
-/// Clean stub implementing all platform traits for future macOS integration.
-#[derive(Debug, Clone)]
-pub struct MacOsPlatformStub {
-    pub arch: CpuArch,
-}
+#[derive(Debug, Clone, Copy)]
+pub struct MacOsHost;
 
-impl Default for MacOsPlatformStub {
-    fn default() -> Self {
-        Self {
-            arch: CpuArch::Arm64,
-        }
-    }
-}
-
-impl PrivilegeUiHost for MacOsPlatformStub {
+impl PrivilegeUiHost for MacOsHost {
     fn platform(&self) -> PlatformKind {
         PlatformKind::MacOS
     }
 
     fn desktop_target(&self) -> DesktopTarget {
-        match self.arch {
-            CpuArch::Arm64 => DesktopTarget::MacOsArm64,
-            CpuArch::X64 => DesktopTarget::MacOsX64,
-        }
+        DesktopTarget::MacOsArm64
     }
 
     fn service_display_name(&self) -> &'static str {
-        "com.hacrubin.hacbox.core"
+        "HacBox"
     }
 
     fn elevation_mechanism(&self) -> &'static str {
-        "SMAppService / LaunchDaemon (reserved)"
+        "launchd"
     }
 
     fn supports_win_bridge(&self) -> bool {
@@ -76,7 +77,7 @@ impl PrivilegeUiHost for MacOsPlatformStub {
     }
 
     fn supports_tun_service(&self) -> bool {
-        true
+        bundled_component("Library/LaunchServices/hacbox-tun-helper").is_some_and(|p| p.is_file())
     }
 
     fn requires_user_session_sysproxy(&self) -> bool {
@@ -84,7 +85,46 @@ impl PrivilegeUiHost for MacOsPlatformStub {
     }
 }
 
-impl AutostartHost for MacOsPlatformStub {
+fn bundled_component(relative: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    let contents = bin.parent()?;
+    (bin.ends_with("MacOS") && contents.ends_with("Contents")).then(|| contents.join(relative))
+}
+
+#[cfg(target_os = "macos")]
+fn login_item() -> rune_shell::login_item::LoginItemOptions {
+    rune_shell::login_item::LoginItemOptions::new()
+        .macos_agent_plist("com.hacrubin.hacbox.login.plist")
+}
+
+#[cfg(target_os = "macos")]
+impl AutostartHost for MacOsHost {
+    fn is_enabled(&self) -> PlatformResult<bool> {
+        Ok(rune_shell::login_item::status_with(&login_item()).is_enabled())
+    }
+
+    fn set_enabled(&self, enabled: bool) -> PlatformResult<bool> {
+        use rune_shell::login_item::{self, LoginItemStatus};
+
+        // The bundled agent reads startMinimized at launch. Changing that preference
+        // must not re-register an active job or override a denial in System Settings.
+        let options = login_item();
+        let current = login_item::status_with(&options);
+        if current.is_enabled() == enabled {
+            return Ok(enabled);
+        }
+        let status = login_item::set_enabled_with(enabled, &options)
+            .map_err(|e| PlatformError::Other(e.to_string()))?;
+        if status == LoginItemStatus::RequiresApproval {
+            let _ = login_item::open_settings();
+        }
+        Ok(status.is_enabled())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl AutostartHost for MacOsHost {
     fn is_enabled(&self) -> PlatformResult<bool> {
         Ok(false)
     }
@@ -92,46 +132,33 @@ impl AutostartHost for MacOsPlatformStub {
     fn set_enabled(&self, _enabled: bool) -> PlatformResult<bool> {
         Err(PlatformError::Unsupported {
             platform: PlatformKind::MacOS,
-            reason: "macOS login item backend is reserved for future implementation",
+            reason: "SMAppService requires macOS",
         })
     }
 }
 
-impl SystemProxyHost for MacOsPlatformStub {
-    fn state(&self) -> SystemProxyCheckState {
-        SystemProxyCheckState::Off
-    }
-
-    fn recover_stale(&self) {}
-
-    fn clear_sync(&self) {}
-}
-
-impl SystemProxyWatcher for MacOsPlatformStub {
-    fn start(&self, _on_change: Arc<dyn Fn() + Send + Sync>) -> PlatformResult<()> {
-        Ok(())
-    }
-
-    fn stop(&self) {}
-}
-
-impl SessionEndHost for MacOsPlatformStub {
-    fn start(&self, _on_session_end: Arc<dyn Fn() + Send + Sync>) -> PlatformResult<()> {
-        Ok(())
-    }
-
-    fn stop(&self) {}
-}
-
-impl UpdateApplier for MacOsPlatformStub {
+impl UpdateApplier for MacOsHost {
     fn can_auto_apply(&self, _package_path: &Path) -> bool {
-        false
+        #[cfg(target_os = "macos")]
+        {
+            update::supported(_package_path)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     fn apply_update(&self, req: &UpdateApplyRequest) -> PlatformResult<UpdateApplyOutcome> {
+        #[cfg(target_os = "macos")]
+        if self.can_auto_apply(&req.package_path) {
+            return update::apply(req);
+        }
         Ok(UpdateApplyOutcome::ManualInstallRequired {
             package_path: req.package_path.clone(),
-            reason: "macOS in-place update applier is reserved for future implementation".into(),
+            reason:
+                "Quit HacBox and replace HacBox.app in Applications using the downloaded package."
+                    .into(),
         })
     }
 }
@@ -141,50 +168,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn macos_extension_seam_conforms_to_all_platform_traits() {
-        let stub = MacOsPlatformStub::default();
-        assert_eq!(stub.platform(), PlatformKind::MacOS);
-        assert_eq!(stub.desktop_target(), DesktopTarget::MacOsArm64);
-        assert!(!stub.supports_win_bridge());
-        assert!(stub.supports_tun_service());
-        assert!(!stub.is_enabled().unwrap());
-        assert!(matches!(
-            stub.set_enabled(true),
-            Err(PlatformError::Unsupported {
-                platform: PlatformKind::MacOS,
-                ..
-            })
-        ));
-        assert_eq!(stub.state(), SystemProxyCheckState::Off);
-        SessionEndHost::start(&stub, Arc::new(|| {})).unwrap();
-        SessionEndHost::stop(&stub);
-        SystemProxyWatcher::start(&stub, Arc::new(|| {})).unwrap();
-        SystemProxyWatcher::stop(&stub);
+    fn gui_and_cli_use_the_same_bundle_resources_even_in_debug_builds() {
+        for name in ["HacBox", "hacbox-cli"] {
+            let contents = Path::new("/Users/张 三/Applications/HacBox.app/Contents");
+            let paths = resolve_macos_paths(
+                Some(Path::new("/Users/张 三")),
+                contents.join("MacOS").join(name),
+                false,
+            );
+            assert!(paths.is_packaged);
+            assert_eq!(paths.core_binary_path, contents.join("MacOS/hacbox-core"));
+            assert_eq!(paths.ruleset_dir, contents.join("Resources/rulesets"));
+            assert_eq!(
+                paths.data_dir,
+                Path::new("/Users/张 三/Library/Application Support/HacBox")
+            );
+            assert_eq!(paths.updates_dir, paths.data_dir.join("updates"));
+        }
+    }
 
-        let paths = resolve_macos_paths(
-            Some(Path::new("/Users/alice")),
-            PathBuf::from("/Applications/HacBox.app/Contents/MacOS/HacBox"),
-            true,
-        );
-        assert_eq!(
-            paths.data_dir,
-            PathBuf::from("/Users/alice/Library/Application Support/HacBox")
-        );
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_item_round_trip_with_memory_backend() {
+        if std::env::var("RUNE_LOGIN_ITEM").as_deref() != Ok("memory") {
+            return; // Never register or remove an actual login item in tests.
+        }
+        assert!(MacOsHost.set_enabled(true).unwrap());
+        assert!(MacOsHost.is_enabled().unwrap());
+        assert!(!MacOsHost.set_enabled(false).unwrap());
+        assert!(!MacOsHost.is_enabled().unwrap());
+    }
 
+    #[test]
+    fn manual_install_preserves_the_verified_package_path() {
         let req = UpdateApplyRequest {
-            package_path: PathBuf::from("/tmp/HacBox.dmg"),
-            target_version: "0.3.1".into(),
-            updates_dir: paths.updates_dir.clone(),
-            data_dir: paths.data_dir.clone(),
-            executable_path: paths.executable_path.clone(),
-            core_binary_path: paths.core_binary_path.clone(),
-            current_pid: 1,
-            relaunch_args: vec!["--show".into()],
+            current_version: "0.3.0".into(),
+            package_path: "/Users/test/Updates/HacBox.dmg".into(),
+            sha256: String::new(),
+            target_version: "0.3.3".into(),
+            updates_dir: "/Users/test/Updates".into(),
+            data_dir: "/Users/test/Data".into(),
+            executable_path: "/Applications/HacBox.app/Contents/MacOS/HacBox".into(),
+            core_binary_path: "/Applications/HacBox.app/Contents/MacOS/hacbox-core".into(),
+            current_pid: std::process::id(),
+            relaunch_args: vec![],
         };
-        assert!(!stub.can_auto_apply(&req.package_path));
-        assert!(matches!(
-            stub.apply_update(&req).unwrap(),
-            UpdateApplyOutcome::ManualInstallRequired { .. }
+        assert!(matches!(MacOsHost.apply_update(&req).unwrap(),
+            UpdateApplyOutcome::ManualInstallRequired { package_path, .. } if package_path == req.package_path
         ));
+    }
+
+    #[test]
+    fn standalone_release_only_trusts_adjacent_core() {
+        let exe = Path::new("/opt/bin/hacbox-cli");
+        let paths = resolve_macos_paths(None, exe.into(), true);
+        assert_eq!(paths.core_binary_path, Path::new("/opt/bin/hacbox-core"));
+        assert!(!MacOsHost.supports_win_bridge());
+        assert!(!MacOsHost.supports_tun_service());
+        assert_eq!(MacOsHost.desktop_target(), DesktopTarget::MacOsArm64);
+        assert!(!MacOsHost.can_auto_apply(Path::new("HacBox.zip")));
     }
 }

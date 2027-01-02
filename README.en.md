@@ -1,11 +1,11 @@
 <div align="center">
   <h1>HacBox</h1>
-  <p><strong>A modern cross-platform proxy client — Pure-Rust Native Desktop (Windows / Linux) &amp; Android</strong></p>
+  <p><strong>A modern cross-platform proxy client — Rust Native Desktop (Windows / Linux / macOS) &amp; Android</strong></p>
   <p>
     <a href="https://hacrubin.github.io/HacBox/"><img alt="Website" src="https://img.shields.io/badge/Website-HacBox-007AFF?style=flat-square" /></a>
     <a href="https://hacrubin.github.io/HacBox/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-User%20Guide-34C759?style=flat-square" /></a>
     <a href="https://github.com/hacrubin/HacBox/releases"><img alt="Release" src="https://img.shields.io/github/v/release/hacrubin/HacBox?style=flat-square&color=007AFF" /></a>
-    <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20Linux-34C759?style=flat-square" />
+    <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20Linux%20%7C%20macOS-34C759?style=flat-square" />
     <img alt="Core" src="https://img.shields.io/badge/Core-sing--box-5856D6?style=flat-square" />
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-orange?style=flat-square" /></a>
     <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
@@ -31,7 +31,7 @@
   </picture>
 </p>
 
-**HacBox** is a clean, lightweight, cross-platform proxy client powered by **sing-box** — built with a **pure-Rust native desktop shell** (`Rune`, zero Electron or WebView overhead) and a native **Jetpack Compose** Android app to deliver a cohesive, fast, low-memory experience across **Android**, **Windows**, and **Linux**.
+**HacBox** is a clean, lightweight, cross-platform proxy client powered by **sing-box** — built with a **pure-Rust native desktop shell** (`Rune`, zero Electron or WebView overhead) and a native **Jetpack Compose** Android app to deliver a cohesive, fast, low-memory experience across **Android**, **Windows**, **Linux**, and **macOS**.
 
 ---
 
@@ -55,6 +55,7 @@
 - **Multi-Platform Traffic Intake**:
   - **Windows**: System Proxy, **Transparent Per-App Proxy (WinDivert)** without a virtual network adapter (with curated app bundles, flexible process/path matching, 1-click proxy sync for dev CLI tools, and automatic sleep/network recovery), plus **TUN Mode** with per-app filtering.
   - **Linux**: System Proxy, **Transparent Per-App Proxy**, and **TUN Mode**.
+  - **macOS** supports system and local HTTP / SOCKS proxies, process rules and developer tool settings. The [network service](desktop/README.md#macos) enables **TUN Mode** and reduces permission prompts for system proxy changes.
   - **Android**: **VPN (TUN)** with seamless Wi-Fi / cellular switching and adaptive IPv6, **Per-App Proxy** (Bypass / Allowlist lists persisted independently), Local Mixed Proxy, Home Screen Shortcut toggle, and a Quick Settings Tile.
 
 ### Embedded Tailscale, AI Agent Integration (CLI / MCP) & Modular Cloud Sync
@@ -81,17 +82,18 @@ Enable **Policy Group Mode** and bind per-app routing rules to dedicated policy 
 
 1. **Enable Policy Group Mode**
    - **Android**: Go to **Settings → Inbound → Proxy Mode** and choose **Policy Groups**.
-   - **Windows / Linux**: Go to **Settings → System Integration → Proxy Mode** and switch to **Policy**.
+   - **Windows / Linux / macOS**: Go to **Settings → System Integration → Proxy Mode** and switch to **Policy**.
 2. **Create Dedicated Exit Policy Groups**
    - Open **Proxies**, tap **New Policy Group** (for example, `Japan Exit` or `US Exit`), pick candidate nodes or set regional filter rules (`Manual`, `Auto`, or `Fallback`), and choose the exit node.
 3. **Add Per-App Routing Rules**
    - Make sure the dashboard outbound mode is set to **Rule**, then go to **Tools → Routing** and create a new rule:
-     - Tap **Pick Apps / Select Apps** to select the target app(s) (installed apps on Android; installed apps, running processes, or process path regex on Windows / Linux).
+     - Tap **Pick Apps / Select Apps** to select the target app(s) (installed apps on Android; installed apps, running processes, or process path regex on Windows / Linux / macOS).
      - Set **Outbound** to the policy group you just created (e.g., `Japan Exit`).
      - Place the rule above broader fallback rules (rules evaluate top to bottom). You can also batch-bind rules directly inside **Edit Group → Bound Rules**.
 4. **Ensure Traffic Intake Captures the App**
    - **Android**: Use **VPN (TUN)** mode and make sure the app is not bypassed under **Per-App Proxy**.
    - **Windows / Linux**: Enable **Transparent Proxy** (with the app/process selected) or **TUN Mode**.
+   - On **macOS**, enable the system proxy or configure your app to use `127.0.0.1` and the mixed port shown in HacBox. To use TUN or avoid repeated permission prompts, disconnect and approve the network service in Settings. Reauthorize it after upgrading from the TUN-only service.
 
 > **Tip**: Back on the Dashboard, tap the policy group title at the top to switch between groups and inspect each exit's live IP and city landmark. You can also bind separate **Routing Profiles** to individual subscriptions when editing a subscription. See the full [HacBox User Guide](https://hacrubin.github.io/HacBox/docs/) for detailed walkthroughs.
 
@@ -106,6 +108,7 @@ Download the latest packages and APKs from [GitHub Releases](https://github.com/
 | **Android** | `HacBox-v*-arm64-v8a.apk` | Android 8.0+ (API 26+) |
 | **Windows** | `HacBox-v*-win-x64.msi` / `.zip` | Windows 10 / 11 (x64), MSI installer & portable ZIP with in-app updates |
 | **Linux** | `HacBox-v*-linux-x64.AppImage` / `.deb` / `.tar.gz` | Linux x64 distributions |
+| **macOS (preview)** | [Build from source](desktop/README.md#macos) | macOS 13 or later on Apple Silicon (ARM64). Builds a ZIP and a DMG. |
 
 ---
 

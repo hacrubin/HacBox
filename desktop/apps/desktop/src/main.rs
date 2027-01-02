@@ -1,5 +1,4 @@
-//! HacBox Desktop — Pure-Rust / `anomalyco/rune` application shell for Windows & Linux
-//! (with clean `hacbox-platform` extension seam for future macOS support).
+//! HacBox Desktop — native Rune application shell for Windows, Linux, and macOS.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -91,10 +90,7 @@ fn view_sidebar(
     mode: SidebarMode,
 ) -> El {
     let is_running = state.is_running();
-    let is_busy = matches!(
-        state.status.state,
-        CoreState::Starting | CoreState::Stopping
-    );
+    let is_busy = state.connection_busy();
     let headline: String = if is_running {
         if state
             .settings
@@ -223,17 +219,7 @@ fn view_sidebar(
         &spec,
         |st: &mut HacAppState, item: PrimaryNavItem| st.navigate_primary(item),
         move |st: &mut HacAppState| st.cycle_sidebar_mode_effective(eff_folded),
-        |st: &mut HacAppState| {
-            if matches!(st.status.state, CoreState::Starting | CoreState::Stopping) {
-                return;
-            }
-            st.status.state = if st.is_running() {
-                CoreState::Stopping
-            } else {
-                CoreState::Starting
-            };
-            st.dispatch(AppCommand::ToggleConnect);
-        },
+        HacAppState::toggle_connection,
     )
 }
 
@@ -841,6 +827,8 @@ fn view_titlebar(
         .sidebar_hidden(eff_mode.is_hidden())
         .show_back(show_back)
         .show_window_controls(!cfg!(target_os = "macos"))
+        .leading_inset((cx.chrome_insets().leading - eff_mode.width()).max(0.0))
+        .trailing_inset(cx.chrome_insets().trailing)
         .maximized(cx.is_maximized())
         .gutter_x(responsive_gutter(stage_w));
     if let Some(sub) = subtitle_owned.as_deref() {
@@ -1039,7 +1027,36 @@ fn on_app_active_trim(_st: &mut HacAppState, _tx: &mut Tx) -> bool {
     false
 }
 
+// The signed macOS LaunchAgent has fixed arguments. Only its --login launch
+// reads the preference, after resolving custom data directories and before App::new.
+fn apply_login_preference(launch: &mut LaunchOptions, data_dir: &std::path::Path) {
+    if !launch.login || launch.force_show || launch.start_minimized {
+        return;
+    }
+    #[derive(serde::Deserialize)]
+    struct LoginSettings {
+        #[serde(rename = "startMinimized")]
+        minimized: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Bootstrap {
+        settings: LoginSettings,
+    }
+    if let Ok(raw) = std::fs::read(data_dir.join("hacbox-state.json"))
+        && let Ok(state) = serde_json::from_slice::<Bootstrap>(&raw)
+    {
+        launch.start_minimized = state.settings.minimized;
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--macos-tun-service" || arg == "--macos-transparent")
+    {
+        std::process::exit(2);
+    }
     // OpenCode Windows handoff hygiene: shed PCA compat layers and leave install folder before
     // spawning any child processes or relaunches.
     #[cfg(windows)]
@@ -1053,7 +1070,7 @@ fn main() {
     memory_reclaim::init_startup();
     rune::task::on_idle(memory_reclaim::on_worker_idle);
 
-    let launch = LaunchOptions::from_env();
+    let mut launch = LaunchOptions::from_env();
 
     // Enforce single instance for normal launches; skip when `--data-dir` isolates a test run.
     if !launch.is_isolated_test_run() && !rune::single_instance(SINGLE_INSTANCE_ID) {
@@ -1061,6 +1078,7 @@ fn main() {
     }
 
     let services = resolve_runtime_services(&launch);
+    apply_login_preference(&mut launch, &services.paths.data_dir);
     // Resolve launch renderer (RUNE_CPU_FIRST > --renderer > 1-byte `renderer-boot` + crash-safe
     // `renderer-gpu-probe`) BEFORE GPU prewarm and `App::new`.
     renderer::init(&services.paths.data_dir, launch.renderer_override, true);
@@ -1069,7 +1087,7 @@ fn main() {
     // frame 1 (no-op on Windows and macOS; Windows keeps frame 1 strictly GPU-free for fast start).
     rune::text::prewarm_system_fonts();
 
-    // macOS seam: overlap Metal device/metallib prewarm with startup unless CPU-only mode.
+    // Overlap Metal device/metallib prewarm with startup unless CPU-only mode.
     #[cfg(target_os = "macos")]
     if renderer::effective_launch_renderer() != renderer::RendererMode::Cpu {
         rune::prewarm_gpu();
@@ -1091,6 +1109,8 @@ fn main() {
     // Register native OS app identity and brand icon (Windows taskbar/titlebar/Alt+Tab + Linux
     // Wayland/X11 window icon) before `App::run` so OS surfaces never fall back to a default icon.
     rune::set_app_id(SINGLE_INSTANCE_ID);
+    // macOS uses CFBundleIconFile. Decoding an NSImage here would precede AppKit startup.
+    #[cfg(not(target_os = "macos"))]
     if let Err(err) = rune::set_app_icon(include_bytes!("../../../build/icon.png").to_vec()) {
         eprintln!("[hacbox-desktop] set_app_icon warning: {err}");
         #[cfg(target_os = "windows")]
@@ -1117,7 +1137,7 @@ fn main() {
         .virtual_row_cold_budget(4 << 20, 2048)
         .titlebar(
             Titlebar::new(PRISM_TITLEBAR_HEIGHT)
-                .controls(false)
+                .controls(cfg!(target_os = "macos"))
                 .own_frame(true),
         )
         .keep_running()
@@ -1164,6 +1184,8 @@ fn main() {
             false
         })
         .on_quit(|st: &mut HacAppState, _| {
+            #[cfg(target_os = "macos")]
+            on_fast_exit_last();
             // Note: on Windows `on_quit` can run during WM_QUERYENDSESSION where another app
             // might still abort shutdown; destructive WinINet clear is handled by
             // `Win32SessionEndWatcher` on confirmed `WM_ENDSESSION` (`wParam != 0`) or explicit
@@ -1199,9 +1221,22 @@ fn main() {
         }
     });
 
-    handle.set_color_scheme(map_color_scheme("SYSTEM"));
-    let ctrl = RuntimeController::start(handle, bus, cmd_rx, services, launch, live_stats);
-    let _ = RUNTIME_CTRL.set(Arc::clone(&ctrl));
+    // The tray needs an initialized AppKit connection to the window server. Rune drains
+    // queued updates on the main thread after launch, including for a windowless login.
+    #[cfg(target_os = "macos")]
+    let ui = handle.clone();
+    let start_runtime = move || {
+        handle.set_color_scheme(map_color_scheme("SYSTEM"));
+        let ctrl = RuntimeController::start(handle, bus, cmd_rx, services, launch, live_stats);
+        let _ = RUNTIME_CTRL.set(ctrl);
+    };
+    #[cfg(target_os = "macos")]
+    ui.update_if(move |_, _| {
+        start_runtime();
+        false
+    });
+    #[cfg(not(target_os = "macos"))]
+    start_runtime();
 
     app.run();
 
@@ -1213,9 +1248,513 @@ fn main() {
 mod tests {
     use super::*;
     use crate::app_state::TrafficTick;
+    use crate::commands::ProxyMode;
     use crate::tray::{TraySnapshot, build_tray_menu};
     use hacbox_core_client::{CoreStatus, StateSnapshot};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn login_respects_start_minimized_and_explicit_show() {
+        let dir = std::env::temp_dir().join(format!("hacbox-login-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("hacbox-state.json");
+        std::fs::write(&path, r#"{"settings":{"startMinimized":true}}"#).unwrap();
+        for (args, relaunch, expected) in [
+            (vec!["--login"], false, true),
+            (vec!["--login", "--show"], false, false),
+            (vec!["--login"], true, false),
+            (vec![], false, false),
+        ] {
+            let mut opts = LaunchOptions::parse_args_with_relaunch(args, relaunch);
+            apply_login_preference(&mut opts, &dir);
+            assert_eq!(opts.start_minimized, expected);
+        }
+        std::fs::write(&path, "{").unwrap();
+        let mut login = LaunchOptions::parse_args_with_relaunch(["--login"], false);
+        apply_login_preference(&mut login, &dir);
+        assert!(!login.start_minimized);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn macos_narrow_dashboards_keep_proxy_controls_separate() {
+        use crate::app_state::DashboardStyle;
+        for (style, width, above, below) in [
+            (
+                DashboardStyle::Classic,
+                950.0,
+                "dash-outbound-mode-seg",
+                "dash-classic-intake-strip",
+            ),
+            (
+                DashboardStyle::Compact,
+                770.0,
+                "dash-compact-duration",
+                "dash-compact-mode-seg",
+            ),
+        ] {
+            let mut state = build_qa_showcase_state();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.dashboard_style = style;
+            state.settings.language = "EN".into();
+            state.navigate(NavPage::Dashboard);
+            let mut rt = Runtime::new(state, view_shell, (width, 1040.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            let rect = |key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .rect
+            };
+            let top = rect(above);
+            let bottom = rect(below);
+            assert!(
+                top[1] + top[3] <= bottom[1],
+                "{above} {top:?} overlaps {below} {bottom:?}"
+            );
+            assert!(rt.find("dash-local-proxy").is_some());
+        }
+    }
+
+    #[test]
+    fn macos_proxy_controls_fit_each_dashboard() {
+        use crate::app_state::DashboardStyle;
+        for style in DashboardStyle::ALL {
+            for width in [770.0, 950.0, 1280.0] {
+                let mut state = build_qa_showcase_state();
+                state.platform = hacbox_platform::PlatformKind::MacOS;
+                state.dashboard_style = style;
+                state.settings.language = "EN".into();
+                state.privilege.platform = "darwin".into();
+                state.privilege.tun_supported = true;
+                state.privilege.win_bridge_supported = Some(true);
+                state.navigate(NavPage::Dashboard);
+                let mut rt = Runtime::new(state, view_shell, (width, 2048.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                let elements = rt.elements();
+                let controls = [
+                    "dash-toggle-sysproxy-row",
+                    "dash-local-proxy",
+                    "dash-toggle-tun-row",
+                ]
+                .map(|key| {
+                    elements
+                        .iter()
+                        .find(|el| el.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("missing {key} in {style:?}"))
+                        .rect
+                });
+                for (i, &[x, y, w, h]) in controls.iter().enumerate() {
+                    assert!(
+                        x >= 0.0 && w > 0.0 && h > 0.0 && x + w <= width + 1.0,
+                        "offscreen in {style:?} at {width} {controls:?}"
+                    );
+                    for &[left, top, other_w, other_h] in &controls[..i] {
+                        assert!(
+                            x + w <= left
+                                || left + other_w <= x
+                                || y + h <= top
+                                || top + other_h <= y,
+                            "overlap in {style:?} at {width} {controls:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn macos_onboarding_respects_tun_permission_and_keeps_local_mode() {
+        use crate::commands::MacNetworkAction;
+        for approved in [false, true] {
+            for (idx, sys, tunnel) in [(0, true, false), (1, false, true), (2, false, false)] {
+                let (tx, rx) = mpsc::channel();
+                let mut state = HacAppState::default();
+                state.platform = hacbox_platform::PlatformKind::MacOS;
+                state.bus = CommandBus::new(tx);
+                state.privilege.platform = "darwin".into();
+                state.privilege.tun_supported = true;
+                state.privilege.tun_ready = approved;
+                state.settings.system_proxy_enabled = false;
+                state.open_onboarding();
+                let mut rt = Runtime::new(state, view_shell, (1180.0, 760.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                click_key(&mut rt, "onboarding-next");
+                click_key(&mut rt, &format!("onboarding-preset-{idx}"));
+                click_key(&mut rt, "onboarding-finish");
+                let saved = &rt.state.settings;
+                let modes = (
+                    saved.system_proxy_enabled,
+                    saved.tun_enabled,
+                    saved.win_bridge_enabled,
+                );
+                let commands = drain_commands(&rx);
+                if tunnel && !approved {
+                    assert_eq!(modes, (false, false, false));
+                    assert!(commands.iter().any(|cmd| matches!(
+                        cmd,
+                        AppCommand::ManageMacNetwork {
+                            action: MacNetworkAction::ApplyPreset
+                        }
+                    )));
+                    assert!(
+                        !commands
+                            .iter()
+                            .any(|cmd| matches!(cmd, AppCommand::SaveSettings { .. }))
+                    );
+                } else {
+                    assert_eq!(
+                        modes,
+                        (sys, tunnel, false),
+                        "preset {idx}, approval {approved}"
+                    );
+                    assert!(
+                        commands
+                            .iter()
+                            .any(|cmd| matches!(cmd, AppCommand::SaveSettings { .. }))
+                    );
+                    assert!(
+                        !commands
+                            .iter()
+                            .any(|cmd| matches!(cmd, AppCommand::ManageMacNetwork { .. }))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_and_sidebar_toggle_the_same_connection_once() {
+        use crate::app_state::DashboardStyle;
+        for style in DashboardStyle::ALL {
+            let (tx, rx) = mpsc::channel();
+            let mut state = HacAppState::default();
+            state.bus = CommandBus::new(tx);
+            state.dashboard_style = style;
+            state.status.state = CoreState::Running;
+            state.settings.tun_enabled = true;
+            let mut rt = Runtime::new(state, view_shell, (1280.0, 1150.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            let button = format!("dash-{}-connect", style.as_code());
+            click_key(&mut rt, &button);
+            assert_eq!(rt.state.status.state, CoreState::Stopping);
+            click_key(&mut rt, "sidebar-quick-toggle");
+            assert_eq!(rt.state.status.state, CoreState::Stopping);
+            assert!(rt.state.settings.tun_enabled);
+            rt.update(|st, _| st.status.state = CoreState::Stopped);
+            rt.frame(0.0);
+            click_key(&mut rt, "sidebar-quick-toggle");
+            assert_eq!(rt.state.status.state, CoreState::Starting);
+            click_key(&mut rt, &button);
+            assert_eq!(rt.state.status.state, CoreState::Starting);
+            assert_eq!(
+                rx.try_iter()
+                    .filter(|cmd| matches!(cmd, AppCommand::ToggleConnect))
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_modes_share_connection_lifecycle_on_windows_and_macos() {
+        use hacbox_platform::PlatformKind;
+        for platform in [PlatformKind::Windows, PlatformKind::MacOS] {
+            for (mode, key) in [
+                (ProxyMode::System, "dash-toggle-sysproxy"),
+                (ProxyMode::Tun, "dash-toggle-tun"),
+                (ProxyMode::Transparent, "dash-toggle-winbridge"),
+            ] {
+                let (tx, rx) = mpsc::channel();
+                if platform == PlatformKind::MacOS && mode == ProxyMode::Transparent {
+                    continue;
+                }
+                let mut state = HacAppState::default();
+                state.platform = platform;
+                state.bus = CommandBus::new(tx);
+                state.privilege.platform = if platform == PlatformKind::MacOS {
+                    "darwin"
+                } else {
+                    "windows"
+                }
+                .into();
+                state.privilege.win_bridge_supported = Some(true);
+                state.privilege.win_bridge_available = true;
+                state.privilege.tun_supported = true;
+                state.privilege.tun_ready = true;
+                state.status.state = CoreState::Stopped;
+                state.settings.system_proxy_enabled = false;
+                state.settings.tun_enabled = false;
+                state.settings.win_bridge_enabled = false;
+                let mut rt =
+                    Runtime::new(state, view_shell, (1280.0, 1440.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                click_key(&mut rt, key);
+                assert_eq!(rt.state.status.state, CoreState::Starting);
+                assert!(
+                    rx.try_iter()
+                        .any(|cmd| matches!(cmd, AppCommand::SetProxyMode {
+                    mode: m, enabled: true, auto_connect: true, disconnect_if_last: false,
+                } if m == mode))
+                );
+
+                rt.update(|st, _| st.status.state = CoreState::Running);
+                rt.frame(0.0);
+                click_key(&mut rt, key);
+                assert_eq!(
+                    rt.state.status.state,
+                    CoreState::Stopping,
+                    "{platform:?} {mode:?}"
+                );
+                assert!(!ProxyMode::any_enabled(&rt.state.settings));
+                assert!(
+                    rx.try_iter()
+                        .any(|cmd| matches!(cmd, AppCommand::SetProxyMode {
+                    mode: m, enabled: false, auto_connect: false, disconnect_if_last: true,
+                } if m == mode))
+                );
+
+                rt.update(move |st, _| {
+                    st.status.state = CoreState::Running;
+                    st.settings.system_proxy_enabled = true;
+                    st.settings.tun_enabled = mode != ProxyMode::Transparent;
+                    st.settings.win_bridge_enabled = mode == ProxyMode::Transparent;
+                });
+                rt.frame(0.0);
+                click_key(&mut rt, key);
+                assert_eq!(rt.state.status.state, CoreState::Running);
+                assert!(!mode.enabled(&rt.state.settings));
+                assert!(ProxyMode::any_enabled(&rt.state.settings));
+            }
+        }
+    }
+
+    #[test]
+    fn macos_can_disable_a_disconnected_mode_after_revocation() {
+        for (bridge, stale) in [(false, false), (true, false), (true, true)] {
+            let (tx, rx) = mpsc::channel();
+            let mut state = HacAppState::default();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.bus = CommandBus::new(tx);
+            state.privilege.platform = "darwin".into();
+            state.privilege.win_bridge_supported = Some(stale);
+            state.privilege.win_bridge_available = stale;
+            state.status.state = CoreState::Stopped;
+            state.settings.tun_enabled = !bridge;
+            state.settings.win_bridge_enabled = bridge;
+            assert!(!state.bridge_supported());
+            let mut rt = Runtime::new(state, view_shell, (1180.0, 1040.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            click_key(
+                &mut rt,
+                if bridge {
+                    "dash-toggle-winbridge"
+                } else {
+                    "dash-toggle-tun"
+                },
+            );
+            assert!(!rt.state.settings.tun_enabled && !rt.state.settings.win_bridge_enabled);
+            assert_eq!(rt.state.status.state, CoreState::Stopped);
+            assert!(rt.find("dash-toggle-winbridge").is_none());
+            assert!(rt.find("modal-priv-install").is_none());
+            assert!(rx.try_iter().any(|cmd| match cmd {
+                AppCommand::SetProxyMode {
+                    mode: ProxyMode::Transparent,
+                    enabled: false,
+                    ..
+                } => bridge,
+                AppCommand::SetProxyMode {
+                    mode: ProxyMode::Tun,
+                    enabled: false,
+                    ..
+                } => !bridge,
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
+    fn macos_isolated_dashboard_and_onboarding_only_offer_local_proxy() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = HacAppState::default();
+        state.platform = hacbox_platform::PlatformKind::MacOS;
+        state.launch = LaunchOptions::parse_args(["--data-dir", "/tmp/test-profile"]);
+        state.bus = CommandBus::new(tx);
+        state.status.state = CoreState::Stopped;
+        state.settings.system_proxy_enabled = false;
+        let mut rt = Runtime::new(state, view_shell, (1280.0, 1600.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("dash-toggle-sysproxy-badge").is_some());
+        click_key(&mut rt, "dash-toggle-sysproxy");
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert_eq!(rt.state.status.state, CoreState::Stopped);
+        assert!(!rx.try_iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::SetProxyMode {
+                mode: ProxyMode::System,
+                ..
+            }
+        )));
+        rt.update(|st, _| st.open_onboarding());
+        rt.frame(0.0);
+        click_key(&mut rt, "onboarding-next");
+        assert!(rt.find("onboarding-preset-0").is_some());
+        assert!(rt.find("onboarding-preset-1").is_none());
+        click_key(&mut rt, "onboarding-finish");
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert!(rx.try_iter().any(|cmd| matches!(cmd,
+            AppCommand::SaveSettings { settings, .. } if !settings.system_proxy_enabled
+        )));
+    }
+
+    #[test]
+    fn macos_exposes_only_supported_proxy_controls() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = HacAppState::default();
+        state.bus = CommandBus::new(tx);
+        state.platform = hacbox_platform::PlatformKind::MacOS;
+        state.privilege.win_bridge_supported = Some(true);
+        state.privilege.tun_ready = true;
+        let mut rt = Runtime::new(state, view_shell, (1280.0, 2048.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("dash-toggle-sysproxy-label").is_some());
+        assert!(rt.find("dash-toggle-tun-label").is_none());
+        assert!(rt.find("dash-toggle-winbridge-label").is_none());
+        click_key(&mut rt, "dash-local-proxy");
+        assert!(rt.find("modal-local-proxy-copy-http").is_some());
+        assert!(rt.find("modal-local-proxy-copy-socks").is_some());
+        rt.update(|st, _| {
+            st.close_modal();
+            st.status.state = CoreState::Running;
+            st.settings.system_proxy_enabled = true;
+        });
+        rt.frame(0.0);
+        click_key(&mut rt, "dash-toggle-sysproxy");
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert_eq!(rt.state.status.state, CoreState::Stopping);
+        assert!(rx.try_iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::SetProxyMode {
+                mode: ProxyMode::System,
+                enabled: false,
+                disconnect_if_last: true,
+                ..
+            }
+        )));
+        rt.update(|st, _| st.open_standalone_settings());
+        rt.frame(0.0);
+        assert!(rt.find("settings-macos-proxy-row").is_some());
+        assert!(rt.find("priv-install-btn").is_none());
+        assert!(rt.find("settings-tun-stack-row").is_none());
+        assert!(rt.find("settings-tun-mtu-row").is_none());
+        rt.update(|st, _| st.open_onboarding());
+        rt.frame(0.0);
+        click_key(&mut rt, "onboarding-next");
+        assert!(rt.find("onboarding-preset-2").is_none());
+        click_key(&mut rt, "onboarding-preset-1");
+        click_key(&mut rt, "onboarding-finish");
+        assert!(!rt.state.settings.system_proxy_enabled);
+        assert!(!rt.state.settings.tun_enabled);
+        assert!(!rt.state.settings.win_bridge_enabled);
+        rt.update(|st, _| st.open_onboarding());
+        rt.frame(0.0);
+        click_key(&mut rt, "onboarding-next");
+        click_key(&mut rt, "onboarding-finish");
+        assert!(rt.state.settings.system_proxy_enabled);
+        assert!(!rt.state.settings.tun_enabled);
+        assert!(!rt.state.settings.win_bridge_enabled);
+    }
+
+    #[test]
+    fn macos_service_reapproval_requires_idle_modes_but_allows_saved_presets() {
+        for (tun, system) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (tx, rx) = mpsc::channel();
+            let mut state = HacAppState::default();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.bus = CommandBus::new(tx);
+            state.privilege.platform = "darwin".into();
+            state.privilege.tun_supported = true;
+            state.privilege.service_installed = true;
+            state.settings.system_proxy_enabled = true;
+            state.settings.tun_enabled = true;
+            state.status.tun_active = tun;
+            state.status.system_proxy_active = system;
+            state.open_standalone_settings();
+            let mut rt = Runtime::new(state, view_shell, (1280.0, 2200.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            for key in ["mac-tun-install", "mac-tun-remove"] {
+                click_key(&mut rt, key);
+                assert_eq!(
+                    rx.try_iter()
+                        .any(|cmd| matches!(cmd, AppCommand::ManageMacNetwork { .. })),
+                    !tun && !system
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn macos_network_controls_ignore_stale_extension_capabilities() {
+        use crate::commands::MacNetworkAction;
+        for (tun, bridge) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (tx, rx) = mpsc::channel();
+            let mut state = HacAppState::default();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.bus = CommandBus::new(tx);
+            state.privilege.platform = "darwin".into();
+            state.privilege.win_bridge_supported = Some(bridge);
+            state.privilege.tun_supported = tun;
+            state.app_bundles.push(hacbox_core_client::AppBundleInfo {
+                id: "git".into(),
+                name: "Git".into(),
+                supports_sync: true,
+                ..Default::default()
+            });
+            let mut rt = Runtime::new(state, view_shell, (1280.0, 2800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            assert!(rt.find("dash-local-proxy").is_some());
+            assert_eq!(rt.find("dash-toggle-tun-label").is_some(), tun);
+            assert!(rt.find("dash-toggle-winbridge-label").is_none());
+            if tun {
+                click_key(&mut rt, "dash-toggle-tun");
+                assert!(rt.find("modal-priv-install").is_some());
+                click_key(&mut rt, "modal-priv-install");
+                assert!(rx.try_iter().any(|cmd| matches!(
+                    cmd,
+                    AppCommand::ManageMacNetwork {
+                        action: MacNetworkAction::Enable
+                    }
+                )));
+                assert!(!rt.state.settings.tun_enabled && !rt.state.settings.win_bridge_enabled);
+            }
+            rt.update(|st, _| st.open_standalone_settings());
+            rt.frame(0.0);
+            assert!(rt.find("mac-tool-git").is_some());
+            assert_eq!(rt.find("mac-tun-install").is_some(), tun);
+            assert!(rt.find("mac-extension-install").is_none());
+            assert!(rt.find("mac-extension-remove").is_none());
+            assert_eq!(rt.find("settings-tun-stack-row").is_some(), tun);
+            rt.update(move |st, _| {
+                st.privilege.service_installed = tun;
+                st.privilege.win_bridge_installed = bridge;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("mac-extension-remove").is_none());
+            assert!(rt.find("mac-extension-install").is_none());
+            assert_eq!(rt.find("mac-tun-remove").is_some(), tun);
+            assert_eq!(rt.find("mac-tun-install").is_some(), tun);
+            rt.update(move |st, _| {
+                st.privilege.tun_ready = tun;
+                st.privilege.win_bridge_available = bridge;
+            });
+            rt.frame(0.0);
+            assert_eq!(rt.find("mac-tun-remove").is_some(), tun);
+            assert!(rt.find("mac-extension-install").is_none());
+            assert!(rt.find("mac-tun-install").is_none());
+        }
+    }
 
     #[test]
     fn launch_options_parses_flags_and_data_dir() {
@@ -3301,6 +3840,56 @@ mod tests {
     }
 
     #[test]
+    fn macos_network_settings_and_approval_render_without_a_signed_host() {
+        use crate::app_state::{DashboardStyle, OnboardingPreset};
+
+        // Render the signed-package UI with test data, without registering
+        // a service or requesting system permission on the runner.
+        let dump = std::env::var_os("HACBOX_DUMP_SHOTS_DIR").map(std::path::PathBuf::from);
+        for (screen, language, size) in [
+            ("network", "ZH_CN", (1180.0, 760.0)),
+            ("network-settings", "ZH_CN", (1180.0, 1350.0)),
+            ("network-repair", "ZH_CN", (1024.0, 1350.0)),
+            ("network-preset", "ZH_CN", (1024.0, 720.0)),
+            ("network-authorize", "EN", (960.0, 700.0)),
+            ("network-guide", "ZH_TW", (1024.0, 760.0)),
+        ] {
+            let mut state = build_qa_showcase_state();
+            state.platform = hacbox_platform::PlatformKind::MacOS;
+            state.settings.language = language.into();
+            state.data_dir = "/Users/demo/Library/Application Support/HacBox".into();
+            state.settings.win_bridge_enabled = false;
+            state.dashboard_style = DashboardStyle::Landmark;
+            state.privilege = hacbox_core_client::PrivilegeStatus {
+                platform: "darwin".into(),
+                tun_supported: true,
+                win_bridge_supported: Some(true),
+                ..Default::default()
+            };
+            state.navigate(NavPage::Dashboard);
+            match screen {
+                "network-settings" => state.open_standalone_settings(),
+                "network-repair" => {
+                    state.privilege.service_installed = true;
+                    state.status.tun_active = false;
+                    state.status.system_proxy_active = false;
+                    state.open_standalone_settings();
+                }
+                "network-preset" => {
+                    state.open_onboarding();
+                    state.modal_edits.onboarding_step = 1;
+                    state.modal_edits.onboarding_preset = OnboardingPreset::SysAndBridge;
+                }
+                "network-authorize" => state.open_privilege_prompt(true),
+                "network-guide" => state.open_mode_guide(),
+                _ => (),
+            }
+            let dest = dump.as_ref().map(|d| d.join(format!("macos-{screen}.png")));
+            capture_shell_png(state, screen == "network-authorize", size, dest.as_deref());
+        }
+    }
+
+    #[test]
     fn headless_prism_cpu_png_screenshot_gate() {
         use crate::app_state::DashboardStyle;
 
@@ -4596,6 +5185,8 @@ mod tests {
         );
         st.settings.mixed_port = 2080;
         st.settings.allow_lan = false;
+        // Exercise both privileged intake modes independently of the test host.
+        st.platform = hacbox_platform::PlatformKind::Windows;
         st.privilege.win_bridge_supported = Some(true);
         st.privilege.win_bridge_available = true;
         st.profiles = (1..=18)

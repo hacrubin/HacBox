@@ -14,6 +14,8 @@ Desktop integrations must name `agentControl` or the relevant field (`agentContr
 
 ## Start with the CLI
 
+On macOS, use `/Applications/HacBox.app/Contents/MacOS/hacbox-cli status --json` after enabling local access. For MCP, set the command to that executable and the arguments to `["mcp"]`. The default profile is `~/Library/Application Support/HacBox`.
+
 Use the packaged `hacbox-cli.exe` next to `HacBox.exe` on Windows, or `hacbox-cli` on Linux. The Debian package adds the command to PATH. For portable bundles use the executable path or add its directory to PATH. For AppImage, run `./HacBox.AppImage --cli status --json` using the downloaded file name. In an MCP configuration use the AppImage as the command with `["--cli","mcp"]` as arguments.
 
 ```sh

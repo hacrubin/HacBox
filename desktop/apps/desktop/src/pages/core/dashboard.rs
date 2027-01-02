@@ -15,25 +15,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hacbox_core_client::{
     CoreState, EgressIpInfo, SystemProxyCheck, WinBridgeState, resolve_win_bridge_runtime_state,
 };
-#[cfg(test)]
 use hacbox_platform::PlatformKind;
 use hacbox_ui::{
     AlertTone, HacGlyph, HacTheme, Placement, PrismButtonSize, PrismButtonVariant, PrismMenuItem,
-    ProxyHealthBadge, ResolvedLocale, SegmentOption, StatusTone, ThroughputChartSpec, UiStrings,
-    country_flag_svg, flag_text_inline, format_bytes, format_duration_ms, format_latency_ms,
-    format_speed, hac_icon, hairline_divider, hairline_divider_inset, hero_connect_orb,
-    hero_power_capsule, infer_country_code_from_node_name, inline_alert_banner, latency_colors,
-    mask_ip, panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_popover_menu,
-    prism_ring_spinner_paced, prism_segmented_control, prism_switch, protocol_color_badge,
-    protocol_short_tag, protocol_tag, pulsing_status_dot, section_header_icon,
-    strip_matching_leading_flag, throughput_line_chart_static, tiny_tag_pill,
+    PrismSettingRowSpec, ProxyHealthBadge, ResolvedLocale, SegmentOption, StatusTone,
+    ThroughputChartSpec, UiStrings, country_flag_svg, flag_text_inline, format_bytes,
+    format_duration_ms, format_latency_ms, format_speed, hac_icon, hairline_divider,
+    hairline_divider_inset, hero_connect_orb, hero_power_capsule,
+    infer_country_code_from_node_name, inline_alert_banner, latency_colors, mask_ip,
+    panoramic_landmark_art, prism_grouped_card, prism_pill_button, prism_popover_menu,
+    prism_ring_spinner_paced, prism_segmented_control, prism_setting_row, prism_switch,
+    protocol_color_badge, protocol_short_tag, protocol_tag, pulsing_status_dot,
+    section_header_icon, strip_matching_leading_flag, throughput_line_chart_static, tiny_tag_pill,
 };
 use rune::{Color, Cursor, Cx, El, Tx, col, el, row, text};
 
 use super::micro_icon_button;
 use super::policy_groups::display_group_name;
 use crate::app_state::{DashboardStyle, HacAppState, NavPage};
-use crate::commands::AppCommand;
+use crate::commands::{AppCommand, ProxyMode};
 
 fn status_dot_and_label(
     state: &HacAppState,
@@ -186,8 +186,10 @@ pub(crate) fn intake_summary_label(state: &HacAppState, s: &'static UiStrings) -
 fn effective_mixed_port(state: &HacAppState) -> u16 {
     if state.status.mixed_port > 0 {
         state.status.mixed_port
+    } else if state.settings.mixed_port > 0 {
+        state.settings.mixed_port
     } else {
-        state.settings.mixed_port.max(7890)
+        2080
     }
 }
 
@@ -219,25 +221,6 @@ fn is_direct_mode(state: &HacAppState) -> bool {
         .outbound_mode
         .trim()
         .eq_ignore_ascii_case("DIRECT")
-}
-
-fn is_transitioning(state: &HacAppState) -> bool {
-    matches!(
-        state.status.state,
-        CoreState::Starting | CoreState::Stopping
-    )
-}
-
-fn trigger_toggle_connect(st: &mut HacAppState) {
-    if is_transitioning(st) {
-        return;
-    }
-    st.status.state = if st.is_running() {
-        CoreState::Stopping
-    } else {
-        CoreState::Starting
-    };
-    st.dispatch(AppCommand::ToggleConnect);
 }
 
 /// Only surfaces genuine error / degraded states in borderless Prism notice cards
@@ -397,7 +380,7 @@ fn landmark_connect_pill(
 ) -> El {
     let t = &theme.tokens;
     let running = state.is_running();
-    let busy = is_transitioning(state);
+    let busy = state.connection_busy();
     let label = match state.status.state {
         CoreState::Running => s.dashboard_action_disconnect,
         CoreState::Starting => s.status_connecting,
@@ -462,7 +445,7 @@ fn landmark_connect_pill(
         } else {
             interactive.hover_brightness(0.92)
         };
-        interactive.on_press(trigger_toggle_connect)
+        interactive.on_press(HacAppState::toggle_connection)
     }
 }
 
@@ -1346,6 +1329,44 @@ fn intake_control_row<M1, M2>(
     container
 }
 
+fn toggle_dashboard_mode(st: &mut HacAppState, mode: ProxyMode) {
+    if st.connection_busy() {
+        return;
+    }
+    let running = st.status.state == CoreState::Running;
+    let needs_auth = match mode {
+        ProxyMode::System => false,
+        ProxyMode::Tun => !st.privilege.tun_ready,
+        ProxyMode::Transparent => st.win_bridge_needs_auth(),
+    };
+    // A Mac can inherit a transparent preset but cannot start the extension.
+    // Keep the off switch usable while stopped, even with stale capability data.
+    let revoked =
+        st.platform == PlatformKind::MacOS && (needs_auth || mode == ProxyMode::Transparent);
+    let enabled = !(mode.enabled(&st.settings) && (running || revoked));
+    if enabled && needs_auth {
+        st.open_privilege_prompt(mode == ProxyMode::Transparent);
+        return;
+    }
+    mode.set(&mut st.settings, enabled);
+    if mode == ProxyMode::System {
+        st.sys_proxy_status = SystemProxyCheck::Off;
+    }
+    let auto_connect = enabled && !running;
+    let disconnect_if_last = !enabled && running;
+    if auto_connect {
+        st.status.state = CoreState::Starting;
+    } else if disconnect_if_last && !ProxyMode::any_enabled(&st.settings) {
+        st.status.state = CoreState::Stopping;
+    }
+    st.dispatch(AppCommand::SetProxyMode {
+        mode,
+        enabled,
+        auto_connect,
+        disconnect_if_last,
+    });
+}
+
 /// Exact Electron intake order:
 /// 1. System Proxy (`系统代理`)
 /// 2. WinBridge (`透明代理 [代理 N] >`, native backend)
@@ -1369,10 +1390,13 @@ fn build_intake_rows_styled(
     //   optimistically enters `Starting` and auto-connects the core in one clean glide.
     // - While running or transitioning (`!is_stopped`): switches stay crisp (never grayed-out
     //   by `disabled = is_busy`) and mirror live/target intake state without bouncing during
-    //   hot-reloads; turning OFF the last active intake switch cleanly disconnects the core.
+    //   hot-reloads. The last running mode also controls the connection.
+    let isolated = state.launch.isolates_macos_proxy(state.platform);
     let sys_armed = is_stopped && state.settings.system_proxy_enabled;
-    let sys_checked = !is_stopped && state.settings.system_proxy_enabled;
-    let sys_badge = if is_running && state.settings.system_proxy_enabled {
+    let sys_checked = !isolated && !is_stopped && state.settings.system_proxy_enabled;
+    let sys_badge = if isolated {
+        Some((s.macos_isolated_tag.to_string(), StatusTone::Neutral))
+    } else if is_running && state.settings.system_proxy_enabled {
         let sys_badge_state = if state.status.system_proxy_waiting.unwrap_or(false) {
             ProxyHealthBadge::WaitingNetwork
         } else {
@@ -1409,43 +1433,28 @@ fn build_intake_rows_styled(
         s.system_proxy,
         sys_badge,
         sys_checked,
-        false,
+        isolated,
         standalone_cards,
         None::<fn(&mut HacAppState)>,
-        |st: &mut HacAppState| {
-            if is_transitioning(st) {
-                return;
-            }
-            let running = st.status.state == CoreState::Running;
-            if running && st.settings.system_proxy_enabled {
-                let will_disconnect = !st.settings.tun_enabled
-                    && !(st.bridge_supported() && st.settings.win_bridge_enabled);
-                st.settings.system_proxy_enabled = false;
-                st.sys_proxy_status = SystemProxyCheck::Off;
-                if will_disconnect {
-                    st.status.state = CoreState::Stopping;
-                }
-                st.dispatch(AppCommand::SetSystemProxy {
-                    enabled: false,
-                    auto_connect: false,
-                    disconnect_if_last: true,
-                });
-            } else {
-                st.settings.system_proxy_enabled = true;
-                st.sys_proxy_status = SystemProxyCheck::Off;
-                if !running {
-                    st.status.state = CoreState::Starting;
-                }
-                st.dispatch(AppCommand::SetSystemProxy {
-                    enabled: true,
-                    auto_connect: !running,
-                    disconnect_if_last: false,
-                });
-            }
-        },
+        |st: &mut HacAppState| toggle_dashboard_mode(st, ProxyMode::System),
     )];
 
-    if state.bridge_supported() {
+    if state.platform == PlatformKind::MacOS && state.settings.win_bridge_enabled {
+        // An inherited preset blocks startup. Offer only removal, without a
+        // link to the Windows/Linux backend or its authorization flow.
+        rows.push(intake_control_row(
+            theme,
+            "dash-toggle-winbridge",
+            HacGlyph::Apps,
+            s.win_bridge_mode,
+            Some((s.win_bridge_missing_tag.to_string(), StatusTone::Warning)),
+            true,
+            false,
+            standalone_cards,
+            None::<fn(&mut HacAppState)>,
+            |st: &mut HacAppState| toggle_dashboard_mode(st, ProxyMode::Transparent),
+        ));
+    } else if state.bridge_supported() {
         let wb_state = resolve_win_bridge_runtime_state(Some(&state.status), Some(&state.settings));
         let wb_app_count = state
             .settings
@@ -1527,46 +1536,44 @@ fn build_intake_rows_styled(
                 st.app_proxy_scope = "win_bridge".to_string();
                 st.open_standalone_subpage(NavPage::WinBridge);
             }),
-            |st: &mut HacAppState| {
-                if is_transitioning(st) {
-                    return;
-                }
-                let running = st.status.state == CoreState::Running;
-                if running && st.settings.win_bridge_enabled {
-                    let will_disconnect =
-                        !st.settings.system_proxy_enabled && !st.settings.tun_enabled;
-                    st.settings.win_bridge_enabled = false;
-                    if will_disconnect {
-                        st.status.state = CoreState::Stopping;
-                    }
-                    st.dispatch(AppCommand::SetWinBridge {
-                        enabled: false,
-                        auto_connect: false,
-                        disconnect_if_last: true,
-                    });
-                } else {
-                    if st.win_bridge_needs_auth() {
-                        st.open_privilege_prompt(true);
-                        return;
-                    }
-                    st.settings.win_bridge_enabled = true;
-                    st.settings.tun_enabled = false;
-                    if !running {
-                        st.status.state = CoreState::Starting;
-                    }
-                    st.dispatch(AppCommand::SetWinBridge {
-                        enabled: true,
-                        auto_connect: !running,
-                        disconnect_if_last: false,
-                    });
-                }
-            },
+            |st: &mut HacAppState| toggle_dashboard_mode(st, ProxyMode::Transparent),
         ));
+    }
+
+    if state.platform == PlatformKind::MacOS {
+        let address = format!("127.0.0.1:{}", effective_mixed_port(state));
+        let t = &theme.tokens;
+        let radius = if standalone_cards { 22.0 } else { 14.0 };
+        let mut local = prism_setting_row(
+            theme,
+            &PrismSettingRowSpec::new("dash-local-proxy", s.local_proxy)
+                .glyph(HacGlyph::Connections)
+                .subtitle(&address)
+                .inset(!standalone_cards),
+            None,
+            |st: &mut HacAppState| st.open_local_proxy_dialog(),
+        )
+        .radius(radius)
+        .continuous_corners()
+        .clip_rounded(radius)
+        .fill(if standalone_cards { t.card } else { t.block });
+        if standalone_cards {
+            local = local
+                .grow(1.0)
+                .shrink()
+                .min_w(205.0)
+                .border(1.0, t.card_border);
+        }
+        rows.push(local);
+    }
+    if !state.tun_supported() {
+        return rows;
     }
 
     // TUN Mode third (inline amber badge only when unprivileged; label opens AppProxy TUN tab)
     let tun_armed = is_stopped && state.settings.tun_enabled;
-    let tun_checked = !is_stopped && state.settings.tun_enabled;
+    let tun_revoked = state.platform == PlatformKind::MacOS && !state.privilege.tun_ready;
+    let tun_checked = (!is_stopped || tun_revoked) && state.settings.tun_enabled;
     let tun_badge = if !state.privilege.tun_ready {
         Some((s.tun_need_auth_tag.to_string(), StatusTone::Warning))
     } else if tun_armed {
@@ -1610,40 +1617,7 @@ fn build_intake_rows_styled(
             st.app_proxy_scope = "tun".to_string();
             st.open_standalone_subpage(NavPage::AppProxy);
         }),
-        |st: &mut HacAppState| {
-            if is_transitioning(st) {
-                return;
-            }
-            let running = st.status.state == CoreState::Running;
-            if running && st.settings.tun_enabled {
-                let will_disconnect = !st.settings.system_proxy_enabled
-                    && !(st.bridge_supported() && st.settings.win_bridge_enabled);
-                st.settings.tun_enabled = false;
-                if will_disconnect {
-                    st.status.state = CoreState::Stopping;
-                }
-                st.dispatch(AppCommand::SetTun {
-                    enabled: false,
-                    auto_connect: false,
-                    disconnect_if_last: true,
-                });
-            } else {
-                if !st.privilege.tun_ready {
-                    st.open_privilege_prompt(false);
-                    return;
-                }
-                st.settings.tun_enabled = true;
-                st.settings.win_bridge_enabled = false;
-                if !running {
-                    st.status.state = CoreState::Starting;
-                }
-                st.dispatch(AppCommand::SetTun {
-                    enabled: true,
-                    auto_connect: !running,
-                    disconnect_if_last: false,
-                });
-            }
-        },
+        |st: &mut HacAppState| toggle_dashboard_mode(st, ProxyMode::Tun),
     ));
 
     rows
@@ -3027,7 +3001,7 @@ fn build_classic_bento_layout(
 ) -> El {
     let t = &theme.tokens;
     let running = state.is_running();
-    let busy = is_transitioning(state);
+    let busy = state.connection_busy();
     let (dot_color, status_text) = status_dot_and_label(state, theme, s);
     let duration_str = format_compact_duration(elapsed_connected_ms(state));
     let mode_label = match outbound_mode_index(&state.settings.outbound_mode) {
@@ -3058,9 +3032,10 @@ fn build_classic_bento_layout(
     }
 
     // Top-Left Hero Card (zero horizontal divider cutting the card in half, 1:1 Electron Classic)
-    let hero_left_col = col()
-        .w_full()
-        .h_full()
+    // Only equalize the side-by-side cards. In a vertical stack each
+    // card must contribute its own height before the proxy controls.
+    let card_height = |item: El| if wide { item.h_full() } else { item };
+    let hero_left_col = card_height(col().w_full())
         .padding(20.0)
         .gap(16.0)
         .justify_between()
@@ -3100,12 +3075,12 @@ fn build_classic_bento_layout(
                     } else {
                         s.dashboard_action_connect
                     },
-                    trigger_toggle_connect,
+                    HacAppState::toggle_connection,
                 )),
         )
         .child(build_classic_egress_zone(state, theme, s));
 
-    let hero_left = prism_grouped_card(theme, false, vec![hero_left_col]).h_full();
+    let hero_left = card_height(prism_grouped_card(theme, false, vec![hero_left_col]));
 
     let mode_idx = outbound_mode_index(&state.settings.outbound_mode);
     let mode_opts = [
@@ -3113,13 +3088,11 @@ fn build_classic_bento_layout(
         SegmentOption::new(s.mode_global),
         SegmentOption::new(s.mode_direct),
     ];
-    let hero_right = prism_grouped_card(
+    let hero_right = card_height(prism_grouped_card(
         theme,
         false,
         vec![
-            col()
-                .w_full()
-                .h_full()
+            card_height(col().w_full())
                 .padding(20.0)
                 .gap(14.0)
                 .justify_between()
@@ -3144,8 +3117,7 @@ fn build_classic_bento_layout(
                 )
                 .child(build_active_node_selector_card(state, theme, s, is_gpu)),
         ],
-    )
-    .h_full();
+    ));
 
     let top_row = if wide {
         row()
@@ -3314,7 +3286,7 @@ fn build_focus_minimal_layout(
 ) -> El {
     let t = &theme.tokens;
     let running = state.is_running();
-    let busy = is_transitioning(state);
+    let busy = state.connection_busy();
     let (dot_color, status_text) = status_dot_and_label(state, theme, s);
     let timer_str = if running {
         format_duration_ms(elapsed_connected_ms(state))
@@ -3386,7 +3358,7 @@ fn build_focus_minimal_layout(
                             } else {
                                 s.tap_to_connect
                             },
-                            trigger_toggle_connect,
+                            HacAppState::toggle_connection,
                         ))
                         .child(
                             text(if running {
@@ -3593,45 +3565,48 @@ fn build_compact_layout(
     };
 
     let can_switch_pg = dashboard_policy_group_choices(state).len() > 1;
-    let mut top_left = row()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .center_y()
-        .gap(10.0)
-        .child(pulsing_status_dot(dot_color, running))
-        .child(
-            row()
-                .key("dash-compact-node-btn")
-                .role("button")
-                .label(active_name.clone())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .center_y()
-                .gap(5.0)
-                .min_w(0.0)
-                .on_press(|st: &mut HacAppState| {
-                    on_dashboard_target_press(st, "dash-compact-node-btn");
-                })
-                .child(flag_text_inline(
-                    theme,
-                    &active_name,
-                    theme.ty.card_title,
-                    t.text,
-                    18.0,
-                    12.0,
-                ))
-                .child(hac_icon(
-                    if can_switch_pg {
-                        HacGlyph::ChevronDown
-                    } else {
-                        HacGlyph::ChevronRight
-                    },
-                    14.0,
-                    t.text_faint,
-                    false,
-                )),
-        );
+    let mut top_left = if wide {
+        row().grow(1.0).shrink()
+    } else {
+        row().w_full()
+    }
+    .min_w(0.0)
+    .center_y()
+    .gap(10.0)
+    .child(pulsing_status_dot(dot_color, running))
+    .child(
+        row()
+            .key("dash-compact-node-btn")
+            .shrink()
+            .role("button")
+            .label(active_name.clone())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .center_y()
+            .gap(5.0)
+            .min_w(0.0)
+            .on_press(|st: &mut HacAppState| {
+                on_dashboard_target_press(st, "dash-compact-node-btn");
+            })
+            .child(flag_text_inline(
+                theme,
+                &active_name,
+                theme.ty.card_title,
+                t.text,
+                18.0,
+                12.0,
+            ))
+            .child(hac_icon(
+                if can_switch_pg {
+                    HacGlyph::ChevronDown
+                } else {
+                    HacGlyph::ChevronRight
+                },
+                14.0,
+                t.text_faint,
+                false,
+            )),
+    );
     if !is_direct_mode(state) {
         if target.is_smart && !target.secondary.trim().is_empty() {
             top_left = top_left.child(
@@ -3935,6 +3910,18 @@ mod tests {
     use hacbox_core_client::{CoreState, EgressIpInfo, ProxyProfile};
     use hacbox_ui::{PaletteId, ResolvedAppearance};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn local_address_uses_the_configured_port_until_the_listener_reports_one() {
+        let mut st = HacAppState::default();
+        st.status.mixed_port = 0;
+        st.settings.mixed_port = 0;
+        assert_eq!(effective_mixed_port(&st), 2080);
+        st.settings.mixed_port = 3128;
+        assert_eq!(effective_mixed_port(&st), 3128);
+        st.status.mixed_port = 1080;
+        assert_eq!(effective_mixed_port(&st), 1080);
+    }
 
     #[test]
     fn ip_meter_never_synthesizes_a_score() {

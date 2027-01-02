@@ -17,7 +17,7 @@ on:
   workflow_run:
     workflows:
       - Release
-      - Desktop Release (Windows & Linux)
+      - Desktop Release
     types:
       - completed
   workflow_dispatch:
@@ -78,10 +78,16 @@ jobs:
         run: |
           BASE_URL="${PAGE_URL%/}"
           FEED_URL="${BASE_URL}/updates/latest.json"
-          echo "Verifying ${FEED_URL}"
           for attempt in 1 2 3 4; do
+            echo "Verifying ${FEED_URL} (attempt $attempt)"
             if curl -fsSL --max-time 15 "${FEED_URL}" -o /tmp/live-latest.json; then
-              node -e "const d = JSON.parse(require('node:fs').readFileSync('/tmp/live-latest.json','utf8')); if (d.schemaVersion !== 1 || (!d.android && !d.desktop?.['win32-x64'] && !d.desktop?.['linux-x64'])) process.exit(1); console.log('Verified live feed:', 'android=' + (d.android?.tag || 'none'), 'win32-x64=' + (d.desktop?.['win32-x64']?.tag || 'none'), 'linux-x64=' + (d.desktop?.['linux-x64']?.tag || 'none'));"
+              node -e '
+                const feed = JSON.parse(require("node:fs").readFileSync("/tmp/live-latest.json", "utf8"))
+                const targets = ["win32-x64", "linux-x64", "darwin-arm64"]
+                if (feed.schemaVersion !== 1 || (!feed.android && !targets.some(t => feed.desktop?.[t]))) process.exit(1)
+                console.log("Verified live feed", "android=" + (feed.android?.tag || "none"),
+                  ...targets.map(t => t + "=" + (feed.desktop?.[t]?.tag || "none")))
+              '
               exit 0
             fi
             sleep 5

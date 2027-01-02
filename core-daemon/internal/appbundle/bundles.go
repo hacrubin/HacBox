@@ -303,15 +303,20 @@ func ListBundles(dataDir string, enabledIDs []string, installed []model.Installe
 		enabledSet[id] = true
 	}
 
-	out := make([]model.AppBundleInfo, 0, len(catalog))
-	for _, spec := range catalog {
+	specs := platformCatalog()
+	out := make([]model.AppBundleInfo, 0, len(specs))
+	for _, spec := range specs {
 		detected, cliFound, icon := detectBundle(spec, userHome, installed)
 		hints := spec.WinProcesses
-		if runtime.GOOS == "linux" {
+		switch runtime.GOOS {
+		case "darwin":
+			preset := macPresets[spec.ID]
+			hints = append(append([]string(nil), preset.apps...), preset.processes...)
+		case "linux":
 			hints = append([]string(nil), spec.LinuxProcesses...)
-		}
-		if len(hints) == 0 {
-			hints = spec.WinProcesses
+			if len(hints) == 0 {
+				hints = spec.WinProcesses
+			}
 		}
 
 		syncActive := false
@@ -338,7 +343,7 @@ func ListBundles(dataDir string, enabledIDs []string, installed []model.Installe
 }
 
 // ExpandBundlesToEntries compiles enabled preset App Bundle IDs into concrete PerAppEntry rules
-// usable identically by both sing-box TUN routing and Windows WinDivert transparent bridge.
+// usable by both sing-box TUN routing and the transparent bridge.
 func ExpandBundlesToEntries(dataDir string, bundleIDs []string, installed []model.InstalledAppInfo) []model.PerAppEntry {
 	if len(bundleIDs) == 0 {
 		return nil
@@ -375,13 +380,20 @@ func ExpandBundlesToEntries(dataDir string, bundleIDs []string, installed []mode
 		})
 	}
 
-	for _, spec := range catalog {
+	for _, spec := range platformCatalog() {
 		if !want[spec.ID] {
 			continue
 		}
 		detected, _, _ := detectBundle(spec, userHome, installed)
 
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS == "darwin" {
+			for _, p := range macPresets[spec.ID].processes {
+				addEntry(spec.Name, model.MatchModeProcessName, p)
+			}
+			for _, bundle := range detected {
+				addEntry(spec.Name, model.MatchModeBundlePrefix, bundle)
+			}
+		} else if runtime.GOOS == "windows" {
 			for _, p := range spec.WinProcesses {
 				addEntry(spec.Name, model.MatchModeProcessName, p)
 			}
@@ -417,7 +429,7 @@ func ExpandBundlesToEntries(dataDir string, bundleIDs []string, installed []mode
 }
 
 // CombineScopeEntries merges manual PerAppEntries + expanded preset App Bundles for a specific scope
-// (either Windows WinDivert transparent proxy or TUN per-app routing).
+// (either the transparent proxy or TUN per-app routing).
 func CombineScopeEntries(dataDir string, bundleIDs []string, manualEntries []model.PerAppEntry, installed []model.InstalledAppInfo) []model.PerAppEntry {
 	bundleEntries := ExpandBundlesToEntries(dataDir, bundleIDs, installed)
 	if len(bundleEntries) == 0 {
@@ -501,7 +513,7 @@ func detectBundleForOS(goos string, spec bundleSpec, userHome string, installed 
 	seen := make(map[string]bool)
 	addPath := func(p string) {
 		p = strings.TrimSpace(p)
-		if goos == "linux" {
+		if goos == "linux" || goos == "darwin" {
 			p = path.Clean(p)
 		} else {
 			p = filepath.Clean(p)
@@ -525,7 +537,15 @@ func detectBundleForOS(goos string, spec bundleSpec, userHome string, installed 
 		iconRank = rank
 	}
 
-	if goos == "windows" {
+	if goos == "darwin" {
+		preset := macPresets[spec.ID]
+		for _, app := range installed {
+			if root, rank := preset.match(app); rank > 0 {
+				addPath(root)
+				considerIcon(rank, app.IconData)
+			}
+		}
+	} else if goos == "windows" {
 		primaryProc := ""
 		procSet := make(map[string]bool, len(spec.WinProcesses))
 		for i, p := range spec.WinProcesses {
@@ -619,6 +639,10 @@ func detectBundleForOS(goos string, spec bundleSpec, userHome string, installed 
 
 	for _, bin := range spec.CLIProbeNames {
 		if lp, err := exec.LookPath(bin); err == nil && lp != "" {
+			cliFound = true
+			break
+		}
+		if goos == "darwin" && macCLIInstalled(userHome, bin) {
 			cliFound = true
 			break
 		}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"syscall"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/sysproxy/proxyerr"
 )
 
 const maxCustomBypassEntries = 64
@@ -20,10 +22,11 @@ const (
 )
 
 var (
-	ErrProxyChanged          = errors.New("another proxy configuration is active")
+	ErrProxyChanged          = proxyerr.Changed
 	errProxyUnavailable      = errors.New("local proxy listener is unavailable")
-	errProxyNotApplied       = errors.New("system proxy did not take effect after wake")
-	ErrProxyRecoveryDeferred = errors.New("system proxy recovery deferred while core state settles")
+	errProxyNotApplied       = proxyerr.NotApplied
+	ErrProxyRecoveryDeferred = proxyerr.Deferred
+	ErrMacProxyIsolated      = proxyerr.Isolated
 )
 
 func HelperExitCode(err error) int {

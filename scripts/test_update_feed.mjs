@@ -166,7 +166,14 @@ test('Desktop asset classification matches Rust hacbox-platform keys and rejects
   assert.equal(classifyDesktopAssetKey('HacBox-v0.2.8-macos-arm64.zip'), '')
   assert.equal(classifyDesktopAssetKey('HacBox-v0.2.8-macos-x64.dmg'), '')
   assert.equal(classifyDesktopAssetKey('HacBox-v0.2.8-darwin-x64.zip'), '')
-  assert.equal(desktopTargetForAssetKey('darwin-arm64-dmg'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.0-macos-arm64.dmg'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.2-macos-arm64.zip'), 'darwin-arm64-zip')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.2.1-darwin-arm64.dmg'), 'darwin-arm64-dmg')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.2.1-darwin-x64.dmg'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.3-macos-x64.zip'), '')
+  assert.equal(classifyDesktopAssetKey('HacBox-v0.3.3-macos-x64.zip.sha256'), '')
+  assert.equal(desktopTargetForAssetKey('darwin-arm64-dmg'), 'darwin-arm64')
+  assert.equal(desktopTargetForAssetKey('darwin-x64-zip'), '')
 })
 
 test('Linux x64 and pure-Rust Windows ZIP resolve independently of Android with sidecar/meta/sums verification', async () => {

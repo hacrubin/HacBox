@@ -1,0 +1,170 @@
+name: macOS Desktop
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/macos.yml'
+      - '.github/actions/sing-box-dashboard/action.yml'
+      - 'scripts/fetch_singbox_dashboard.mjs'
+      - 'desktop/Cargo.toml'
+      - 'desktop/scripts/sync-rune-patch.sh'
+      - 'desktop/Cargo.lock'
+      - 'desktop/rust-toolchain.toml'
+      - 'desktop/patches/**'
+      - 'core-daemon/go.mod'
+      - 'core-daemon/go.sum'
+      - 'core-shared/**'
+      - 'desktop/installer/macos/**'
+      - 'desktop/crates/hacbox-platform/**'
+      - 'desktop/crates/hacbox-ui/src/i18n.rs'
+      - 'desktop/apps/desktop/src/**'
+      - 'desktop/crates/hacbox-core-client/src/**'
+      - 'desktop/crates/hacbox-updater/src/**'
+      - 'core-daemon/**/*darwin*'
+      - 'core-daemon/internal/mactun/**'
+      - 'core-daemon/internal/engine/**'
+      - 'core-daemon/internal/rpc/power.go'
+      - 'core-daemon/internal/rpc/network_privileges*'
+      - 'core-daemon/internal/rpc/server.go'
+      - 'core-daemon/cmd/hacbox-core/main.go'
+      - 'core-daemon/cmd/hacbox-update/testdata/**'
+      - 'core-daemon/internal/appbundle/**'
+      - 'core-daemon/internal/sysproxy/**'
+      - 'scripts/*desktop_macos.*'
+      - 'scripts/test_macos_network.mjs'
+      - 'scripts/test_macos_distribution.sh'
+      - 'scripts/desktop_release_assets.mjs'
+      - 'scripts/generate_update_feed.mjs'
+      - 'scripts/test_release_assets.mjs'
+      - 'scripts/test_update_feed.mjs'
+      - '.github/workflows/desktop-release.yml'
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        default: ''
+      build_ref:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# Only supersede earlier checks of the same PR. Never cancel a release.
+concurrency:
+  group: macos-desktop-${{ github.event_name == 'pull_request' && inputs.release_tag == '' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && inputs.release_tag == '' }}
+
+jobs:
+  macos:
+    name: Build and test macOS (Apple Silicon)
+    runs-on: macos-26
+    timeout-minutes: 100
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      HACBOX_VERSION: ${{ inputs.release_tag }}
+      HACBOX_CARGO_PROFILE: ${{ github.event_name == 'pull_request' && inputs.release_tag == '' && 'macos-ci' || 'release-thin' }}
+      RUNE_LOGIN_ITEM: memory
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.build_ref || inputs.release_tag || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            core-daemon/go.sum
+            core-shared/go.sum
+      - name: Test native network preferences without modifying this Mac
+        working-directory: core-daemon
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(go env GOARCH)" = arm64
+          test "$(go env CGO_ENABLED)" = 1
+          go test ./internal/appscan ./internal/store ./internal/appbundle
+          go test -race ./internal/sysproxy/... ./cmd/hacbox-tun-helper ./cmd/hacbox-update ./internal/mactun/... ./internal/winbridge/... ./internal/elevate
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check platform packaging and update feeds
+        run: node --test scripts/test_release_assets.mjs scripts/test_update_feed.mjs
+      # Rune is a patched path dependency. Restoring target alone leaves a
+      # newer Rune checkout and invalidates every crate that depends on it.
+      - name: Cache Cargo dependencies, patched Rune and build outputs
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            desktop/.rune-patched
+            desktop/target
+          key: macos-arm64-${{ env.HACBOX_CARGO_PROFILE }}-${{ hashFiles('desktop/Cargo.lock', 'desktop/Cargo.toml', 'desktop/rust-toolchain.toml', 'desktop/scripts/sync-rune-patch.sh', 'desktop/patches/*.patch') }}
+          restore-keys: macos-arm64-${{ env.HACBOX_CARGO_PROFILE }}-
+      - name: Check Rust workspace with pinned toolchain
+        working-directory: desktop
+        run: |
+          bash scripts/sync-rune-patch.sh
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace --no-fail-fast
+      - name: Test Go core
+        if: ${{ !cancelled() }}
+        run: |
+          tags="http2legacy,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_openvpn,with_openconnect,with_tailscale"
+          # Match the packaged core's -trimpath so both builds share dependencies.
+          (cd core-shared && go test -trimpath -tags "$tags" ./...)
+          (cd core-daemon && go test -trimpath -tags "$tags" ./...)
+      - name: Cache the pinned dashboard and subset fonts
+        id: dashboard
+        if: inputs.release_tag == ''
+        uses: actions/cache@v6
+        with:
+          path: desktop/resources/sb-dashboard
+          key: macos-dashboard-${{ hashFiles('scripts/fetch_singbox_dashboard.mjs', '.github/actions/sing-box-dashboard/action.yml') }}
+      - name: Fetch bundled sing-box dashboard
+        if: steps.dashboard.outputs.cache-hit != 'true'
+        uses: ./.github/actions/sing-box-dashboard
+        with:
+          dest: desktop/resources/sb-dashboard
+      - name: Package app, ZIP and DMG
+        run: ./scripts/build_desktop_macos.sh --arch arm64
+      - name: Verify distribution and launch the packaged desktop
+        id: smoke
+        run: ./scripts/test_macos_distribution.sh desktop/dist/*-macos-arm64.zip
+      - name: Show the faulting thread if the desktop crashed
+        if: failure() && steps.smoke.outcome == 'failure'
+        run: |
+          # Report frames only. Never upload the runner profile or a whole crash report.
+          python3 - <<'PY'
+          import json, pathlib, time
+          reports = pathlib.Path.home() / "Library/Logs/DiagnosticReports"
+          for _ in range(10):
+              try:
+                  path = max(reports.glob("HacBox-*.ips"), key=lambda p: p.stat().st_mtime)
+                  report = json.loads(path.read_text().split("\n", 1)[1])
+                  images = report["usedImages"]
+                  for frame in report["threads"][report["faultingThread"]]["frames"][:40]:
+                      image = images[frame["imageIndex"]]
+                      print(image.get("name", "?"), hex(frame["imageOffset"]), frame.get("symbol", ""))
+                  break
+              except (OSError, ValueError, KeyError, IndexError):
+                  time.sleep(1)
+          PY
+      - name: Stage packages for the release workflow
+        if: inputs.release_tag != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: hacbox-desktop-macos-arm64
+          path: |
+            desktop/dist/HacBox-v*-macos-arm64.zip
+            desktop/dist/HacBox-v*-macos-arm64.dmg
+            desktop/dist/HacBox-v*-macos-arm64.zip.sha256
+            desktop/dist/HacBox-v*-macos-arm64.dmg.sha256
+          if-no-files-found: error
+          compression-level: 0

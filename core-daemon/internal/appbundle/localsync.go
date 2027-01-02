@@ -1,3 +1,5 @@
+//go:build !darwin
+
 package appbundle
 
 import (
@@ -99,6 +101,10 @@ func ApplyLocalToolSync(toolID, dataDir string, enable bool, port int) error {
 	default:
 		return fmt.Errorf("local config sync not supported for %s", toolID)
 	}
+}
+
+func MigrateLocalTools(_, _ string) error {
+	return fmt.Errorf("tool proxy migration is only available on macOS")
 }
 
 // ResyncActiveLocalTools updates any synced CLI tools that currently point at 127.0.0.1:*

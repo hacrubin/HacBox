@@ -15,8 +15,14 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hacrubin/hacbox/core-daemon/internal/appbundle"
 	"github.com/hacrubin/hacbox/core-daemon/internal/model"
 	"github.com/hacrubin/hacbox/core-shared/topology"
+)
+
+const (
+	tunIPv4Address = "172.19.0.1/30"
+	tunIPv6Address = "fdfe:dcba:9877::1/126"
 )
 
 func buildLogObject(settings model.AppSettings) map[string]any {
@@ -143,9 +149,9 @@ func BuildRuntimeConfig(
 
 	inbounds := []any{}
 	if settings.TunEnabled {
-		addrs := []string{"172.19.0.1/30"}
+		addrs := []string{tunIPv4Address}
 		if tunIPv6 {
-			addrs = append(addrs, "fdfe:dcba:9877::1/126")
+			addrs = append(addrs, tunIPv6Address)
 		}
 		mtu := clampInt(settings.TunMtu, 1280, 9000)
 		stack := strings.TrimSpace(settings.TunStack)
@@ -167,7 +173,7 @@ func BuildRuntimeConfig(
 		}
 		if settings.BypassLan {
 			// Exclude private LAN CIDRs directly at OS route table layer without colliding with
-			// 172.19.0.0/30 (TUN), 198.18.0.0/15 (FakeIPv4), fc00::/18 (FakeIPv6), or fdfe::/126 (TUN v6).
+			// the TUN addresses, 198.18.0.0/15 (FakeIPv4), or fc00::/18 (FakeIPv6).
 			// Keep 100.64.0.0/10 routed into TUN when Tailscale is enabled so peer CGNAT IPs work.
 			excludes := []string{
 				"10.0.0.0/8",
@@ -409,7 +415,7 @@ func defaultTunInterfaceName() string {
 	case "linux":
 		return "hacbox0"
 	default:
-		// Reserve empty interface_name for future platforms (e.g. macOS utun auto-assignment).
+		// On macOS the system assigns an available utun number at open time.
 		return ""
 	}
 }
@@ -463,10 +469,7 @@ func CompilePerAppEntryRegex(entry model.PerAppEntry) (regexPattern string, proc
 		if base == "" {
 			base = execPath
 		}
-		if idx := strings.Index(base, ".app"); idx > 0 {
-			base = base[:idx+len(".app")]
-		}
-		base = strings.TrimRight(base, "/\\")
+		base = appbundle.MacBundleRoot(base)
 		if base == "" {
 			return "", ""
 		}
@@ -1822,6 +1825,7 @@ func clampInt(v, lo, hi int) int {
 	}
 	return v
 }
+
 func extraBypassCIDRs(settings model.AppSettings, v6 bool) []string {
 	var out []string
 	for _, token := range SplitTokens(settings.BypassLanCidrs) {
@@ -1830,7 +1834,7 @@ func extraBypassCIDRs(settings model.AppSettings, v6 bool) []string {
 			continue
 		}
 		reserved := false
-		for _, prefix := range []string{"172.19.0.0/30", "fdfe::/126", "198.18.0.0/15", "fc00::/18", "100.64.0.0/10", "fd7a:115c:a1e0::/48"} {
+		for _, prefix := range []string{tunIPv4Address, tunIPv6Address, "198.18.0.0/15", "fc00::/18", "100.64.0.0/10", "fd7a:115c:a1e0::/48"} {
 			if p.Overlaps(netip.MustParsePrefix(prefix)) {
 				reserved = true
 				break

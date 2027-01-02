@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use hacbox_core_client::{
-    AgentPermission, AppSettings, PerAppEntry, PolicyGroup, ProxyGroup, ProxyProfile,
+    AgentPermission, AppSettings, CoreStatus, PerAppEntry, PolicyGroup, ProxyGroup, ProxyProfile,
     RoutingProfile, RoutingRule, RuleSetEntry, TailscaleConfig,
 };
 use hacbox_updater::AutoCheckTrigger;
@@ -46,6 +46,70 @@ impl RemoteMcpUpdate {
             Self::Port(target, port) => json!({(format!("{}Port",target.name())):port}),
             Self::Permission(level) => json!({"permission":level,"leaseMinutes":0}),
             Self::Lease(minutes) => json!({"permission":"readonly","leaseMinutes":minutes}),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacNetworkAction {
+    Register,
+    Remove,
+    Enable,
+    ApplyPreset,
+}
+
+pub fn mac_network_in_use(status: &CoreStatus) -> bool {
+    // A saved TUN preset must not prevent reauthorization after an update.
+    status.tun_active || status.system_proxy_active
+}
+
+/// The dashboard previews the same change the worker applies to its latest snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyMode {
+    System,
+    Tun,
+    Transparent,
+}
+
+impl ProxyMode {
+    pub fn enabled(self, settings: &AppSettings) -> bool {
+        match self {
+            Self::System => settings.system_proxy_enabled,
+            Self::Tun => settings.tun_enabled,
+            Self::Transparent => settings.win_bridge_enabled,
+        }
+    }
+
+    pub fn any_enabled(settings: &AppSettings) -> bool {
+        settings.system_proxy_enabled || settings.tun_enabled || settings.win_bridge_enabled
+    }
+
+    /// TUN and transparent proxy replace one another in a single settings update.
+    pub fn set(self, settings: &mut AppSettings, enabled: bool) -> &'static [&'static str] {
+        match self {
+            Self::Tun if enabled && settings.win_bridge_enabled => {
+                settings.tun_enabled = true;
+                settings.win_bridge_enabled = false;
+                &["tunEnabled", "winBridgeEnabled"]
+            }
+            Self::Transparent if enabled && settings.tun_enabled => {
+                settings.win_bridge_enabled = true;
+                settings.tun_enabled = false;
+                &["winBridgeEnabled", "tunEnabled"]
+            }
+            _ if self.enabled(settings) == enabled => &[],
+            Self::System => {
+                settings.system_proxy_enabled = enabled;
+                &["systemProxyEnabled"]
+            }
+            Self::Tun => {
+                settings.tun_enabled = enabled;
+                &["tunEnabled"]
+            }
+            Self::Transparent => {
+                settings.win_bridge_enabled = enabled;
+                &["winBridgeEnabled"]
+            }
         }
     }
 }
@@ -289,27 +353,19 @@ pub enum AppCommand {
         reload_if_running: bool,
     },
     SetOutboundMode(String),
-    ToggleSystemProxy,
-    SetSystemProxy {
+    ToggleProxyMode(ProxyMode),
+    SetProxyMode {
+        mode: ProxyMode,
         enabled: bool,
         auto_connect: bool,
         disconnect_if_last: bool,
     },
     ReclaimSystemProxy,
-    ToggleTun,
-    SetTun {
-        enabled: bool,
-        auto_connect: bool,
-        disconnect_if_last: bool,
-    },
-    ToggleWinBridge,
-    SetWinBridge {
-        enabled: bool,
-        auto_connect: bool,
-        disconnect_if_last: bool,
-    },
     AuthorizeBridge {
         enable_after: bool,
+    },
+    ManageMacNetwork {
+        action: MacNetworkAction,
     },
     InstallService,
     RetryServiceRecovery,

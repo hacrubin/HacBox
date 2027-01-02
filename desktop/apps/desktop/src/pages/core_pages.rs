@@ -99,7 +99,7 @@ mod tests {
     use crate::app_state::{
         ActiveModal, DashboardStyle, HacAppState, LaunchOptions, NavPage, TrafficTick,
     };
-    use crate::commands::{AppCommand, CommandBus};
+    use crate::commands::{AppCommand, CommandBus, ProxyMode};
     use crate::view_shell;
 
     fn make_state_with_bus() -> (HacAppState, mpsc::Receiver<AppCommand>) {
@@ -555,7 +555,8 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("app-proxy-winbridge-master").is_none());
-        assert!(rt.find("app-proxy-tun-master").is_some());
+        assert!(rt.find("app-proxy-tun-master").is_none());
+        assert!(rt.find("app-proxy-tun-install-svc").is_none());
     }
 
     #[test]
@@ -1056,8 +1057,11 @@ mod tests {
         ));
         rt.update(|s, _| s.close_modal());
 
-        // 4. AppProxy manual rule button opens PerAppManualRule modal.
-        rt.update(|s, _| s.page = NavPage::AppProxy);
+        // 4. Linux TUN manual rules open the PerAppManualRule modal.
+        rt.update(|s, _| {
+            s.platform = PlatformKind::Linux;
+            s.page = NavPage::AppProxy;
+        });
         rt.frame(0.0);
         let (am_x, am_y) = rt
             .find("app-proxy-add-manual")
@@ -1478,7 +1482,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // 4. Disconnected + armed System Proxy shows Standby badge & clicking optimistically
-        // enters Starting (zero Standby bounce!) and dispatches SetSystemProxy { auto_connect: true }.
+        // enters Starting (zero Standby bounce!) and dispatches SetProxyMode { auto_connect: true }.
         rt.update(|s, _| {
             s.modal = ActiveModal::None;
             s.status.state = CoreState::Stopped;
@@ -1512,7 +1516,8 @@ mod tests {
         assert!(
             cmds.iter().any(|c| matches!(
                 c,
-                AppCommand::SetSystemProxy {
+                AppCommand::SetProxyMode {
+                    mode: ProxyMode::System,
                     enabled: true,
                     auto_connect: true,
                     disconnect_if_last: false,
@@ -1522,7 +1527,7 @@ mod tests {
         );
 
         // 5. Running + ONLY System Proxy ON -> turning OFF System Proxy must optimistically enter
-        // Stopping and dispatch SetSystemProxy { enabled: false, disconnect_if_last: true }!
+        // Stopping and dispatch SetProxyMode { enabled: false, disconnect_if_last: true }!
         rt.update(|s, _| {
             s.status.state = CoreState::Running;
             s.settings.system_proxy_enabled = true;
@@ -1544,13 +1549,14 @@ mod tests {
         assert!(
             cmds.iter().any(|c| matches!(
                 c,
-                AppCommand::SetSystemProxy {
+                AppCommand::SetProxyMode {
+                    mode: ProxyMode::System,
                     enabled: false,
                     auto_connect: false,
                     disconnect_if_last: true,
                 }
             )),
-            "expected SetSystemProxy disconnect_if_last=true, got {cmds:?}"
+            "expected SetProxyMode disconnect_if_last=true, got {cmds:?}"
         );
 
         // 6. Running + System Proxy + WinBridge ON -> turning OFF System Proxy keeps Running
@@ -1598,13 +1604,14 @@ mod tests {
         assert!(
             cmds.iter().any(|c| matches!(
                 c,
-                AppCommand::SetWinBridge {
+                AppCommand::SetProxyMode {
+                    mode: ProxyMode::Transparent,
                     enabled: true,
                     auto_connect: false,
                     disconnect_if_last: false,
                 }
             )),
-            "switching from TUN -> Transparent Proxy while running must dispatch SetWinBridge, got {cmds:?}"
+            "switching from TUN -> Transparent Proxy while running must dispatch SetProxyMode, got {cmds:?}"
         );
 
         // 8. Turning OFF WinBridge (now the ONLY active switch) disconnects core; also verify
@@ -1618,7 +1625,8 @@ mod tests {
         let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert!(cmds.iter().any(|c| matches!(
             c,
-            AppCommand::SetWinBridge {
+            AppCommand::SetProxyMode {
+                mode: ProxyMode::Transparent,
                 enabled: false,
                 auto_connect: false,
                 disconnect_if_last: true,

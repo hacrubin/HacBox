@@ -72,14 +72,9 @@ pub fn default_os_data_dir() -> PathBuf {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join("HacBox"),
-        PlatformKind::MacOS => std::env::var_os("HOME")
-            .map(|h| {
-                PathBuf::from(h)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("HacBox")
-            })
-            .unwrap_or_else(|| PathBuf::from("/tmp/HacBox")),
+        PlatformKind::MacOS => std::env::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Library/Application Support/HacBox"),
     }
 }
 
@@ -272,6 +267,17 @@ fn check_install_dir_conflict(candidate: &Path, install_dir: &Path) -> Option<Da
     if inst.starts_with(&c_prefix) {
         return Some(DataDirError::SameOrContainsInstallDir);
     }
+    // A macOS bundle is sealed as one unit, including Contents/Resources
+    // and sibling directories of the executable. A profile belongs outside it.
+    if install_dir.ends_with("Contents/MacOS")
+        && let Some(bundle) = install_dir.ancestors().nth(2)
+        && bundle
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        && path_is_within(candidate, bundle)
+    {
+        return Some(DataDirError::ReservedInstallSubdir);
+    }
     let inst_prefix = if inst.ends_with(sep) {
         inst
     } else {
@@ -387,6 +393,7 @@ fn is_local_data_entry(name: &str) -> bool {
             | "agent-endpoint.json"
             | "agent-snapshots"
             | "sysproxy-ownership.json"
+            | "macos-proxy.json"
             | "renderer-gpu-probe"
             | "hacbox-core.sock"
             | "tmp"
@@ -809,6 +816,23 @@ mod tests {
     }
 
     #[test]
+    fn macos_signed_bundle_cannot_contain_a_profile() {
+        let base = unique_tmp_dir("macos-bundle");
+        let bundle = base.join("HacBox.app");
+        let bin = bundle.join("Contents/MacOS");
+        fs::create_dir_all(&bin).unwrap();
+        for rel in ["Contents/Resources", "Contents/MacOS/profile", "data"] {
+            assert!(matches!(
+                validate_custom_data_dir(&bundle.join(rel), Some(&bin), &base, false),
+                Err(PlatformError::DataDir(DataDirError::ReservedInstallSubdir))
+            ));
+            assert!(!bundle.join(rel).exists());
+        }
+        assert!(validate_custom_data_dir(&base.join("Data"), Some(&bin), &base, false).is_ok());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn migrate_copies_persistent_state_and_skips_transient_endpoints() {
         let base = unique_tmp_dir("mig");
         let src = base.join("src");
@@ -818,6 +842,7 @@ mod tests {
         fs::write(src.join("rulesets").join("cn.srs"), b"srs").unwrap();
         fs::write(src.join("service-endpoint.json"), r#"{"pid":1}"#).unwrap();
         fs::write(src.join("background-endpoint.json"), r#"{"pid":2}"#).unwrap();
+        fs::write(src.join("macos-proxy.json"), b"private snapshot").unwrap();
         fs::write(src.join("data-dir.json"), r#"{"dataDir":"x"}"#).unwrap();
         fs::write(src.join("renderer-gpu-probe"), b"1").unwrap();
 
@@ -827,6 +852,7 @@ mod tests {
         assert!(dst.join("rulesets").join("cn.srs").is_file());
         assert!(!dst.join("service-endpoint.json").exists());
         assert!(!dst.join("background-endpoint.json").exists());
+        assert!(!dst.join("macos-proxy.json").exists());
         assert!(!dst.join("data-dir.json").exists());
         assert!(!dst.join("renderer-gpu-probe").exists());
         // Source remains completely untouched.

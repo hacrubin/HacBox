@@ -552,14 +552,28 @@ func TestCorePerAppResolutionDoesNotStallOpMuOnBlockedUIScan(t *testing.T) {
 }
 
 func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("WinBridge bundle catch-up test is Windows-specific")
+	dir := t.TempDir()
+	profileDir := filepath.Join("AppData", "Roaming", "HacBox")
+	mode := model.MatchModeDirPrefix
+	editor := model.InstalledAppInfo{Name: "Microsoft VS Code", ExecPath: filepath.Join(dir, "Code.exe"), InstallDir: dir, Platform: "windows"}
+	switch runtime.GOOS {
+	case "windows":
+	case "darwin":
+		// A renamed bundle is detectable only if the path-only cache
+		// preserves its bundle identifier while dropping the icon.
+		dir = filepath.Join(dir, "Renamed editor.app")
+		profileDir = filepath.Join("Library", "Application Support", "HacBox")
+		mode = model.MatchModeBundlePrefix
+		editor = model.InstalledAppInfo{
+			Name: "Renamed editor", BundleID: "com.microsoft.VSCode", Platform: "darwin",
+			ExecPath: filepath.Join(dir, "Contents", "MacOS", "Editor"), InstallDir: dir,
+		}
+	default:
+		t.Skip("these fixtures exercise Windows install directories and macOS application bundles")
 	}
 
 	t.Run("late custom VS Code install dir automatically updates active WinBridge entries", func(t *testing.T) {
-		dir := t.TempDir()
-		codeExe := filepath.Join(dir, "Code.exe")
-		dataDir := filepath.Join(t.TempDir(), "AppData", "Roaming", "HacBox")
+		dataDir := filepath.Join(t.TempDir(), profileDir)
 
 		st, err := store.Open(dataDir)
 		if err != nil {
@@ -586,7 +600,7 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 			coreAppsScanWaitTimeout: 50 * time.Millisecond,
 			scanInstalledAppsFn: func(string) ([]model.InstalledAppInfo, error) {
 				<-release
-				return []model.InstalledAppInfo{{Name: "Microsoft VS Code", ExecPath: codeExe, InstallDir: dir}}, nil
+				return []model.InstalledAppInfo{editor}, nil
 			},
 			onLateScanReconcileHook: func(gen uint64, updated bool) {
 				if gen == 7 {
@@ -604,7 +618,7 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 		settings := st.Settings()
 		initialEntries := srv.resolveWinBridgeEntriesWithInstalled(settings, apps)
 		for _, e := range initialEntries {
-			if e.MatchMode == model.MatchModeDirPrefix && e.Pattern == dir {
+			if e.MatchMode == mode && e.Pattern == dir {
 				close(release)
 				t.Fatalf("did not expect custom dir before late scan finished")
 			}
@@ -623,7 +637,7 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 		latestEntries := srv.resolveWinBridgeEntries(settings)
 		foundDir := false
 		for _, e := range latestEntries {
-			if e.MatchMode == model.MatchModeDirPrefix && e.Pattern == dir {
+			if e.MatchMode == mode && e.Pattern == dir {
 				foundDir = true
 				break
 			}
@@ -634,9 +648,7 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 	})
 
 	t.Run("stopped core, suspend, or pending resume suppresses late-scan reconcile", func(t *testing.T) {
-		dir := t.TempDir()
-		codeExe := filepath.Join(dir, "Code.exe")
-		dataDir := filepath.Join(t.TempDir(), "AppData", "Roaming", "HacBox")
+		dataDir := filepath.Join(t.TempDir(), profileDir)
 
 		st, err := store.Open(dataDir)
 		if err != nil {
@@ -659,7 +671,7 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 			coreAppsScanWaitTimeout: 40 * time.Millisecond,
 			scanInstalledAppsFn: func(string) ([]model.InstalledAppInfo, error) {
 				<-release
-				return []model.InstalledAppInfo{{Name: "Microsoft VS Code", ExecPath: codeExe, InstallDir: dir}}, nil
+				return []model.InstalledAppInfo{editor}, nil
 			},
 			onLateScanReconcileHook: func(_ uint64, updated bool) {
 				reconciled <- updated
@@ -705,9 +717,7 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 	})
 
 	t.Run("warm cache failed refresh keeps catchup pending until subsequent retry succeeds", func(t *testing.T) {
-		dir := t.TempDir()
-		codeExe := filepath.Join(dir, "Code.exe")
-		dataDir := filepath.Join(t.TempDir(), "AppData", "Roaming", "HacBox")
+		dataDir := filepath.Join(t.TempDir(), profileDir)
 
 		st, err := store.Open(dataDir)
 		if err != nil {
@@ -738,7 +748,7 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 					<-failRelease
 					return nil, errors.New("forced refresh timed out")
 				default:
-					return []model.InstalledAppInfo{{Name: "Microsoft VS Code", ExecPath: codeExe, InstallDir: dir}}, nil
+					return []model.InstalledAppInfo{editor}, nil
 				}
 			},
 			onLateScanReconcileHook: func(_ uint64, updated bool) {
@@ -784,7 +794,7 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 		latest := srv.resolveWinBridgeEntries(st.Settings())
 		found := false
 		for _, e := range latest {
-			if e.MatchMode == model.MatchModeDirPrefix && e.Pattern == dir {
+			if e.MatchMode == mode && e.Pattern == dir {
 				found = true
 				break
 			}
@@ -797,16 +807,9 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 	t.Run("installedPathsCache strips redundant IconData while UI cache retains icons", func(t *testing.T) {
 		srv := &Server{
 			scanInstalledAppsFn: func(string) ([]model.InstalledAppInfo, error) {
-				return []model.InstalledAppInfo{
-					{
-						ID:         "vscode",
-						Name:       "Visual Studio Code",
-						ExecPath:   `C:\Apps\VSCode\Code.exe`,
-						InstallDir: `C:\Apps\VSCode`,
-						IconData:   "data:image/png;base64,AAAA",
-						Platform:   "windows",
-					},
-				}, nil
+				withIcon := editor
+				withIcon.IconData = "data:image/png;base64,AAAA"
+				return []model.InstalledAppInfo{withIcon}, nil
 			},
 		}
 
@@ -818,12 +821,12 @@ func TestLateAppScanCatchupUpdatesWinBridgeAndRespectsStoppedCore(t *testing.T) 
 		srv.appsCacheMu.Lock()
 		pathsCached := append([]model.InstalledAppInfo(nil), srv.installedPathsCache...)
 		srv.appsCacheMu.Unlock()
-		if len(pathsCached) != 1 || pathsCached[0].IconData != "" || pathsCached[0].InstallDir != `C:\Apps\VSCode` {
+		if len(pathsCached) != 1 || pathsCached[0].IconData != "" || pathsCached[0].InstallDir != editor.InstallDir || pathsCached[0].BundleID != editor.BundleID {
 			t.Fatalf("expected installedPathsCache to strip IconData while preserving paths, got %+v", pathsCached)
 		}
 
 		coreApps := srv.getInstalledAppsForCore()
-		if len(coreApps) != 1 || coreApps[0].IconData != "" || coreApps[0].ExecPath != `C:\Apps\VSCode\Code.exe` {
+		if len(coreApps) != 1 || coreApps[0].IconData != "" || coreApps[0].ExecPath != editor.ExecPath || coreApps[0].BundleID != editor.BundleID {
 			t.Fatalf("expected getInstalledAppsForCore to return icon-free entries, got %+v", coreApps)
 		}
 	})

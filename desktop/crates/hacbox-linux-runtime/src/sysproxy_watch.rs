@@ -447,7 +447,7 @@ pub use imp::LinuxSystemProxyWatcher;
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     use super::*;
 
@@ -460,35 +460,29 @@ mod tests {
 
     #[test]
     fn coalescer_folds_burst_into_single_callback_and_stops_cleanly() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let fired = Arc::new(AtomicBool::new(false));
-        let c_cb = Arc::clone(&count);
-        let f_cb = Arc::clone(&fired);
+        let (tx, rx) = mpsc::channel();
+        let debounce = Duration::from_millis(60);
         let coalescer = ChangeCoalescer::start(
-            Duration::from_millis(60),
+            debounce,
             Duration::from_millis(300),
-            Arc::new(move || {
-                c_cb.fetch_add(1, Ordering::SeqCst);
-                f_cb.store(true, Ordering::Release);
-            }),
+            Arc::new(move || tx.send(()).unwrap()),
         )
         .expect("start coalescer");
 
+        // A sleep between events may exceed the entire debounce window on
+        // a busy runner, turning this test into several independent bursts.
         for _ in 0..8 {
             coalescer.notify();
-            thread::sleep(Duration::from_millis(10));
         }
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !fired.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(15));
-        }
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("first callback");
+        assert_eq!(
+            rx.recv_timeout(debounce * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
 
         coalescer.stop();
-        // Post-stop notify is ignored.
         coalescer.notify();
-        thread::sleep(Duration::from_millis(80));
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 }

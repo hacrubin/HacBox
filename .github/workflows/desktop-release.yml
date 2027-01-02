@@ -1,4 +1,4 @@
-name: Desktop Release (Windows & Linux)
+name: Desktop Release
 
 on:
   push:
@@ -25,6 +25,7 @@ on:
           - all
           - windows
           - linux
+          - macos
 
 permissions:
   contents: write
@@ -36,6 +37,8 @@ jobs:
     outputs:
       run_win: ${{ steps.plan.outputs.run_win }}
       run_linux: ${{ steps.plan.outputs.run_linux }}
+      run_macos: ${{ steps.plan.outputs.run_macos }}
+      source_commit: ${{ steps.plan.outputs.source_commit }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -44,19 +47,21 @@ jobs:
       - name: Determine desktop build targets
         id: plan
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          PLAT: ${{ inputs.platform || 'auto' }}
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
-            PLAT="${{ inputs.platform }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-            PLAT="auto"
-          fi
+          echo "source_commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          # Keep automatic releases unchanged unless macOS is explicitly selected.
+          RUN_MACOS="false"
           RUN_WIN="true"
           RUN_LINUX="true"
           if [[ "${PLAT}" == "all" ]]; then
-            RUN_WIN="true"
-            RUN_LINUX="true"
+            RUN_MACOS="true"
+          elif [[ "${PLAT}" == "macos" ]]; then
+            RUN_WIN="false"
+            RUN_LINUX="false"
+            RUN_MACOS="true"
           elif [[ "${PLAT}" == "windows" ]]; then
             RUN_WIN="true"
             RUN_LINUX="false"
@@ -66,6 +71,9 @@ jobs:
           elif [[ "${PLAT}" == "auto" && -f "release-notes/${TAG}.platforms" ]]; then
             HINT="$(tr '[:upper:]' '[:lower:]' < "release-notes/${TAG}.platforms" | tr '\r\n' ' ')"
             if [[ -n "${HINT// /}" ]]; then
+              if printf '%s\n' "${HINT}" | grep -Eiq '(^|[^a-z])(macos|darwin|all)([^a-z]|$)'; then
+                RUN_MACOS="true"
+              fi
               if printf '%s\n' "${HINT}" | grep -Eiq '(^|[^a-z])(win|windows|win32|desktop|all)([^a-z]|$)'; then
                 RUN_WIN="true"
               else
@@ -78,9 +86,12 @@ jobs:
               fi
             fi
           fi
-          echo "run_win=${RUN_WIN}" >> "${GITHUB_OUTPUT}"
-          echo "run_linux=${RUN_LINUX}" >> "${GITHUB_OUTPUT}"
-          echo "Desktop release targets for ${TAG} (mode=${PLAT}): windows=${RUN_WIN} linux=${RUN_LINUX}"
+          {
+            echo "run_win=${RUN_WIN}"
+            echo "run_linux=${RUN_LINUX}"
+            echo "run_macos=${RUN_MACOS}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Desktop release targets for ${TAG} (mode=${PLAT}): windows=${RUN_WIN} linux=${RUN_LINUX} macos=${RUN_MACOS}"
 
   build-windows:
     name: Build Windows (x64 Rust/Rune)
@@ -98,12 +109,9 @@ jobs:
       - name: Resolve version from tag
         id: ver
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
           VERSION="${TAG#v}"
           PKG_VERSION="${VERSION}"
           BUILD_NUM=""
@@ -115,12 +123,14 @@ jobs:
           fi
           SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{gsub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
           SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "pkg_version=${PKG_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "build_number=${BUILD_NUM}" >> "${GITHUB_OUTPUT}"
-          echo "display_version=${DISPLAY_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "sing_box_version=${SING_BOX_VER}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "pkg_version=${PKG_VERSION}"
+            echo "build_number=${BUILD_NUM}"
+            echo "display_version=${DISPLAY_VERSION}"
+            echo "sing_box_version=${SING_BOX_VER}"
+          } >> "${GITHUB_OUTPUT}"
           echo "Desktop release tag=${TAG} version=${VERSION} pkg_version=${PKG_VERSION} build_number=${BUILD_NUM:-none} sing-box=v${SING_BOX_VER}"
 
       - name: Set up Go 1.26
@@ -334,7 +344,6 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          VERSION="${TAG#v}"
           SOURCE_COMMIT="$(git rev-parse HEAD)"
           SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{gsub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
           SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
@@ -367,12 +376,9 @@ jobs:
       - name: Resolve version from tag
         id: ver
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
           VERSION="${TAG#v}"
           PKG_VERSION="${VERSION}"
           BUILD_NUM=""
@@ -384,12 +390,14 @@ jobs:
           fi
           SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{gsub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
           SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "pkg_version=${PKG_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "build_number=${BUILD_NUM}" >> "${GITHUB_OUTPUT}"
-          echo "display_version=${DISPLAY_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "sing_box_version=${SING_BOX_VER}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "pkg_version=${PKG_VERSION}"
+            echo "build_number=${BUILD_NUM}"
+            echo "display_version=${DISPLAY_VERSION}"
+            echo "sing_box_version=${SING_BOX_VER}"
+          } >> "${GITHUB_OUTPUT}"
           echo "Desktop release tag=${TAG} version=${VERSION} pkg_version=${PKG_VERSION} build_number=${BUILD_NUM:-none} sing-box=v${SING_BOX_VER}"
 
       - name: Set up Go 1.26
@@ -533,7 +541,6 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          VERSION="${TAG#v}"
           SOURCE_COMMIT="$(git rev-parse HEAD)"
           SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{gsub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
           SING_BOX_VER="${SING_BOX_VER:-1.14.6}"
@@ -552,4 +559,66 @@ jobs:
           name: HacBox ${{ steps.ver.outputs.tag }}
           generate_release_notes: false
           body_path: release-notes/${{ steps.ver.outputs.tag }}.md
+          files: desktop_assets/*
+
+  build-macos:
+    name: Build macOS
+    needs: plan-desktop
+    if: needs.plan-desktop.outputs.run_macos == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/macos.yml
+    with:
+      release_tag: ${{ inputs.tag || github.ref_name }}
+      build_ref: ${{ needs.plan-desktop.outputs.source_commit }}
+
+  publish-macos:
+    name: Publish macOS Release Assets
+    # Merge only after the other writers finish, including single-platform runs.
+    needs: [plan-desktop, build-macos, publish-windows, publish-linux]
+    if: ${{ !cancelled() && needs.build-macos.result == 'success' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: desktop-assets-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan-desktop.outputs.source_commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: hacbox-desktop-macos-arm64
+          path: desktop_assets
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Merge metadata & checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUIRE_WINDOWS: ${{ needs.publish-windows.result == 'success' }}
+        run: |
+          SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{sub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
+          if [[ -f "release-notes/${TAG}.platforms" ]] && grep -Eiq '(^|[^a-z])(win|windows|win32|desktop|all)([^a-z]|$)' "release-notes/${TAG}.platforms"; then
+            export REQUIRE_WINDOWS=true
+          fi
+          # Compare with the exact bytes tested by the Apple Silicon job.
+          (
+            cd desktop_assets
+            for file in "HacBox-$TAG-macos-arm64.zip" "HacBox-$TAG-macos-arm64.dmg"; do
+              test -s "$file"
+              sha256sum "$file" | diff - "$file.sha256"
+              rm "$file.sha256"
+            done
+          )
+          node scripts/desktop_release_assets.mjs macos "$TAG" "$SING_BOX_VER" "$(git rev-parse HEAD)"
+      - name: Upload macOS assets to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: HacBox ${{ env.TAG }}
+          generate_release_notes: false
+          body_path: release-notes/${{ env.TAG }}.md
           files: desktop_assets/*

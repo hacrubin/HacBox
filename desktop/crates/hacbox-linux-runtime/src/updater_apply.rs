@@ -571,7 +571,9 @@ mod tests {
     #[test]
     fn plans_appimage_swap_and_non_writable_fallback_and_deb_pkexec() {
         let req = UpdateApplyRequest {
+            current_version: "0.3.0".into(),
             package_path: PathBuf::from("/home/u/.config/HacBox/updates/HacBox.AppImage"),
+            sha256: String::new(),
             target_version: "0.3.1".into(),
             updates_dir: PathBuf::from("/home/u/.config/HacBox/updates"),
             data_dir: PathBuf::from("/home/u/.config/HacBox"),

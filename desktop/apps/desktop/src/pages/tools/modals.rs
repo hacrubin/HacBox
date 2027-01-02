@@ -106,6 +106,7 @@ pub fn view_active_modal(
 
     let _gpu_scope = ModalGpuScope::enter(cx.renderer_kind().is_gpu());
     let mut modal_layer: Vec<El> = Vec::new();
+    let guide_width = (cx.window_width() - 32.0).clamp(320.0, 576.0);
     match &state.modal {
         ActiveModal::None => {}
         ActiveModal::AgentAudit(audit) => {
@@ -218,6 +219,11 @@ pub fn view_active_modal(
                 &mut modal_layer,
             );
         }
+        ActiveModal::ServiceRecovery | ActiveModal::PrivilegePrompt { .. }
+            if !state.tun_supported() && !state.bridge_supported() =>
+        {
+            view_mode_guide_modal(state, theme, s, guide_width, &mut modal_layer);
+        }
         ActiveModal::ServiceRecovery => {
             view_privilege_prompt_modal(state, false, theme, s, &mut modal_layer);
         }
@@ -251,10 +257,14 @@ pub fn view_active_modal(
         ActiveModal::TrafficFilter => {
             settings_tools_modals::view_traffic_filter_modal(state, theme, s, &mut modal_layer);
         }
-        ActiveModal::Onboarding => view_onboarding_modal(state, theme, s, &mut modal_layer),
+        ActiveModal::Onboarding => {
+            view_onboarding_modal(state, theme, s, guide_width, &mut modal_layer)
+        }
         ActiveModal::StartupUpdate => view_startup_update_modal(state, theme, s, &mut modal_layer),
         ActiveModal::StylePicker => view_style_picker_modal(state, theme, s, &mut modal_layer),
-        ActiveModal::ModeGuide => view_mode_guide_modal(state, theme, s, &mut modal_layer),
+        ActiveModal::ModeGuide => {
+            view_mode_guide_modal(state, theme, s, guide_width, &mut modal_layer)
+        }
         ActiveModal::Confirm(cfg) => {
             let cmd = cfg.on_confirm.clone();
             let spec = ModalSheetSpec::new("modal-confirm", &cfg.title, true).width(400.0);
@@ -312,18 +322,21 @@ pub fn view_active_modal(
 }
 
 // ---------------------------------------------------------------------------
-// 2-Step Onboarding Wizard (576pt Mode Education + 3-Preset Radio Picker)
+// Two-step onboarding with platform-specific connection choices.
 // ---------------------------------------------------------------------------
 
 fn view_onboarding_modal(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
+    width: f32,
     layer: &mut Vec<El>,
 ) {
     let t = &theme.tokens;
     let is_en = s.locale == ResolvedLocale::En;
-    let has_bridge = state.bridge_supported();
+    let isolated = state.launch.isolates_macos_proxy(state.platform);
+    let has_bridge = state.platform != PlatformKind::MacOS && !isolated && state.bridge_supported();
+    let is_mac = state.platform == PlatformKind::MacOS;
     let step = state.modal_edits.onboarding_step.min(1);
 
     let step_dots = row()
@@ -356,12 +369,16 @@ fn view_onboarding_modal(
         let mut cards: Vec<(HacGlyph, &str, &str, &str)> = vec![(
             HacGlyph::LocalProxy,
             s.system_proxy,
-            if is_en {
-                "Browsers & Apps"
-            } else {
-                "浏览器与常规软件"
+            match s.locale {
+                ResolvedLocale::En => "Browsers & Apps",
+                ResolvedLocale::ZhTw => "瀏覽器與一般應用程式",
+                ResolvedLocale::ZhCn => "浏览器与常规软件",
             },
-            if is_en {
+            if isolated {
+                s.macos_isolated_proxy
+            } else if is_mac {
+                s.macos_system_hint
+            } else if is_en {
                 "Routes browsers and proxy-aware desktop apps with zero driver overhead."
             } else {
                 "为浏览器及支持系统代理的软件配置本地端口，无需驱动、零额外开销。"
@@ -379,20 +396,34 @@ fn view_onboarding_modal(
                 },
             ));
         }
-        cards.push((
-            HacGlyph::Bolt,
-            s.tun_mode,
-            if is_en {
-                "Full-Device NIC"
-            } else {
-                "全机虚拟网卡"
-            },
-            if is_en {
-                "Creates a virtual network adapter to capture all system traffic including UDP."
-            } else {
-                "建立虚拟网卡接管整机流量（含未知子进程与 UDP），适合全机兜底场景。"
-            },
-        ));
+        if !isolated && state.tun_supported() {
+            cards.push((
+                HacGlyph::Bolt,
+                s.tun_mode,
+                if is_mac {
+                    s.macos_network_service
+                } else if is_en {
+                    "Full-Device NIC"
+                } else {
+                    "全机虚拟网卡"
+                },
+                if is_mac {
+                    s.macos_tun_scope
+                } else if is_en {
+                    "Creates a virtual network adapter to capture all system traffic including UDP."
+                } else {
+                    "建立虚拟网卡接管整机流量（含未知子进程与 UDP），适合全机兜底场景。"
+                },
+            ));
+        }
+        if state.platform == PlatformKind::MacOS {
+            cards.push((
+                HacGlyph::Connections,
+                s.local_proxy,
+                "HTTP / SOCKS",
+                s.macos_local_hint,
+            ));
+        }
 
         for (glyph, title, badge, desc) in cards {
             body.push(
@@ -486,36 +517,64 @@ fn view_onboarding_modal(
                 true,
             ));
         }
-        presets.push((
-            OnboardingPreset::SysOnly,
-            if is_en {
-                "System Proxy Only"
-            } else {
-                "仅系统代理"
-            },
-            s.onboarding_preset_no_uac,
-            if is_en {
-                "Lightweight browser & app proxy without installing any background service."
-            } else {
-                "零权限、零驱动开销，适合纯浏览器与常规桌面软件使用。"
-            },
-            false,
-        ));
-        presets.push((
-            OnboardingPreset::TunOnly,
-            if is_en {
-                "TUN Mode Only"
-            } else {
-                "仅 TUN 虚拟网卡"
-            },
-            s.onboarding_preset_whole_machine,
-            if is_en {
-                "Captures every process & UDP stream via a system virtual network interface."
-            } else {
-                "全机接管所有进程与 UDP 流量，适合外服游戏或复杂网络环境。"
-            },
-            true,
-        ));
+        if !is_mac {
+            presets.push((
+                OnboardingPreset::SysOnly,
+                if is_en {
+                    "System Proxy Only"
+                } else {
+                    "仅系统代理"
+                },
+                s.onboarding_preset_no_uac,
+                if is_en {
+                    "Lightweight browser & app proxy without installing any background service."
+                } else {
+                    "零权限、零驱动开销，适合纯浏览器与常规桌面软件使用。"
+                },
+                false,
+            ));
+            presets.push((
+                OnboardingPreset::TunOnly,
+                if is_en {
+                    "TUN Mode Only"
+                } else {
+                    "仅 TUN 虚拟网卡"
+                },
+                s.onboarding_preset_whole_machine,
+                if is_en {
+                    "Captures every process & UDP stream via a system virtual network interface."
+                } else {
+                    "全机接管所有进程与 UDP 流量，适合外服游戏或复杂网络环境。"
+                },
+                true,
+            ));
+        } else if !isolated {
+            presets.push((
+                OnboardingPreset::SysOnly,
+                s.system_proxy,
+                s.onboarding_preset_recommended,
+                s.macos_system_hint,
+                false,
+            ));
+        }
+        if is_mac && !isolated && state.tun_supported() {
+            presets.push((
+                OnboardingPreset::TunOnly,
+                s.macos_tun_preset,
+                s.macos_network_service,
+                s.macos_tun_scope,
+                true,
+            ));
+        }
+        if is_mac {
+            presets.push((
+                OnboardingPreset::LocalOnly,
+                s.local_proxy,
+                "HTTP / SOCKS",
+                s.macos_local_hint,
+                false,
+            ));
+        }
 
         let mut needs_elev = false;
         for (idx, (preset, title, tag, desc, elev)) in presets.into_iter().enumerate() {
@@ -594,17 +653,19 @@ fn view_onboarding_modal(
 
         let bridge_auth =
             selected == OnboardingPreset::SysAndBridge && state.bridge_needs_service();
-        let require_auth = bridge_auth
-            || (needs_elev
-                && !state.privilege.tun_ready
-                && !(selected == OnboardingPreset::SysAndBridge
-                    && state.platform == PlatformKind::Linux));
+        let require_auth = if selected == OnboardingPreset::SysAndBridge {
+            state.win_bridge_needs_auth()
+        } else {
+            needs_elev && !state.privilege.tun_ready
+        };
         if require_auth {
             body.push(inline_alert_banner(
                 theme,
                 AlertTone::Warning,
                 None,
-                if bridge_auth && state.privilege.service_installed {
+                if is_mac {
+                    s.macos_network_approval(state.privilege.service_installed).0
+                } else if bridge_auth && state.privilege.service_installed {
                     s.bridge_update_linux
                 } else if is_en {
                     "This preset requires core elevation. Clicking Start will request one-time authorization."
@@ -644,6 +705,15 @@ fn view_onboarding_modal(
                 false,
                 move |st: &mut HacAppState| {
                     let chosen = st.modal_edits.onboarding_preset;
+                    if is_mac && require_auth {
+                        // Leave the user's existing intake intact until macOS
+                        // has approved the requested component.
+                        st.close_modal();
+                        st.dispatch(AppCommand::ManageMacNetwork {
+                            action: crate::commands::MacNetworkAction::ApplyPreset,
+                        });
+                        return;
+                    }
                     match chosen {
                         OnboardingPreset::SysAndBridge => {
                             st.settings.system_proxy_enabled = true;
@@ -655,10 +725,11 @@ fn view_onboarding_modal(
                             st.settings.win_bridge_enabled = false;
                             st.settings.tun_enabled = false;
                         }
-                        OnboardingPreset::TunOnly => {
+                        OnboardingPreset::LocalOnly | OnboardingPreset::TunOnly => {
                             st.settings.system_proxy_enabled = false;
                             st.settings.win_bridge_enabled = false;
-                            st.settings.tun_enabled = true;
+                            st.settings.tun_enabled =
+                                chosen == OnboardingPreset::TunOnly && st.tun_supported();
                         }
                     }
                     st.dispatch(AppCommand::SaveSettings {
@@ -686,7 +757,7 @@ fn view_onboarding_modal(
         "modal-onboarding",
         s.onboarding_title,
         None,
-        576.0,
+        width,
         Some(580.0),
         body,
         footer,
@@ -941,12 +1012,38 @@ fn view_mode_guide_modal(
     state: &HacAppState,
     theme: &HacTheme,
     s: &'static UiStrings,
+    width: f32,
     layer: &mut Vec<El>,
 ) {
     let t = &theme.tokens;
     let is_windows = state.platform == PlatformKind::Windows;
 
     let (modes, combo_label, combo_body, tip_label, tip_body, rerun_label) = match s.locale {
+        _ if state.platform == PlatformKind::MacOS => (
+            {
+                let mut modes = Vec::new();
+                if state.tun_supported() {
+                    modes.push(GuideModeItem {
+                        glyph: HacGlyph::Bolt,
+                        title: s.tun_mode,
+                        badge: s.macos_network_service,
+                        badge_accent: Some(t.primary),
+                        summary: s.macos_tun_scope,
+                        detail: s.macos_network_hint,
+                    });
+                }
+                modes
+            },
+            s.system_proxy,
+            s.macos_system_hint,
+            s.local_proxy,
+            s.macos_local_hint,
+            match s.locale {
+                ResolvedLocale::En => "Run setup again",
+                ResolvedLocale::ZhTw => "重新設定引導",
+                ResolvedLocale::ZhCn => "重新配置引导",
+            },
+        ),
         ResolvedLocale::En => {
             let mut m = vec![GuideModeItem {
                 glyph: HacGlyph::LocalProxy,
@@ -1212,7 +1309,7 @@ fn view_mode_guide_modal(
             |st: &mut HacAppState| st.close_modal(),
         ));
 
-    let spec = ModalSheetSpec::new("modal-mode-guide", s.usage_guide_title, true).width(576.0);
+    let spec = ModalSheetSpec::new("modal-mode-guide", s.usage_guide_title, true).width(width);
     modal_sheet(
         theme,
         &spec,
@@ -1232,8 +1329,17 @@ fn view_privilege_prompt_modal(
 ) {
     let is_linux = state.platform == PlatformKind::Linux;
     let retry = matches!(state.modal, ActiveModal::ServiceRecovery);
+    let service_busy = state.platform == PlatformKind::MacOS
+        && !retry
+        && !for_winbridge
+        && crate::commands::mac_network_in_use(&state.status);
+    let (mac_desc, mac_cta) = s.macos_network_approval(state.privilege.service_installed);
     let desc = if retry {
         s.service_retry_body
+    } else if service_busy {
+        s.macos_network_in_use
+    } else if state.platform == PlatformKind::MacOS {
+        mac_desc
     } else if is_linux {
         if for_winbridge {
             if state.privilege.service_installed {
@@ -1254,6 +1360,8 @@ fn view_privilege_prompt_modal(
 
     let cta_label = if retry {
         s.service_retry_button
+    } else if state.platform == PlatformKind::MacOS {
+        mac_cta
     } else if is_linux {
         if for_winbridge && state.privilege.service_installed {
             s.bridge_reinstall_linux
@@ -1291,7 +1399,7 @@ fn view_privilege_prompt_modal(
             Some(HacGlyph::Key),
             PrismButtonVariant::Primary,
             PrismButtonSize::Md,
-            false,
+            service_busy,
             move |st: &mut HacAppState| {
                 if retry {
                     st.clear_service_retry();
@@ -1299,7 +1407,11 @@ fn view_privilege_prompt_modal(
                     return;
                 }
                 st.close_modal();
-                if st.platform == PlatformKind::Linux && for_winbridge {
+                if st.platform == PlatformKind::MacOS {
+                    st.dispatch(AppCommand::ManageMacNetwork {
+                        action: crate::commands::MacNetworkAction::Enable,
+                    });
+                } else if st.platform == PlatformKind::Linux && for_winbridge {
                     st.dispatch(AppCommand::AuthorizeBridge { enable_after: true });
                 } else {
                     st.dispatch(AppCommand::InstallService);
@@ -1312,6 +1424,8 @@ fn view_privilege_prompt_modal(
         "modal-privilege-prompt",
         if retry {
             s.service_retry_title
+        } else if state.platform == PlatformKind::MacOS {
+            s.macos_network_service
         } else {
             s.priv_prompt_title
         },

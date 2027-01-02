@@ -97,7 +97,7 @@ func (e *Engine) newBaseContext() context.Context {
 	ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
 	return box.Context(
 		ctx,
-		include.InboundRegistry(),
+		platformInbounds(include.InboundRegistry()),
 		outboundgroup.NewOutboundRegistry(),
 		outboundgroup.NewEndpointRegistry(),
 		agentmcp.DNSRegistry{DNSTransportRegistry: coreruntime.WrapDNSTransportRegistry(include.DNSTransportRegistry())},
@@ -158,14 +158,17 @@ func (e *Engine) Start(configJson string) error {
 
 // StartWithController keeps device-local credentials out of previews and probes.
 func (e *Engine) StartWithController(configJson string, external controller.Settings) error {
-	return e.startWithProfiles(configJson, external, controller.RuntimeProfiles{}, false)
+	return e.startWithProfiles(configJson, external, controller.RuntimeProfiles{}, false, nil)
 }
 
-func (e *Engine) StartWithProfiles(configJson string, external controller.Settings, profiles controller.RuntimeProfiles) error {
-	return e.startWithProfiles(configJson, external, profiles, true)
+// The lease callback belongs to this instance, including during shutdown.
+type tunLostHandler func(error)
+
+func (e *Engine) StartWithProfiles(configJson string, external controller.Settings, profiles controller.RuntimeProfiles, onTunLost func(error)) error {
+	return e.startWithProfiles(configJson, external, profiles, true, onTunLost)
 }
 
-func (e *Engine) startWithProfiles(configJson string, external controller.Settings, profiles controller.RuntimeProfiles, labelsResolved bool) error {
+func (e *Engine) startWithProfiles(configJson string, external controller.Settings, profiles controller.RuntimeProfiles, labelsResolved bool, onTunLost tunLostHandler) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -174,6 +177,9 @@ func (e *Engine) startWithProfiles(configJson string, external controller.Settin
 	}
 
 	ctx, cancel := context.WithCancel(e.newBaseContext())
+	if onTunLost != nil {
+		ctx = service.ContextWith[tunLostHandler](ctx, onTunLost)
+	}
 	opts, err := parseSingBoxOptions(ctx, configJson)
 	if err != nil {
 		cancel()

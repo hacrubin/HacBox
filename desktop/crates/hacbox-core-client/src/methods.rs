@@ -86,11 +86,12 @@ pub mod rpc_method {
     pub const LOGS_CLEAR: &str = "logs/clear";
     pub const EGRESS_INSPECT: &str = "egress/inspect";
 
-    // Installed apps, privilege & backup (9)
+    // Installed apps, privilege & backup (10)
     pub const APPS_INSTALLED: &str = "apps/installed";
     pub const APPS_RUNNING: &str = "apps/running";
     pub const APPS_BUNDLES: &str = "apps/bundles";
     pub const APPS_SYNC_LOCAL_TOOL: &str = "apps/syncLocalTool";
+    pub const APPS_MIGRATE_LOCAL_TOOLS: &str = "apps/migrateLocalTools";
     pub const PRIVILEGE_STATUS: &str = "privilege/status";
     pub const PRIVILEGE_INSTALL: &str = "privilege/install";
     pub const PRIVILEGE_UNINSTALL: &str = "privilege/uninstall";
@@ -124,7 +125,7 @@ pub mod rpc_method {
     pub const REMOTE_MCP_ROTATE: &str = "agent/remote/rotate";
     pub const REMOTE_MCP_COPY: &str = "agent/remote/copy";
 
-    pub const ALL: [&str; 96] = [
+    pub const ALL: [&str; 97] = [
         REMOTE_MCP_STATUS,
         REMOTE_MCP_UPDATE,
         REMOTE_MCP_ROTATE,
@@ -203,6 +204,7 @@ pub mod rpc_method {
         APPS_RUNNING,
         APPS_BUNDLES,
         APPS_SYNC_LOCAL_TOOL,
+        APPS_MIGRATE_LOCAL_TOOLS,
         PRIVILEGE_STATUS,
         PRIVILEGE_INSTALL,
         PRIVILEGE_UNINSTALL,
@@ -227,11 +229,12 @@ pub mod rpc_method {
 pub const DEFAULT_RPC_TIMEOUT_MS: u64 = 35_000;
 pub const LONG_RUNNING_RPC_TIMEOUT_MS: u64 = 90_000;
 
-/// Lifecycle and remote access management are reserved for trusted desktop code.
+/// Lifecycle, profile migration and remote access management are reserved for trusted desktop code.
 pub fn is_reserved_desktop_method(method: &str) -> bool {
     matches!(
         method,
         rpc_method::CORE_PREPARE_BACKGROUND
+            | rpc_method::APPS_MIGRATE_LOCAL_TOOLS
             | rpc_method::CORE_CANCEL_BACKGROUND
             | rpc_method::CORE_EXIT_BACKGROUND
             | rpc_method::REMOTE_MCP_STATUS
@@ -244,6 +247,9 @@ pub fn is_reserved_desktop_method(method: &str) -> bool {
 /// Default timeout per RPC method (fixing `ruleset/updateAll` vs legacy `rules/updateRuleSets`).
 pub fn default_timeout_ms(method: &str) -> u64 {
     match method {
+        // The Mac administrator dialog can stay open for two minutes.
+        #[cfg(target_os = "macos")]
+        rpc_method::PRIVILEGE_INSTALL | rpc_method::PRIVILEGE_UNINSTALL => 150_000,
         rpc_method::CORE_START
         | rpc_method::POLICY_TEST_GROUP
         | rpc_method::URLTEST_BATCH
@@ -497,6 +503,9 @@ mod tests {
         );
         assert!(is_reserved_desktop_method(
             rpc_method::CORE_PREPARE_BACKGROUND
+        ));
+        assert!(is_reserved_desktop_method(
+            rpc_method::APPS_MIGRATE_LOCAL_TOOLS
         ));
         assert!(!is_reserved_desktop_method(rpc_method::STATE_GET));
     }

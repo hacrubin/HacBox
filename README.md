@@ -1,11 +1,11 @@
 <div align="center">
   <h1>HacBox</h1>
-  <p><strong>现代化跨平台代理客户端 · 纯 Rust 原生桌面端（Windows / Linux）与 Android 原生端</strong></p>
+  <p><strong>现代化跨平台代理客户端 · Rust 原生桌面端（Windows / Linux / macOS）与 Android 原生端</strong></p>
   <p>
     <a href="https://hacrubin.github.io/HacBox/"><img alt="Website" src="https://img.shields.io/badge/Website-HacBox-007AFF?style=flat-square" /></a>
     <a href="https://hacrubin.github.io/HacBox/docs/"><img alt="Docs" src="https://img.shields.io/badge/Docs-使用文档-34C759?style=flat-square" /></a>
     <a href="https://github.com/hacrubin/HacBox/releases"><img alt="Release" src="https://img.shields.io/github/v/release/hacrubin/HacBox?style=flat-square&color=007AFF" /></a>
-    <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20Linux-34C759?style=flat-square" />
+    <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20Linux%20%7C%20macOS-34C759?style=flat-square" />
     <img alt="Core" src="https://img.shields.io/badge/Core-sing--box-5856D6?style=flat-square" />
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-orange?style=flat-square" /></a>
     <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
@@ -31,7 +31,7 @@
   </picture>
 </p>
 
-**HacBox** 是一款基于 **sing-box** 内核打造的现代跨平台代理客户端：桌面端采用纯 Rust 原生架构（基于 `Rune` 渲染，无 Electron / WebView 额外开销），移动端采用 Jetpack Compose 原生构建，在 **Android**、**Windows** 与 **Linux** 上提供简洁、统一、顺滑、低占用的使用体验。
+**HacBox** 是一款基于 **sing-box** 内核打造的现代跨平台代理客户端：桌面端采用纯 Rust 原生架构（基于 `Rune` 渲染，无 Electron / WebView 额外开销），移动端采用 Jetpack Compose 原生构建，在 **Android**、**Windows**、**Linux** 与 **macOS** 上提供简洁、统一、顺滑、低占用的使用体验。
 
 ---
 
@@ -55,6 +55,7 @@
 - **多平台流量接管**：
   - **Windows**：支持系统代理、无需虚拟网卡的 **按应用透明代理（WinDivert）**（内置常用应用包、进程/路径多方式选择与开发工具一键代理同步，休眠唤醒与切网自动恢复），以及支持分应用过滤的 **TUN 模式**。
   - **Linux**：支持系统代理、**按应用透明代理** 与 **TUN 模式**。
+  - **macOS** 支持系统代理、本地 HTTP / SOCKS 混合端口、按进程分流和开发工具代理。[网络后台服务](docs/macos.md)为 **TUN 模式**提供权限，也能减少切换系统代理时的授权提示。
   - **Android**：支持 **VPN (TUN)**（Wi-Fi 与移动网络无感切换、自适应 IPv6）、**分应用代理**（绕过 / 仅代理双模式独立持久化）、本地混合代理、主屏快捷开关与系统快捷设置磁贴。
 
 ### 内嵌 Tailscale、AI Agent 原生接入（CLI / MCP）与模块化云同步
@@ -81,17 +82,18 @@ HacBox 提供两种代理模式，可在设置中随时切换：
 
 1. **开启策略组模式**
    - **Android**：进入「设置 → 入站设置 → 代理模式」，选择 **策略组模式**。
-   - **Windows / Linux**：进入「设置 → 系统集成 → 代理模式」，切换为 **策略组**。
+   - **Windows / Linux / macOS**：进入「设置 → 系统集成 → 代理模式」，切换为 **策略组**。
 2. **新建专用出口策略组**
    - 进入「代理」（桌面端「代理节点」）页，点击 **新建策略组**（例如创建 `日本出口`、`美国出口`），勾选所需节点或填写地区筛选条件，选择手动选择 / 自动优选 / 故障转移模式并选定出口节点。
 3. **为应用添加分流规则**
    - 确认首页出站模式为 **规则**，进入「工具 → 路由」点击新建规则：
-     - 在 **选择应用** 中勾选目标应用（Android 按已安装应用选择；Windows / Linux 可按已安装应用、运行中进程或进程路径正则匹配）；
+     - 在 **选择应用** 中勾选目标应用（Android 按已安装应用选择；Windows / Linux / macOS 可按已安装应用、运行中进程或进程路径正则匹配）；
      - 将 **出站动作 / 目标出站** 设为刚创建的策略组（如 `日本出口`）；
      - 保持该条规则位于更宽泛的通用规则上方（规则按自上而下顺序匹配）；也可直接在「编辑策略组 → 关联路由规则」中快速批量勾选。
 4. **确认流量接管方式**
    - **Android**：保持默认的 **VPN (TUN)** 模式，且不要在「分应用代理」中绕过该应用。
    - **Windows / Linux**：开启 **透明代理**（勾选对应应用/进程）或开启 **TUN 模式**。
+   - **macOS** 可直接开启系统代理，或在目标应用中填写 `127.0.0.1` 和混合代理端口。需要 TUN 或希望避免反复授权时，先断开连接，再进入“设置 → 系统与性能 → 网络后台服务”，点击“安装并授权”或“重新授权”。
 
 > **提示**：切回首页仪表盘后，点击顶部策略组名称即可在多个策略组间快速切换查看各自的出口 IP 与城市地标；不同订阅还支持在编辑订阅时绑定各自独立的「路由方案」。完整图文教程请参阅 [HacBox 使用文档](https://hacrubin.github.io/HacBox/docs/)。
 
@@ -106,6 +108,7 @@ HacBox 提供两种代理模式，可在设置中随时切换：
 | **Android** | `HacBox-v*-arm64-v8a.apk` | 支持 Android 8.0 及以上系统 |
 | **Windows** | `HacBox-v*-win-x64.msi` / `.zip` | 支持 Windows 10 / 11 (x64)，提供 MSI 安装包与便携 ZIP，支持应用内原地更新 |
 | **Linux** | `HacBox-v*-linux-x64.AppImage` / `.deb` / `.tar.gz` | 支持主流 Linux x64 发行版 |
+| **macOS（预览）** | [从源码构建](docs/macos.md) | macOS 13 及以上，仅支持 Apple Silicon（ARM64），提供 ZIP 和 DMG |
 
 ---
 

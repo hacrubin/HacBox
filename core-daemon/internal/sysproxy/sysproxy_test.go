@@ -1,9 +1,23 @@
 package sysproxy
 
 import (
+	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/hacrubin/hacbox/core-daemon/internal/mactun/protocol"
 )
+
+func TestNetworkServiceAcceptsCompleteBypassList(t *testing.T) {
+	extra := make([]string, maxCustomBypassEntries)
+	for i := range extra {
+		extra[i] = fmt.Sprintf("*.office-%d.example.org", i)
+	}
+	req := protocol.ProxyConfig{Port: 2080, Bypass: MergeBypassDomains(extra)}
+	if err := req.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestSystemProxyDefaultsAndExplicitExtras(t *testing.T) {
 	got := MergeBypassDomains(nil)

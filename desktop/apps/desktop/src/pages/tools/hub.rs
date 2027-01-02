@@ -362,20 +362,22 @@ fn build_master_rail(
         ));
     }
 
-    group2.push((
-        active == NavPage::AppProxy,
-        tool_rail_row(
-            theme,
-            "tools-rail-app-proxy",
-            HacGlyph::Bolt,
-            s.tun_app_proxy_title,
-            Some(tun_val.as_str()),
-            None,
+    if state.tun_supported() {
+        group2.push((
             active == NavPage::AppProxy,
-            is_split,
-            NavPage::AppProxy,
-        ),
-    ));
+            tool_rail_row(
+                theme,
+                "tools-rail-app-proxy",
+                HacGlyph::Bolt,
+                s.tun_app_proxy_title,
+                Some(tun_val.as_str()),
+                None,
+                active == NavPage::AppProxy,
+                is_split,
+                NavPage::AppProxy,
+            ),
+        ));
+    }
 
     group2.push((
         active == NavPage::Tailscale,
