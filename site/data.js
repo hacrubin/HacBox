@@ -96,6 +96,24 @@ export const WINBRIDGE_RUNNING = [
 
 export const RELEASES = [
   {
+    version: 'v0.3.3.1',
+    badgeZh: 'Android / Windows / Linux',
+    badgeEn: 'Android, Windows & Linux',
+    platform: 'all',
+    titleZh: 'v0.3.3 修复版：Android 8–12 启动闪退修复与桌面端字体清晰度优化',
+    titleEn: 'v0.3.3 Hotfix: Android 8–12 Launch Crash Fix & Sharper Desktop Fonts',
+    notesZh: [
+      '本版本为 <code>v0.3.3</code> 的常规问题修复版，无新增大功能。如当前使用 <code>v0.3.3</code> 正常、未遇到以下问题，可以跳过更新。',
+      '<strong>修复 Android 8–12 冷启动闪退</strong>：隔离底栏高版本着色器依赖，解决 Android 8–12（API 26–32）设备启动即崩溃的问题（#28），并在构建与发版流程补充低版本兼容校验。',
+      '<strong>优化桌面端字体清晰度</strong>：Windows 启用原生 ClearType、Linux 启用字形自动微调，改善界面文字偏糊的观感（#27）。'
+    ],
+    notesEn: [
+      'Maintenance hotfix for <code>v0.3.3</code> with no major new features. If <code>v0.3.3</code> is already working smoothly for you without the issues below, you can skip this update.',
+      '<strong>Fixed Android 8–12 Cold-Start Crash</strong>: Isolated high-API bottom-dock shader dependencies to resolve startup crashes on Android 8–12 (API 26–32, #28) and added automated low-API compatibility checks to CI and release builds.',
+      '<strong>Sharper Desktop Fonts</strong>: Enabled native ClearType on Windows and hinted autohinting on Linux to resolve blurry desktop typography (#27).'
+    ]
+  },
+  {
     version: 'v0.3.3',
     badgeZh: 'Android / Windows / Linux',
     badgeEn: 'Android, Windows & Linux',

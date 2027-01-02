@@ -7,15 +7,15 @@
     "README.md",
     "README.en.md"
   ],
-  "imageSize": 100,
+  "imageSize": 52,
   "commit": false,
   "commitConvention": "angular",
   "commitType": "docs",
-  "contributorsPerLine": 5,
+  "contributorsPerLine": 11,
   "contributorsSortAlphabetically": false,
   "linkToUsage": false,
   "skipCi": true,
-  "badgeTemplate": "<a href=\"#contributors\"><img alt=\"All Contributors\" src=\"https://img.shields.io/badge/All%20Contributors-<%= contributors.length %>-007AFF?style=flat-square\" /></a>",
+  "badgeTemplate": "<a href=\"#contributors\"><img alt=\"Contributors\" src=\"https://img.shields.io/badge/Contributors-<%= contributors.length %>-007AFF?style=flat-square\" /></a>",
   "contributors": [
     {
       "login": "WenSu577",
@@ -108,6 +108,115 @@
       "name": "necrosn",
       "avatar_url": "https://avatars.githubusercontent.com/u/72331367?v=4",
       "profile": "https://github.com/necrosn",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "BitComing",
+      "name": "BitCom",
+      "avatar_url": "https://avatars.githubusercontent.com/u/68539160?v=4",
+      "profile": "https://github.com/BitComing",
+      "contributions": [
+        "bug"
+      ]
+    },
+    {
+      "login": "THINK37",
+      "name": "THINK37",
+      "avatar_url": "https://avatars.githubusercontent.com/u/98004940?v=4",
+      "profile": "https://github.com/THINK37",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "ssgdplw",
+      "name": "ssgdplw",
+      "avatar_url": "https://avatars.githubusercontent.com/u/66963618?v=4",
+      "profile": "https://github.com/ssgdplw",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "85szhrnb",
+      "name": "85szhrnb",
+      "avatar_url": "https://avatars.githubusercontent.com/u/3739312?v=4",
+      "profile": "https://github.com/85szhrnb",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "EhViewer1",
+      "name": "灰太狼不吃羊",
+      "avatar_url": "https://avatars.githubusercontent.com/u/155246681?v=4",
+      "profile": "https://github.com/EhViewer1",
+      "contributions": [
+        "bug"
+      ]
+    },
+    {
+      "login": "jimmy-yao",
+      "name": "jimmy-yao",
+      "avatar_url": "https://avatars.githubusercontent.com/u/8335324?v=4",
+      "profile": "https://github.com/jimmy-yao",
+      "contributions": [
+        "bug"
+      ]
+    },
+    {
+      "login": "Jacksmalse",
+      "name": "Jacksmalse",
+      "avatar_url": "https://avatars.githubusercontent.com/u/184259777?v=4",
+      "profile": "https://github.com/Jacksmalse",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "humuchen",
+      "name": "humuchen",
+      "avatar_url": "https://avatars.githubusercontent.com/u/21240583?v=4",
+      "profile": "https://github.com/humuchen",
+      "contributions": [
+        "ideas"
+      ]
+    },
+    {
+      "login": "uni-earth",
+      "name": "The Earth",
+      "avatar_url": "https://avatars.githubusercontent.com/u/176719848?v=4",
+      "profile": "https://github.com/uni-earth",
+      "contributions": [
+        "bug",
+        "ideas"
+      ]
+    },
+    {
+      "login": "RomanusDev",
+      "name": "RomanusDev",
+      "avatar_url": "https://avatars.githubusercontent.com/u/342985052?v=4",
+      "profile": "https://github.com/RomanusDev",
+      "contributions": [
+        "bug"
+      ]
+    },
+    {
+      "login": "Augus1217",
+      "name": "Augus",
+      "avatar_url": "https://avatars.githubusercontent.com/u/143937219?v=4",
+      "profile": "https://github.com/Augus1217",
+      "contributions": [
+        "doc"
+      ]
+    },
+    {
+      "login": "qianyiqq",
+      "name": "qianyiqq",
+      "avatar_url": "https://avatars.githubusercontent.com/u/32322194?v=4",
+      "profile": "https://github.com/qianyiqq",
       "contributions": [
         "ideas"
       ]

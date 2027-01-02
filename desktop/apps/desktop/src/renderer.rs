@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use rune::{CpuFirst, PrewarmEffects, RenderTier, RendererKind};
+use rune::{CpuFirst, FontSmoothing, PrewarmEffects, RenderTier, RendererKind};
 
 /// User-selectable rendering engine preference (`Settings › Appearance › Rendering Engine`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -526,6 +526,37 @@ pub const fn launch_prewarm_effects() -> PrewarmEffects {
     PrewarmEffects::NONE
 }
 
+/// Selects the sharpest OS-native Rune [`FontSmoothing`] mode for each desktop target:
+///
+/// - **Windows**: [`FontSmoothing::ClearType`] — native DirectWrite `CLEARTYPE_3x1` with
+///   `DWRITE_GRID_FIT_MODE_ENABLED`, Microsoft's 5-tap LCD FIR filter, Skia per-channel gamma,
+///   and hardware dual-source blending (`DUAL_SOURCE_BLENDING`, backed by precompiled SPIR-V on
+///   Windows Vulkan and precompiled DXBC on DX12). Automatically honours per-monitor
+///   `IDWriteFactory::CreateMonitorRenderingParams` (`RGB`, auto-swapped `BGR`, or `Flat` ->
+///   grayscale `DirectWrite`), draws grayscale inside translucent/opacity layers, and falls back
+///   cleanly to native `DirectWrite` grayscale on CPU-first Frame 1 / `CpuPainter` (`0 NeedsGpu`)
+///   or GPUs without dual-source blending.
+/// - **Linux**: [`FontSmoothing::Hinted`] — FreeType-compatible light vertical stem/blue-zone
+///   autohinting (`rune-font/autohint`, covering both TrueType `glyf` such as bundled Inter and
+///   OpenType `CFF`/`CFF2` such as `Noto Sans CJK` / `Source Han Sans`) with whole-pixel pens and
+///   Linux Chromium Skia gamma, matching Linux Chromium without subpixel color fringing on
+///   Wayland/X11/GLES/fractional DPI.
+/// - **macOS** (future seam): [`FontSmoothing::On`] — native CoreText font smoothing.
+pub const fn launch_font_smoothing() -> FontSmoothing {
+    #[cfg(target_os = "windows")]
+    {
+        FontSmoothing::ClearType
+    }
+    #[cfg(target_os = "macos")]
+    {
+        FontSmoothing::On
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        FontSmoothing::Hinted
+    }
+}
+
 /// Fast-path `on_frame_drawn` confirmation hook (1ns atomic no-op once settled).
 pub fn confirm_renderer_frame(active_renderer: RendererKind, render_tier: Option<RenderTier>) {
     let cur = ProbeState::from_u8(PROBE_FAST.load(Ordering::Acquire));
@@ -710,5 +741,16 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(BOOT_MARKER_FILE)).unwrap(), b"a");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_font_smoothing_matches_target_platform() {
+        let mode = launch_font_smoothing();
+        #[cfg(target_os = "windows")]
+        assert_eq!(mode, FontSmoothing::ClearType);
+        #[cfg(target_os = "macos")]
+        assert_eq!(mode, FontSmoothing::On);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert_eq!(mode, FontSmoothing::Hinted);
     }
 }

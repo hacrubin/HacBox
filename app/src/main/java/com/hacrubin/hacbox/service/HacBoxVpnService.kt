@@ -26,6 +26,7 @@ import java.net.DatagramSocket
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.Socket
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.hacrubin.hacbox.BuildConfig
@@ -63,6 +64,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -82,6 +86,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FileDescriptor
+import java.io.IOException
 import java.io.PrintWriter
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
@@ -324,6 +329,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         private const val TRAFFIC_DB_FLUSH_INTERVAL_MS = 60_000L
         private const val TRAFFIC_DB_FLUSH_BYTES = 1_048_576L
         private const val NETWORK_RECONCILE_INTERVAL_MS = 15_000L
+        private const val STALL_CORROBORATION_TIMEOUT_MS = 2_500
 
         internal fun compressUtf8Gzip(text: String): ByteArray {
             val out = ByteArrayOutputStream((text.length / 4).coerceAtLeast(256))
@@ -492,6 +498,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     private val networkCallbackGeneration = AtomicLong(0L)
     private val networkStateLock = Any()
     private val networkStateMachine = UnderlyingNetworkStateMachine()
+    private val dataStallDetector = UnderlyingDataStallDetector()
     private val coreOpMutex = Mutex()
     private var startJob: Job? = null
     private val reloads = SupervisorJob(serviceScope.coroutineContext[Job])
@@ -2101,6 +2108,8 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                             app.coreController.pollActiveGroups(wakeStats)
                             val offProxyUp = (wakeStats.proxyUplinkTotal - lastProxyUp).coerceAtLeast(0L)
                             val offProxyDown = (wakeStats.proxyDownlinkTotal - lastProxyDown).coerceAtLeast(0L)
+                            val offDirectUp = (wakeStats.directUplinkTotal - lastDirectUp).coerceAtLeast(0L)
+                            val offDirectDown = (wakeStats.directDownlinkTotal - lastDirectDown).coerceAtLeast(0L)
                             if (profileId > 0L && (offProxyUp > 0L || offProxyDown > 0L)) {
                                 pendingProfileUp += offProxyUp
                                 pendingProfileDown += offProxyDown
@@ -2111,6 +2120,14 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                             lastDirectDown = wakeStats.directDownlinkTotal
                             lastUpdaterDirectDown = app.updates.directDownloadBytes.get()
                             lastTickMs = SystemClock.elapsedRealtime()
+                            if (tunPfd != null && networkMonitoringActive && (offProxyDown > 0L || offDirectDown > 0L)) {
+                                val (wakeRecover, _) = dataStallDetector.onTrafficTick(
+                                    nowMs = lastTickMs,
+                                    totalUpDelta = offProxyUp + offDirectUp,
+                                    totalDownDelta = offProxyDown + offDirectDown,
+                                )
+                                wakeRecover?.let { reportUnderlyingConnectivity(it, networkCallbackGeneration.get()) }
+                            }
                             val wakeConns = if (app.coreController.hasConnectionObservers()) {
                                 CoreBridge.getConnections()
                             } else {
@@ -2187,6 +2204,33 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
                     lastProxyDown = stats.proxyDownlinkTotal
                     lastDirectUp = stats.directUplinkTotal
                     lastDirectDown = stats.directDownlinkTotal
+
+                    if (tunPfd != null && networkMonitoringActive) {
+                        val totalUpDelta = proxyUpDelta + directUpDelta
+                        val totalDownDelta = proxyDownDelta + directDownDelta
+                        val tickNetGen = networkCallbackGeneration.get()
+                        val (recoverAction, trafficProbeReq) = dataStallDetector.onTrafficTick(
+                            nowMs = nowMs,
+                            totalUpDelta = totalUpDelta,
+                            totalDownDelta = totalDownDelta,
+                        )
+                        if (recoverAction != null) {
+                            reportUnderlyingConnectivity(recoverAction, tickNetGen)
+                        }
+                        if (trafficProbeReq != null) {
+                            triggerStallCorroboration(trafficProbeReq)
+                        } else if (totalDownDelta == 0L && !app.coreController.hasLogObservers()) {
+                            val hasActivity = totalUpDelta > 0L || stats.activeConnections > 0
+                            if (dataStallDetector.shouldPollRecentLogs(nowMs, stats.logCount, hasActivity)) {
+                                val recentLogs = CoreBridge.getRecentLogs()
+                                dataStallDetector.onRecentLogBatch(
+                                    entries = recentLogs,
+                                    wallNowMs = System.currentTimeMillis(),
+                                    nowMs = SystemClock.elapsedRealtime(),
+                                )?.let(::triggerStallCorroboration)
+                            }
+                        }
+                    }
 
                     val proxyUpRate = (proxyUpDelta * 1000L) / dtMs
                     val proxyDownRate = (proxyDownDelta * 1000L) / dtMs
@@ -2545,17 +2589,13 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
         decision.transitionLog?.let { CoreBridge.appendLog(4, it) }
 
-        if (decision.adoptNetwork && network != null) {
+        if (decision.adoptNetwork || decision.clearUnderlying) {
             activeUnderlyingNetwork = network
             if (tunPfd != null) {
-                runCatching { setUnderlyingNetworks(arrayOf(network)) }
-            }
-        } else if (decision.clearUnderlying) {
-            activeUnderlyingNetwork = null
-            if (tunPfd != null) {
-                runCatching { setUnderlyingNetworks(null) }
+                runCatching { setUnderlyingNetworks(network?.let { arrayOf(it) }) }
             }
         }
+        updateStallNetwork(snapshot, decision.shouldResetCore)
 
         if (decision.syncInterfaceAndDns) {
             if (network != null) {
@@ -2598,6 +2638,7 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
             networkStateMachine.seedInitial(initialSnapshot)
         }
         activeUnderlyingNetwork = initialNetwork
+        updateStallNetwork(initialSnapshot)
         networkMonitoringActive = true
 
         val monitor = PhysicalNetworkMonitor(
@@ -2639,9 +2680,116 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         synchronized(networkStateLock) {
             networkStateMachine.reset()
         }
+        updateStallNetwork(null)
         activeUnderlyingNetwork = null
         if (clearPhysicalDns) {
             CoreBridge.setPhysicalDnsServers(0L, "")
+        }
+    }
+
+    private fun updateStallNetwork(snapshot: UnderlyingNetworkSnapshot?, reset: Boolean = false) {
+        dataStallDetector.onActiveNetworkChanged(
+            handle = snapshot?.handle,
+            cellularSuspended = snapshot?.cellularSuspended,
+            nowMs = SystemClock.elapsedRealtime(),
+            wallNowMs = System.currentTimeMillis(),
+            reset = reset,
+        )
+    }
+
+    private fun isActiveCellularNetwork(cm: ConnectivityManager?, network: Network): Boolean {
+        val caps = runCatching { cm?.getNetworkCapabilities(network) }.getOrNull()
+        return isPhysicalInternetCapabilities(caps) && PhysicalNetworkMonitor.cellularSuspended(caps) == false
+    }
+
+    // Establish TCP only. Never send a DNS question or user data on the protected socket.
+    private fun probeSinglePhysicalTcpTarget(network: Network, target: InetSocketAddress): CorroborationOutcome =
+        try {
+            Socket().use { socket ->
+                val size = if (target.address is Inet6Address) 16 else 4
+                socket.bind(InetSocketAddress(InetAddress.getByAddress(ByteArray(size)), 0))
+                if (tunPfd == null || !protect(socket)) return@use CorroborationOutcome.INCONCLUSIVE
+                network.bindSocket(socket)
+                try {
+                    socket.connect(target, STALL_CORROBORATION_TIMEOUT_MS)
+                    CorroborationOutcome.REACHABLE
+                } catch (e: IOException) {
+                    classifyConnectThrowable(e)
+                }
+            }
+        } catch (_: IOException) {
+            CorroborationOutcome.INCONCLUSIVE
+        } catch (_: SecurityException) {
+            CorroborationOutcome.INCONCLUSIVE
+        }
+
+    private suspend fun probePhysicalNetworkCorroboration(
+        network: Network,
+        linkProperties: LinkProperties?,
+    ): CorroborationOutcome {
+        val (v4, v6) = extractUsablePhysicalAddresses(
+            addresses = linkProperties?.linkAddresses?.mapNotNull { it.address }.orEmpty(),
+            isGlobalIpv6 = ::isGlobalUnicastIpv6,
+        )
+        val targets = selectCorroborationTargets(
+            hasIpv4 = v4.isNotEmpty(),
+            hasGlobalIpv6 = v6.isNotEmpty(),
+        )
+        if (targets.isEmpty()) return CorroborationOutcome.INCONCLUSIVE
+        return coroutineScope {
+            val results = targets.map { target ->
+                async(Dispatchers.IO) { probeSinglePhysicalTcpTarget(network, target) }
+            }.awaitAll()
+            aggregateCorroborationOutcomes(results)
+        }
+    }
+
+    private fun triggerStallCorroboration(request: StallProbeRequest) {
+        val expectedNetGen = networkCallbackGeneration.get()
+        // Each request belongs to a network generation. A late callback cannot cancel its successor.
+        serviceScope.launch {
+            val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java)
+            val network = activeUnderlyingNetwork
+            val outcome = try {
+                if (networkMonitoringActive && networkCallbackGeneration.get() == expectedNetGen &&
+                    tunPfd != null && CoreBridge.isRunning() && network != null &&
+                    network.networkHandle == request.handle && isActiveCellularNetwork(cm, network) &&
+                    dataStallDetector.isCurrent(request)
+                ) {
+                    probePhysicalNetworkCorroboration(network, cm?.getLinkProperties(network))
+                } else {
+                    CorroborationOutcome.INCONCLUSIVE
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: RuntimeException) {
+                CorroborationOutcome.INCONCLUSIVE
+            }
+            dataStallDetector.onCorroborationResult(request, outcome, SystemClock.elapsedRealtime())
+                ?.let { reportUnderlyingConnectivity(it, expectedNetGen) }
+        }
+    }
+
+    private fun reportUnderlyingConnectivity(action: StallReportAction, expectedNetGen: Long) {
+        serviceScope.launch(networkEventDispatcher) {
+            if (!networkMonitoringActive || networkCallbackGeneration.get() != expectedNetGen ||
+                tunPfd == null || !CoreBridge.isRunning()
+            ) {
+                return@launch
+            }
+            val cm = cachedConnectivityManager ?: getSystemService(ConnectivityManager::class.java) ?: return@launch
+            val targetNet = activeUnderlyingNetwork?.takeIf { it.networkHandle == action.handle } ?: return@launch
+            if (!isActiveCellularNetwork(cm, targetNet) || !dataStallDetector.isCurrent(action)) return@launch
+            try {
+                cm.reportNetworkConnectivity(targetNet, action.hasConnectivity)
+                CoreBridge.appendLog(
+                    if (action.hasConnectivity) 4 else 3,
+                    "[UnderlyingNW] Reported connectivity=${action.hasConnectivity} to Android " +
+                        "(handle=${action.handle}, count=${action.reportCount}, reason=${action.reason})",
+                )
+            } catch (e: RuntimeException) {
+                CoreBridge.appendLog(3, "[UnderlyingNW] reportNetworkConnectivity failed: ${e.javaClass.simpleName}")
+            }
         }
     }
 
@@ -2694,6 +2842,14 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
     }
 
     override fun onLog(level: Int, message: String) {
+        if (tunPfd != null && networkMonitoringActive) {
+            dataStallDetector.onLogLine(
+                level = level,
+                message = message,
+                entryWallMs = System.currentTimeMillis(),
+                nowMs = SystemClock.elapsedRealtime(),
+            )?.let(::triggerStallCorroboration)
+        }
         app.coreController.appendLog(level, message)
     }
 
@@ -2866,10 +3022,13 @@ class HacBoxVpnService : VpnService(), AndroidPlatform {
         }
         val underlyingHandle = synchronized(networkStateLock) { networkStateMachine.currentHandle() }
         val effectiveDirectV6 = SingBoxConfigBuilder.effectiveDirectIpv6Enabled(activeCoreIpv6Mode, lastUnderlyingIpv6)
+        val stallSnap = dataStallDetector.snapshot()
         writer.println(
             "network: monitor=$monitorMode underlyingHandle=$underlyingHandle " +
                 "lastUnderlyingIpv6=$lastUnderlyingIpv6 directV6=$effectiveDirectV6 " +
-                "interactive=$isScreenInteractive devicePaused=${isCoreDevicePaused.get()}",
+                "interactive=$isScreenInteractive devicePaused=${isCoreDevicePaused.get()} " +
+                "stallReportedBad=${stallSnap.reportedBad} stallReports=${stallSnap.reportsOnOutage} " +
+                "stallProbeInFlight=${stallSnap.probeInFlight}",
         )
         writer.println("runtimeGroups(${groups.size}): " + groups.joinToString { "${it.tag}[${it.type}:${it.all.size}->${it.resolved}]" })
         writer.println("--- Connections by network/outbound/rule (top 20) ---")

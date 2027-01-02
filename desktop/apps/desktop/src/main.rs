@@ -1124,6 +1124,7 @@ fn main() {
         .cpu_first(renderer::launch_cpu_first())
         .gpu_backend(GpuBackend::Metal)
         .prewarm_effects(renderer::launch_prewarm_effects())
+        .font_smoothing(renderer::launch_font_smoothing())
         .ambient_fps(60.0)
         .reveal_fps(30.0)
         .unfocused_fps(30.0)
@@ -5925,5 +5926,116 @@ mod tests {
             drain_commands(&rx).is_empty(),
             "clicking deleted/tombstone traffic rows must not dispatch selection commands"
         );
+    }
+
+    #[test]
+    fn headless_platform_font_smoothing_cpu_and_dpi_matrix() {
+        use rune::render::cpu_boot::{CpuPainter, Scene, Target};
+        use rune::{FontSmoothing, SubpixelOrder};
+
+        let expected_mode = renderer::launch_font_smoothing();
+        #[cfg(target_os = "windows")]
+        assert_eq!(expected_mode, FontSmoothing::ClearType);
+        #[cfg(target_os = "macos")]
+        assert_eq!(expected_mode, FontSmoothing::On);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert_eq!(expected_mode, FontSmoothing::Hinted);
+
+        let mut painter = CpuPainter::new(2);
+        let size_pt = (960.0f32, 640.0f32);
+
+        // Exercise both the active OS mode and Linux's `Hinted` mode across 100%/125%/150%/200%
+        // DPI, Light/Dark themes, and popover/Updates scenes on `CpuPainter` (0 `NeedsGpu`).
+        let cases: &[(FontSmoothing, f32, bool, NavPage, bool)] = &[
+            (expected_mode, 1.0, false, NavPage::Dashboard, false),
+            (expected_mode, 1.25, true, NavPage::Settings, false),
+            (expected_mode, 1.5, false, NavPage::Proxies, true),
+            (expected_mode, 2.0, true, NavPage::Updates, false),
+            (FontSmoothing::Hinted, 1.0, false, NavPage::Dashboard, false),
+            (FontSmoothing::Hinted, 1.25, true, NavPage::Settings, false),
+        ];
+
+        for &(mode, scale, dark, page, open_popover) in cases {
+            let mut st = build_qa_showcase_state();
+            st.settings.theme_mode = if dark { "DARK".into() } else { "LIGHT".into() };
+            st.navigate(page);
+            if open_popover {
+                st.active_popover = Some("titlebar-proxies-more".into());
+            }
+
+            let pw = (size_pt.0 * scale).round() as u32;
+            let ph = (size_pt.1 * scale).round() as u32;
+            let mut rt = Runtime::new(st, view_shell, size_pt, Env::new(dark, scale));
+            rt.set_font_smoothing(mode);
+            assert_eq!(rt.font_smoothing(), mode);
+            rt.set_renderer_kind(RendererKind::Cpu);
+            rt.set_render_tier(Some(RenderTier::SoftwareCpu));
+            rt.frame(0.0);
+            rt.frame(0.05);
+
+            {
+                let core = rt.core_mut();
+                if core.text.atlas.has_pending_fills() {
+                    let _ = painter.fill_masks(&mut core.text.atlas);
+                }
+            }
+            let core = rt.core();
+            let spatial = rt.spatial_nodes();
+            let mut scene = Scene::new(
+                &core.instances,
+                &core.text.atlas,
+                &core.images,
+                (pw, ph),
+                core.clear_color_for([pw as f32, ph as f32]),
+            )
+            .lcd(core.text.atlas.lcd)
+            .srgb_blend(core.srgb_blend())
+            .fade_stops(rt.fade_stops())
+            .backdrop_filters(rt.backdrop_filters())
+            .effect_backdrops(rt.effect_backdrops())
+            .font_smoothing(rt.font_smoothing());
+            if !spatial.is_empty() {
+                scene = scene.spatial_nodes(spatial);
+            }
+            assert_eq!(
+                scene.needs_gpu(),
+                None,
+                "CPU frame must stay 0 NeedsGpu for mode={mode:?} scale={scale} page={page:?}"
+            );
+            let mut buf = vec![0u8; (pw * ph * 4) as usize];
+            painter
+                .paint(&scene, &mut Target::new(&mut buf, pw, ph))
+                .expect("CpuPainter paint must succeed without NeedsGpu");
+            assert!(
+                buf.as_chunks::<4>().0.iter().any(|px| px[3] == 255),
+                "painted CPU buffer must contain opaque pixels"
+            );
+
+            // Verify monitor subpixel order transitions (RGB -> BGR -> Flat) stay panic-free
+            // and keep 0 NeedsGpu when a window moves across monitors or disables ClearType.
+            if mode == expected_mode && scale == 1.0 {
+                for order in [SubpixelOrder::Rgb, SubpixelOrder::Bgr, SubpixelOrder::Flat] {
+                    rt.set_subpixel_order(order);
+                    assert_eq!(rt.subpixel_order(), order);
+                    rt.frame(0.1);
+                    let core = rt.core();
+                    let check = Scene::new(
+                        &core.instances,
+                        &core.text.atlas,
+                        &core.images,
+                        (pw, ph),
+                        core.clear_color_for([pw as f32, ph as f32]),
+                    )
+                    .lcd(core.text.atlas.lcd)
+                    .srgb_blend(core.srgb_blend())
+                    .font_smoothing(rt.font_smoothing());
+                    assert_eq!(
+                        check.needs_gpu(),
+                        None,
+                        "subpixel order {order:?} must stay 0 NeedsGpu"
+                    );
+                }
+            }
+        }
     }
 }

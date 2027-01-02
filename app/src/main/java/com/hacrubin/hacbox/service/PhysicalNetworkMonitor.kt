@@ -367,11 +367,11 @@ internal class PhysicalNetworkMonitor(
             return isPhysicalInternetCapabilities(caps)
         }
 
+        // Null identifies a non-cellular or unknown network. API 26–27 do not expose suspension.
         fun cellularSuspended(caps: NetworkCapabilities?): Boolean? {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) != true
-            ) return null
-            return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) != true) return null
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
         }
 
         fun capabilityRankKey(caps: NetworkCapabilities): Int {
