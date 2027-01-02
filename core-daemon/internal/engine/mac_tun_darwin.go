@@ -30,12 +30,15 @@ func newMacTunInbound(ctx context.Context, router adapter.Router, logger log.Con
 	if len(options.RouteAddressSet)+len(options.RouteExcludeAddressSet) != 0 {
 		return nil, errors.New("dynamic route sets are unsupported by the macOS network helper")
 	}
+	onTunLost := service.FromContext[tunLostHandler](ctx)
 	platform := macTunPlatform{onLost: func(err error) {
 		logger.Error("macOS TUN session ended, waiting for network recovery: ", err)
 		if manager := service.FromContext[pause.Manager](ctx); manager != nil {
-			// Let the route watchdog restart this instance. The manager is
-			// scoped to this context, never to a replacement core.
 			manager.NetworkPause()
+		}
+		// A default-interface change can clear NetworkPause immediately.
+		if onTunLost != nil && ctx.Err() == nil {
+			onTunLost(err)
 		}
 	}}
 	local := service.ContextWith[adapter.PlatformInterface](service.ExtendContext(ctx), platform)

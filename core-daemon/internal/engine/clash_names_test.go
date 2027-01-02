@@ -31,7 +31,7 @@ func startTestPanel(t *testing.T, config string, names map[string]string) (*Engi
 	ln.Close()
 	engine := New(t.TempDir(), t.TempDir())
 	t.Cleanup(func() { engine.Stop() })
-	if err := engine.StartWithProfiles(config, settings, controller.RuntimeProfiles{Names: names}); err != nil {
+	if err := engine.StartWithProfiles(config, settings, controller.RuntimeProfiles{Names: names}, nil); err != nil {
 		t.Fatal(err)
 	}
 	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 2 * time.Second}

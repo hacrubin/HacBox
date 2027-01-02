@@ -334,6 +334,7 @@ type Server struct {
 	activeSysProxyBypass     []string
 	connectedSinceMs         int64
 	tunActive                bool
+	networkServiceChanging   bool // protected by opMu
 	lastError                string
 	stopGen                  uint64
 	runtimeGen               uint64
@@ -2350,6 +2351,7 @@ func (s *Server) startRequestedCoreLocked() error {
 type startCoreOptions struct {
 	allowControllerFallback  bool
 	preserveSystemProxy      bool
+	requireSystemProxy       bool
 	keepClashDegraded        bool
 	keepNativeDegraded       bool
 	preservedWarning         string
@@ -2449,6 +2451,27 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 	if s.bootstrap.Load() == bootstrapExpired {
 		return net.ErrClosed
 	}
+	srcStore := opts.sourceStore
+	if srcStore == nil {
+		srcStore = s.store
+	}
+	settings := srcStore.Settings()
+	if s.networkServiceChanging && (settings.TunEnabled || systemProxyRequested(settings)) {
+		return errNetworkServiceChanging
+	}
+	// Restore before invalidating the old generation or stopping its listener.
+	if !opts.preserveSystemProxy && s.manageSysProxyInCore() {
+		if err := s.sysProxyOps().disable(s.userSID); err != nil {
+			if s.state == model.StateRunning || s.sysProxyOps().isActive() {
+				return fmt.Errorf("cannot release system proxy before reload: %w", err)
+			}
+			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
+		}
+		s.sessionProxyVerified = false
+		s.activeSysProxy = false
+		s.activeSysProxyTarget = ""
+		s.activeSysProxyBypass = nil
+	}
 	s.cancelBackgroundProxy()
 	s.runtimeGen++
 	ownerGen := s.runtimeGen
@@ -2477,22 +2500,8 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		s.stagedTrafficPaused = true
 		s.trafficMu.Unlock()
 	}
-	if !opts.preserveSystemProxy && s.manageSysProxyInCore() {
-		if err := s.sysProxyOps().disable(s.userSID); err != nil {
-			s.engine.LogHub().AppendSystem(3, "system proxy disable warning: "+err.Error())
-		}
-		s.sessionProxyVerified = false
-		s.activeSysProxy = false
-		s.activeSysProxyTarget = ""
-		s.activeSysProxyBypass = nil
-	}
 	s.tunActive = false
 
-	srcStore := opts.sourceStore
-	if srcStore == nil {
-		srcStore = s.store
-	}
-	settings := srcStore.Settings()
 	isDirect := strings.EqualFold(settings.OutboundMode, "DIRECT")
 
 	var prof model.ProxyProfile
@@ -2619,7 +2628,11 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		controllerWarning = opts.preservedWarning
 	}
 	profiles := runtimeProfiles(srcStore, built, activeID, effectiveController.Enabled)
-	startErr := s.engine.StartWithProfiles(built.ConfigJSON, effectiveController, profiles)
+	var onTunLost func(error)
+	if runtime.GOOS == "darwin" && settings.TunEnabled {
+		onTunLost = func(err error) { go s.handleTunLost(ownerGen, err) }
+	}
+	startErr := s.engine.StartWithProfiles(built.ConfigJSON, effectiveController, profiles, onTunLost)
 	if startErr != nil && opts.allowControllerFallback && (effectiveController.Enabled || effectiveController.Native.Enabled) {
 		firstMsg := startErr.Error()
 		hadClash := effectiveController.Enabled
@@ -2629,7 +2642,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 				"external controller start failed (%s); retrying with clash=%t, native=%t",
 				firstMsg, candidate.Enabled, candidate.Native.Enabled,
 			))
-			if retryErr := s.engine.StartWithProfiles(built.ConfigJSON, candidate, profiles); retryErr == nil {
+			if retryErr := s.engine.StartWithProfiles(built.ConfigJSON, candidate, profiles, onTunLost); retryErr == nil {
 				effectiveController = candidate
 				if !candidate.Native.Enabled || !candidate.Native.Dashboard {
 					nativeDashReady = false
@@ -2715,12 +2728,18 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		s.activeSysProxyTarget = ""
 		s.activeSysProxyBypass = nil
 	}
+	var proxyStartErr error
 	if s.activeSysProxy && !opts.preserveSystemProxy && s.manageSysProxyInCore() {
 		if err := s.sysProxyOps().enable("127.0.0.1", settings.MixedPort, effectiveBypass, s.userSID); err != nil {
 			s.sessionProxyVerified = false
 			s.activeSysProxy = false
 			s.activeSysProxyTarget = ""
 			s.activeSysProxyBypass = nil
+			if opts.requireSystemProxy {
+				// Record the running candidate before rollback so a pending
+				// restore can still protect its listener.
+				proxyStartErr = fmt.Errorf("enable system proxy on new port: %w", err)
+			}
 			warning := "system proxy enable warning: " + err.Error()
 			s.engine.LogHub().AppendSystem(3, warning)
 			controllerWarning = strings.TrimSpace(controllerWarning + "\n" + warning)
@@ -2770,7 +2789,7 @@ func (s *Server) startCoreWithOptionsLocked(built *config.RuntimeBuildOutput, op
 		}
 	}
 	s.broadcastStatus(s.commitStatusLocked())
-	return nil
+	return proxyStartErr
 }
 
 func (s *Server) stopCore() error {
@@ -2794,7 +2813,6 @@ func (s *Server) stopCoreLocked() error {
 		s.winBridgeWaiting ||
 		s.winBridgeRecovering ||
 		s.winBridgeFailed
-	s.cancelBackgroundProxy()
 	// Restoring network preferences can require interactive approval. Do it
 	// before invalidating the running generation or releasing the TUN/bridge.
 	wasRunning := s.state == model.StateRunning
@@ -2817,6 +2835,7 @@ func (s *Server) stopCoreLocked() error {
 			}
 		}
 	}
+	s.cancelBackgroundProxy()
 	s.stopGen++
 	s.runtimeGen++
 	s.clearPendingAppScanCatchup()
@@ -3808,8 +3827,10 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 		}
 	}
 
+	gen := s.runtimeGen
 	s.resetRecoveryCycleLocked()
 	startErr := s.startCoreWithOptionsLocked(prebuilt, startCoreOptions{
+		requireSystemProxy:      previous.MixedPort != next.MixedPort,
 		allowControllerFallback: false,
 		preserveSystemProxy:     s.canPreserveSysProxyOnReloadLocked(next),
 		keepClashDegraded:       keepClashDegraded,
@@ -3825,6 +3846,9 @@ func (s *Server) reloadSettingsWithRollback(previous, next model.AppSettings) er
 	})
 	if restoreStoreErr != nil {
 		return errors.Join(taggedErr, restoreStoreErr)
+	}
+	if gen == s.runtimeGen {
+		return taggedErr // preflight failed; the previous runtime never stopped
 	}
 	return errors.Join(taggedErr, s.startCoreLocked())
 }
@@ -4148,6 +4172,10 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			return nil, errAgentNeedsDesktop
 		}
 		s.opMu.Lock()
+		if s.networkServiceChanging {
+			s.opMu.Unlock()
+			return nil, errNetworkServiceChanging
+		}
 		running := s.engine.IsRunning()
 		settings := s.store.Settings()
 		if !settings.SystemProxyEnabled {
@@ -4577,7 +4605,9 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 			s.opMu.Lock()
 			running := s.engine.IsRunning()
 			if running && s.manageSysProxyInCore() {
-				if updated.SystemProxyEnabled {
+				if s.networkServiceChanging && updated.SystemProxyEnabled {
+					err = errNetworkServiceChanging
+				} else if updated.SystemProxyEnabled {
 					err = s.sysProxyOps().enable("127.0.0.1", updated.MixedPort, sysproxy.DefaultBypassDomains, s.userSID)
 				} else {
 					err = s.sysProxyOps().disable(s.userSID)
@@ -6042,11 +6072,10 @@ func (s *Server) dispatchFrom(sender *clientConn, method string, rawParams json.
 
 	case "privilege/install", "privilege/uninstall":
 		if runtime.GOOS == "darwin" {
-			s.opMu.Lock()
-			defer s.opMu.Unlock()
-			if s.tunActive || s.sysProxyOps().isActive() {
-				return nil, errors.New("disconnect TUN and the system proxy before changing the network service")
+			if err := s.beginNetworkServiceChange(); err != nil {
+				return nil, err
 			}
+			defer s.endNetworkServiceChange()
 		}
 		if method == "privilege/install" {
 			if err := elevate.RequestInstallService(s.execPath, s.dataDir, s.rulesetDir); err != nil {

@@ -2081,3 +2081,17 @@ func TestClockGapDuringActiveOrPendingRecoveryRespectsBudget(t *testing.T) {
 		t.Fatalf("total attempts = %d, want %d", got, recoveryMaxTotalAttempts)
 	}
 }
+
+func TestTunLeaseLossSurvivesNetworkWakeAndIgnoresOldCallbacks(t *testing.T) {
+	s := newTestPowerServer(t)
+	defer close(s.stopCh)
+	s.tunActive, s.activeWinBridge = true, false
+	gen := s.runtimeGen
+	calls := 0
+	s.recoverCoreLockedFn = func() error { calls++; s.runtimeGen++; return nil }
+	s.handleTunLost(gen, errors.New("lease lost after wake"))
+	s.handleTunLost(gen, errors.New("stale lease"))
+	if calls != 1 {
+		t.Fatalf("expected one recovery, got %d", calls)
+	}
+}

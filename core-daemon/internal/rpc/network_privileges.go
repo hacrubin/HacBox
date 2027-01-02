@@ -61,3 +61,26 @@ func (s *Server) checkNetworkPrivileges(st model.AppSettings, useBridge bool) er
 	}
 	return nil
 }
+
+var errNetworkServiceChanging = errors.New("network service installation or removal in progress")
+
+// Reserve the service while the administrator prompt is open without
+// blocking snapshots, power events, local-only connections or shutdown.
+func (s *Server) beginNetworkServiceChange() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.networkServiceChanging {
+		return errNetworkServiceChanging
+	}
+	if s.tunActive || s.sysProxyOps().isActive() {
+		return errors.New("disconnect TUN and the system proxy before changing the network service")
+	}
+	s.networkServiceChanging = true
+	return nil
+}
+
+func (s *Server) endNetworkServiceChange() {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.networkServiceChanging = false
+}

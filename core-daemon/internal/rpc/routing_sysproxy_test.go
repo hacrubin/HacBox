@@ -177,6 +177,8 @@ func TestDisconnectPreservesListenerUntilProxyRestored(t *testing.T) {
 			defer s.engine.Stop()
 			s.state, s.activeSysProxy, s.tunActive = model.StateRunning, true, true
 			gen := s.runtimeGen
+			canceled := false
+			s.proxyCancel = func() { canceled = true }
 			if _, err := s.dispatch("core/stop", nil); err == nil || !strings.Contains(err.Error(), "restore failed") {
 				t.Fatalf("missing proxy restoration error: %v", err)
 			}
@@ -186,7 +188,7 @@ func TestDisconnectPreservesListenerUntilProxyRestored(t *testing.T) {
 			if !tc.released && !tc.shutdown {
 				st := s.stateSnapshot().Status
 				if st.State != model.StateRunning || !st.SystemProxyActive || !st.TunActive ||
-					!s.engine.IsRunning() || s.runtimeGen != gen {
+					!s.engine.IsRunning() || s.runtimeGen != gen || canceled {
 					t.Fatal("denied restoration invalidated the running core")
 				}
 				if _, err := s.dispatch("core/stop", nil); err != nil || calls != 2 || active {
@@ -882,6 +884,90 @@ func TestManualDirectMixedInboundTraffic(t *testing.T) {
 			if st := s.engine.Stats(); st.ProxyDownlinkTotal != 0 {
 				t.Fatalf("traffic: %+v", st)
 			}
+		})
+	}
+}
+
+func TestNetworkServicePromptDoesNotHoldOpLock(t *testing.T) {
+	s := newIsolatedRPCServer(t)
+	s.sysProxy = &sysProxyDriver{isActive: func() bool { return false }}
+	if err := s.beginNetworkServiceChange(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.opMu.TryLock() {
+		t.Fatal("prompt holds opMu")
+	}
+	s.opMu.Unlock()
+	if err := s.beginNetworkServiceChange(); err != errNetworkServiceChanging {
+		t.Fatal("overlapping service change accepted")
+	}
+	if _, err := s.dispatch("core/reclaimSystemProxy", nil); err != errNetworkServiceChanging {
+		t.Fatalf("proxy reclaim: %v", err)
+	}
+	s.endNetworkServiceChange()
+	s.tunActive = true
+	if err := s.beginNetworkServiceChange(); err == nil {
+		t.Fatal("changing service with live TUN")
+	}
+}
+
+func TestMixedPortReloadRestoresSettingsAndListener(t *testing.T) {
+	for _, failRelease := range []bool{true, false} {
+		t.Run(fmt.Sprintf("release_failure_%t", failRelease), func(t *testing.T) {
+			s := newIsolatedRPCServer(t)
+			s.rules = engine.NewRuleSetManager(t.TempDir(), "")
+			s.stopCh = make(chan struct{})
+			port := func() int {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ln.Close()
+				return ln.Addr().(*net.TCPAddr).Port
+			}
+			old, next := port(), port()
+			for next == old {
+				next = port()
+			}
+			active := 0
+			s.sysProxy = &sysProxyDriver{
+				isActive: func() bool { return active != 0 },
+				disable: func(string) error {
+					if active == old && failRelease {
+						return fmt.Errorf("release denied")
+					}
+					active = 0
+					return nil
+				},
+				enable: func(_ string, p int, _ []string, _ string) error {
+					if p == next {
+						return fmt.Errorf("new port denied")
+					}
+					active = p
+					return nil
+				},
+			}
+			if _, err := s.store.UpdateSettings(func(st *model.AppSettings) {
+				st.MixedPort = old
+				st.OutboundMode = "DIRECT"
+				st.SystemProxyEnabled = true
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.startCoreLocked(); err != nil {
+				t.Fatal(err)
+			}
+			defer s.engine.Stop()
+			gen := s.runtimeGen
+			_, err := s.dispatch("settings/update", json.RawMessage(fmt.Sprintf(`{"settings":{"mixedPort":%d},"fields":["mixedPort"]}`, next)))
+			if err == nil || !strings.Contains(err.Error(), "denied") || active != old || s.store.Settings().MixedPort != old || (failRelease && gen != s.runtimeGen) {
+				t.Fatalf("rollback: %v, proxy=%d, port=%d, gen=%d", err, active, s.store.Settings().MixedPort, s.runtimeGen)
+			}
+			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", old), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Close()
 		})
 	}
 }

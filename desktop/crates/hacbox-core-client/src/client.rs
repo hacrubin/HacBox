@@ -629,9 +629,17 @@ impl CoreClient {
             let resume = if priv_changed {
                 None
             } else {
-                self.send_raw_call::<StateSnapshot>(rpc_method::STATE_GET, json!({}), 5_000)
-                    .ok()
-                    .and_then(|snap| RunningModes::capture(&snap))
+                let snap = self
+                    .send_raw_call::<StateSnapshot>(rpc_method::STATE_GET, json!({}), 5_000)
+                    .inspect_err(|err| {
+                        // Without a snapshot we cannot restore a manual connection.
+                        self.disconnect_generation(
+                            gen_id,
+                            true,
+                            CoreClientError::Transport(err.to_string()),
+                        );
+                    })?;
+                RunningModes::capture(&snap)
             };
             self.exit_background(bg_owner)?;
             self.state.lock().unwrap().resume_after_upgrade = resume;
@@ -695,7 +703,13 @@ impl CoreClient {
             CoreClientError::Transport("Background core exited".into()),
         );
         let path = self.config.data_dir.join("background-endpoint.json");
-        let deadline = Instant::now() + Duration::from_secs(6);
+        // The exit acknowledgement precedes Shutdown and any macOS prompt.
+        let timeout = if self.config.platform == PlatformKind::MacOS {
+            Duration::from_millis(default_timeout_ms(rpc_method::CORE_STOP))
+        } else {
+            Duration::from_secs(6)
+        };
+        let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if !path.exists() {
                 if !owner.legacy {

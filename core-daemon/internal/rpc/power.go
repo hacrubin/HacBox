@@ -1595,3 +1595,22 @@ func (s *Server) waitForUsableNetwork(
 	}
 	return probe, false, false
 }
+
+// Losing the utun lease is definitive even if a Wi-Fi change wakes sing-box.
+// Use the normal recovery budget and let a later generation or sleep supersede it.
+func (s *Server) handleTunLost(gen uint64, cause error) {
+	s.opMu.Lock()
+	if s.runtimeGen != gen || !s.tunActive || s.state != model.StateRunning || s.deviceSuspended {
+		s.opMu.Unlock()
+		return
+	}
+	epoch, since := s.powerEpoch, s.connectedSinceMs
+	s.opMu.Unlock()
+	select {
+	case <-s.stopCh:
+		return
+	default:
+	}
+	s.logDiagnostic(3, fmt.Sprintf("[power] TUN lease lost (gen=%d): %v", gen, cause))
+	s.executeControlledRecovery(gen, epoch, since, "tun-lease-lost", nil, false)
+}
