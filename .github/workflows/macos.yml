@@ -2,15 +2,20 @@ name: macOS Desktop
 
 on:
   workflow_dispatch:
-  push:
-    branches: ['**']
+  pull_request:
+    branches: [main]
     paths:
       - '.github/workflows/macos.yml'
       - '.github/actions/sing-box-dashboard/action.yml'
       - 'scripts/fetch_singbox_dashboard.mjs'
       - 'desktop/Cargo.toml'
       - 'desktop/scripts/sync-rune-patch.sh'
-      # Leave unrelated pushes to the project's existing manual CI.
+      - 'desktop/Cargo.lock'
+      - 'desktop/rust-toolchain.toml'
+      - 'desktop/patches/**'
+      - 'core-daemon/go.mod'
+      - 'core-daemon/go.sum'
+      - 'core-shared/**'
       - 'desktop/installer/macos/**'
       - 'desktop/crates/hacbox-platform/**'
       - 'desktop/crates/hacbox-ui/src/i18n.rs'
@@ -19,7 +24,8 @@ on:
       - 'desktop/crates/hacbox-updater/src/**'
       - 'core-daemon/**/*darwin*'
       - 'core-daemon/internal/mactun/**'
-      - 'core-daemon/internal/winbridge/**'
+      - 'core-daemon/internal/engine/**'
+      - 'core-daemon/internal/rpc/power.go'
       - 'core-daemon/internal/rpc/network_privileges*'
       - 'core-daemon/internal/rpc/server.go'
       - 'core-daemon/cmd/hacbox-core/main.go'
@@ -46,11 +52,10 @@ on:
 permissions:
   contents: read
 
-# Only supersede earlier checks of the same branch. A reusable release
-# inherits its caller's event, which can also be a push.
+# Only supersede earlier checks of the same PR. Never cancel a release.
 concurrency:
-  group: macos-desktop-${{ github.event_name == 'push' && inputs.release_tag == '' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' && inputs.release_tag == '' }}
+  group: macos-desktop-${{ github.event_name == 'pull_request' && inputs.release_tag == '' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && inputs.release_tag == '' }}
 
 jobs:
   macos:
@@ -60,7 +65,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       HACBOX_VERSION: ${{ inputs.release_tag }}
-      HACBOX_CARGO_PROFILE: ${{ github.event_name == 'push' && inputs.release_tag == '' && 'macos-ci' || 'release-thin' }}
+      HACBOX_CARGO_PROFILE: ${{ github.event_name == 'pull_request' && inputs.release_tag == '' && 'macos-ci' || 'release-thin' }}
       RUNE_LOGIN_ITEM: memory
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -159,5 +164,7 @@ jobs:
           path: |
             desktop/dist/HacBox-v*-macos-arm64.zip
             desktop/dist/HacBox-v*-macos-arm64.dmg
+            desktop/dist/HacBox-v*-macos-arm64.zip.sha256
+            desktop/dist/HacBox-v*-macos-arm64.dmg.sha256
           if-no-files-found: error
           compression-level: 0

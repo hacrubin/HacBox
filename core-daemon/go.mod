@@ -9,7 +9,7 @@ require (
 	github.com/gofrs/uuid/v5 v5.5.1
 	github.com/hacrubin/hacbox/core-shared v0.0.0
 	github.com/metacubex/restls-client-go v0.1.9
-	github.com/pelletier/go-toml/v2 v2.2.4
+	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/sagernet/netlink v0.0.0-20261125120807-b006b90aa077
 	github.com/sagernet/sing v0.9.7-0.20261127131305-db09250ecaed
 	github.com/sagernet/sing-box v1.14.6

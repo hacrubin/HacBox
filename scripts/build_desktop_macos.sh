@@ -68,9 +68,11 @@ CORE="$DESKTOP/resources/bin/hacbox-core"
 mkdir -p "$(dirname "$CORE")"
 (
   cd "$ROOT/core-daemon"
+  # Match the other desktop builds for MPTCP. Keep Go's default TLS policy
+  # on macOS: no legacy SHA-1 signatures or disabling hybrid key exchange.
   env -u GOOS -u GOARCH HACBOX_TARGET_OS=darwin HACBOX_TARGET_ARCH=arm64 CGO_ENABLED=1 \
     go run ../scripts/with_clash_names.go go build -trimpath -tags "$TAGS" \
-    -ldflags "-s -w -X github.com/sagernet/sing-box/constant.Version=$SING_BOX_VERSION" \
+    -ldflags "-s -w -X runtime.godebugDefault=multipathtcp=0 -X github.com/sagernet/sing-box/constant.Version=$SING_BOX_VERSION" \
     -o "$CORE" ./cmd/hacbox-core
 )
 verify_target "$CORE"

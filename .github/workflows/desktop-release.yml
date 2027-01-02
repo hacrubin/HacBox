@@ -601,6 +601,18 @@ jobs:
           REQUIRE_WINDOWS: ${{ needs.publish-windows.result == 'success' }}
         run: |
           SING_BOX_VER="$(awk '/github\.com\/sagernet\/sing-box /{sub(/^v/,"",$2); print $2; exit}' core-daemon/go.mod)"
+          if [[ -f "release-notes/${TAG}.platforms" ]] && grep -Eiq '(^|[^a-z])(win|windows|win32|desktop|all)([^a-z]|$)' "release-notes/${TAG}.platforms"; then
+            export REQUIRE_WINDOWS=true
+          fi
+          # Compare with the exact bytes tested by the Apple Silicon job.
+          (
+            cd desktop_assets
+            for file in "HacBox-$TAG-macos-arm64.zip" "HacBox-$TAG-macos-arm64.dmg"; do
+              test -s "$file"
+              sha256sum "$file" | diff - "$file.sha256"
+              rm "$file.sha256"
+            done
+          )
           node scripts/desktop_release_assets.mjs macos "$TAG" "$SING_BOX_VER" "$(git rev-parse HEAD)"
       - name: Upload macOS assets to Release
         uses: softprops/action-gh-release@v2

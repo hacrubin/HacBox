@@ -412,6 +412,13 @@ async function resolveDesktopTargetRelease(releases, target, fetchText, reposito
     }
   }
 
+  // A partial Mac upload must not prevent updates on unrelated platforms.
+  // Never advertise an unverified package or silently downgrade to an older tag.
+  if (target === 'darwin-arm64' && (!matched['darwin-arm64-zip']?.sha256 ||
+      Object.values(matched).some(item => !item.sha256))) {
+    console.warn('Skipping incomplete macOS release', release.tag_name)
+    return null
+  }
   for (const item of Object.values(matched)) {
     if (!item.sha256) {
       throw new Error(`Missing verified SHA-256 for desktop asset ${item.name} in ${release.tag_name}`)

@@ -99,7 +99,8 @@ test('macOS publishes only the Apple Silicon ZIP and DMG across three-platform r
   const pkgs = local(['macos-arm64.zip', 'macos-arm64.dmg'])
   const windows = published(prepare(options, winPkgs, empty))
   const others = published(prepare(linux, bundles, windows))
-  const merged = prepare(macos, pkgs, others)
+  assert.throws(() => prepare({...macos, requireWindows: true}, pkgs, empty), /Windows ZIP and MSI/)
+  const merged = prepare({...macos, requireWindows: true}, pkgs, others)
   assert.equal(merged.get(sums).trim().split('\n').length, 7)
   assert.equal([...merged.keys()].filter(n => n.endsWith('.sha256')).length, 2)
   assert.throws(() => prepare(macos, local(['macos-arm64.zip']), empty), /Unexpected local/)
@@ -158,4 +159,27 @@ test('all desktop jobs share the tag lock and merger. Android propagates zipalig
     assert.match(line, /-c -P 16 -v 4/)
     assert.doesNotMatch(line, /[|;&]/)
   }
+})
+
+test('partial macOS publication cannot block verified Windows packages', async () => {
+  const { remote } = published(prepare(options, winPkgs, empty))
+  const assets = [...remote, {name: file('macos-arm64.zip'), state: 'uploaded', size: 10}]
+    .map((a, id) => ({...a, id: id + 1,
+      browser_download_url: 'https://github.com/hacrubin/HacBox/releases/download/' + tag + '/' + a.name}))
+  const feed = await buildUpdateFeed([{tag_name: tag, assets}], {fetchText: () => assert.fail('unexpected fetch')})
+  assert.equal(feed.desktop['win32-x64'].tag, tag)
+  assert.equal(feed.desktop['darwin-arm64'], undefined)
+})
+
+test('macOS checks PRs and verifies the tested checksums before publishing', () => {
+  const ci = workflow('macos')
+  assert.match(ci, /pull_request:\s+branches: \[main\]/)
+  assert.doesNotMatch(ci, /^  push:/m)
+  for (const path of ['desktop/Cargo.lock', 'desktop/patches/**', 'core-daemon/go.mod', 'core-daemon/go.sum',
+    'desktop/dist/HacBox-v*-macos-arm64.zip.sha256', 'desktop/dist/HacBox-v*-macos-arm64.dmg.sha256']) {
+    assert.ok(ci.includes(path), path)
+  }
+  const publish = workflow('desktop-release').split('  publish-macos:')[1]
+  assert.match(publish, /release-notes\/.*\.platforms.*\n\s+export REQUIRE_WINDOWS=true/)
+  assert.match(publish, /sha256sum "\$file" \| diff - "\$file\.sha256"/)
 })
